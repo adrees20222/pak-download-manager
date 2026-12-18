@@ -37,7 +37,32 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
   String? _error;
   MediaInspectionResult? _result;
   int _selectedFormatIdx = 0;
-  bool _playlistAudioOnly = false;
+  MediaQuality _playlistQuality = MediaQuality.p720;
+
+  static const _playlistOptions = [
+    MediaQuality.p1080,
+    MediaQuality.p720,
+    MediaQuality.p480,
+    MediaQuality.p360,
+    MediaQuality.audioM4a,
+    MediaQuality.audioMp3,
+  ];
+
+  String _approxPlaylistSize(int count) {
+    final perVideoMb = switch (_playlistQuality) {
+      MediaQuality.p1080 => 45,
+      MediaQuality.p720 => 22,
+      MediaQuality.p480 => 12,
+      MediaQuality.p360 => 7,
+      MediaQuality.audioM4a || MediaQuality.audioMp3 => 4,
+      _ => 22,
+    };
+    final totalMb = count * perVideoMb;
+    if (totalMb >= 1024) {
+      return '~${(totalMb / 1024).toStringAsFixed(1)} GB';
+    }
+    return '~$totalMb MB';
+  }
 
   @override
   void initState() {
@@ -81,16 +106,28 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
 
     if (res.isPlaylist) {
       Navigator.of(context).pop();
+      final audioOnly = _playlistQuality.isAudioOnly;
+      final maxHeight = switch (_playlistQuality) {
+        MediaQuality.p1080 => 1080,
+        MediaQuality.p720 => 720,
+        MediaQuality.p480 => 480,
+        MediaQuality.p360 => 360,
+        _ => 720,
+      };
       for (final entry in res.playlistEntries) {
         final stream = await MediaService.resolveBestYouTubeStream(
           entry.url,
-          audioOnly: _playlistAudioOnly,
+          maxHeight: maxHeight,
+          audioOnly: audioOnly,
         );
         if (stream != null) {
           final safeTitle = MediaService.sanitizeTitle(entry.title);
+          final ext = _playlistQuality == MediaQuality.audioMp3
+              ? 'mp3'
+              : stream.extension;
           widget.controller.addDownload(
             url: stream.directUrl,
-            filename: '$safeTitle.${stream.extension}',
+            filename: '$safeTitle.$ext',
           );
         }
       }
@@ -180,15 +217,36 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
                 ),
                 const SizedBox(height: 10),
                 if (res.isPlaylist) ...[
-                  Text(
-                    'Playlist detected: ${res.playlistEntries.length} videos',
-                    style: Theme.of(context).textTheme.bodyMedium,
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'Playlist: ${res.playlistEntries.length} videos',
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                      Chip(
+                        label: Text(
+                          'Est. ${_approxPlaylistSize(res.playlistEntries.length)}',
+                        ),
+                      ),
+                    ],
                   ),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Download Audio Only (M4A)'),
-                    value: _playlistAudioOnly,
-                    onChanged: (v) => setState(() => _playlistAudioOnly = v),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<MediaQuality>(
+                    initialValue: _playlistQuality,
+                    decoration: const InputDecoration(
+                      labelText: 'Playlist Resolution / Format',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: _playlistOptions
+                        .map((q) => DropdownMenuItem(
+                              value: q,
+                              child: Text(q.label),
+                            ))
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) setState(() => _playlistQuality = v);
+                    },
                   ),
                 ] else ...[
                   const Text(

@@ -1,8 +1,17 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <shellapi.h>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
+
+namespace {
+constexpr UINT kTrayIconMsg = WM_APP + 101;
+constexpr UINT kTrayId = 1;
+constexpr UINT kMenuOpen = 1001;
+constexpr UINT kMenuExit = 1002;
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -31,6 +40,17 @@ bool FlutterWindow::OnCreate() {
     this->Show();
   });
 
+  // Add System Tray icon so closing (X) minimizes to tray.
+  NOTIFYICONDATAW nid{};
+  nid.cbSize = sizeof(nid);
+  nid.hWnd = GetHandle();
+  nid.uID = kTrayId;
+  nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  nid.uCallbackMessage = kTrayIconMsg;
+  nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
+  wcscpy_s(nid.szTip, L"Pak Download Manager");
+  Shell_NotifyIconW(NIM_ADD, &nid);
+
   // Flutter can complete the first frame before the "show window" callback is
   // registered. The following call ensures a frame is pending to ensure the
   // window is shown. It is a no-op if the first frame hasn't completed yet.
@@ -40,6 +60,12 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  NOTIFYICONDATAW nid{};
+  nid.cbSize = sizeof(nid);
+  nid.hWnd = GetHandle();
+  nid.uID = kTrayId;
+  Shell_NotifyIconW(NIM_DELETE, &nid);
+
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -62,6 +88,36 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_CLOSE:
+      ShowWindow(hwnd, SW_HIDE);
+      return 0;
+
+    case kTrayIconMsg:
+      if (lparam == WM_LBUTTONDBLCLK || lparam == WM_LBUTTONUP) {
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+      } else if (lparam == WM_RBUTTONUP) {
+        POINT pt;
+        GetCursorPos(&pt);
+        HMENU menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, kMenuOpen, L"Open Pak Download Manager");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kMenuExit, L"Exit");
+        SetForegroundWindow(hwnd);
+        UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY,
+                                  pt.x, pt.y, 0, hwnd, nullptr);
+        DestroyMenu(menu);
+        if (cmd == kMenuOpen) {
+          ShowWindow(hwnd, SW_SHOW);
+          ShowWindow(hwnd, SW_RESTORE);
+          SetForegroundWindow(hwnd);
+        } else if (cmd == kMenuExit) {
+          DestroyWindow(hwnd);
+        }
+      }
+      return 0;
+
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

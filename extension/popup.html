@@ -3,20 +3,29 @@
 <head>
   <meta charset="utf-8" />
   <style>
-    body { font-family: system-ui, sans-serif; width: 240px; padding: 12px; margin: 0; }
-    h3 { margin: 0 0 10px; font-size: 14px; }
-    label { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 12px; }
-    button { width: 100%; padding: 8px; border: none; border-radius: 6px; background: #0e7c5b; color: #fff; font-weight: 600; cursor: pointer; }
+    body { font-family: system-ui, -apple-system, sans-serif; width: 270px; padding: 14px; margin: 0; background: #101815; color: #eef4f1; }
+    .hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+    h3 { margin: 0; font-size: 14px; }
+    .badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: #1e3a2f; color: #6ee7b7; }
+    .badge.off { background: #3f1d1d; color: #fca5a5; }
+    label { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 12px; cursor: pointer; }
+    button { width: 100%; padding: 9px; margin-bottom: 8px; border: none; border-radius: 8px; background: #0e7c5b; color: #fff; font-weight: 600; cursor: pointer; }
     button:hover { background: #0b6349; }
+    button.sec { background: #1e2925; color: #d1fae5; }
+    button.sec:hover { background: #273731; }
   </style>
 </head>
 <body>
-  <h3>Pak Download Manager</h3>
+  <div class="hdr">
+    <h3>Pak Download Manager</h3>
+    <span id="status" class="badge">Checking...</span>
+  </div>
   <label>
     <input type="checkbox" id="toggle" checked />
-    Catch browser downloads
+    Intercept browser downloads
   </label>
-  <button id="grab">Download Current Page Video</button>
+  <button id="grab">Download Page Video / Audio</button>
+  <button id="grabLinks" class="sec">Send Page Link to Pak</button>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -399,15 +399,22 @@ class MediaService {
   }
 
   /// Resolves a single YouTube video URL to its best matching direct stream URL
-  /// (used when batch-downloading playlists).
+  /// for the chosen [maxHeight] or [audioOnly] (used when batch-downloading playlists).
   static Future<MediaFormatOption?> resolveBestYouTubeStream(
     String videoUrl, {
+    int maxHeight = 720,
     bool audioOnly = false,
   }) async {
     final res = await _inspectYouTube(videoUrl);
     if (res.formats.isEmpty) return null;
     if (audioOnly) {
       return res.formats.last;
+    }
+    for (final f in res.formats) {
+      final h = int.tryParse(RegExp(r'(\d+)p').firstMatch(f.label)?.group(1) ?? '');
+      if (h != null && h <= maxHeight) {
+        return f;
+      }
     }
     return res.formats.first;
   }

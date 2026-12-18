@@ -462,9 +462,16 @@ class DownloadController extends ChangeNotifier {
 
   String _guessFilename(String rawUrl) {
     final uri = Uri.tryParse(rawUrl);
-    if (uri != null && uri.pathSegments.isNotEmpty) {
-      final last = uri.pathSegments.last.trim();
-      if (last.isNotEmpty) return last;
+    if (uri != null) {
+      if (uri.scheme == 'magnet') {
+        final dn = uri.queryParameters['dn']?.trim();
+        if (dn != null && dn.isNotEmpty) return dn;
+        return 'Torrent Download';
+      }
+      if (uri.pathSegments.isNotEmpty) {
+        final last = uri.pathSegments.last.trim();
+        if (last.isNotEmpty) return last;
+      }
     }
     return 'download.bin';
   }
