@@ -2,6 +2,7 @@ package com.pakdm.pak_download_manager
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -35,6 +36,9 @@ class MainActivity : FlutterActivity() {
                 "getInitialSharedText" -> {
                     result.success(sharedText)
                     sharedText = null
+                }
+                "getDeviceAbi" -> {
+                    result.success(Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
                 }
                 "openUrl" -> {
                     val url = call.arguments as? String

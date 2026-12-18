@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -36,25 +37,58 @@ class AppUpdateInfo {
 }
 
 /// Central Cloudflare Worker update service (zero hardcoded credentials).
+/// Automatically selects the Windows `.exe` installer on Windows and the
+/// matching CPU ABI `.apk` (`arm64-v8a`, `armeabi-v7a`, `x86_64`) on Android.
 class UpdateService {
   static const String appCode = 'pakdm';
   static const String _baseUrl =
       'https://app-updater.adrees-saleem20222.workers.dev/';
+  static const String _publicReleasesApi =
+      'https://api.github.com/repos/adrees20222/pak-download-manager-releases/releases/tags/';
+  static const _channel = MethodChannel('com.pakdm/share');
 
-  static Uri get updateEndpoint =>
-      Uri.parse('$_baseUrl?app=$appCode');
+  static Future<String> detectTargetArch() async {
+    if (Platform.isWindows) return 'x64';
+    if (Platform.isAndroid) {
+      try {
+        final abi = await _channel.invokeMethod<String>('getDeviceAbi');
+        if (abi != null && abi.isNotEmpty) return abi;
+      } catch (_) {}
+      return 'arm64-v8a';
+    }
+    return 'x64';
+  }
 
-  /// Checks the central Cloudflare Worker for a newer release.
-  /// Returns [AppUpdateInfo] if an update is available, or `null` otherwise.
+  static String currentPlatformName() {
+    if (Platform.isWindows) return 'windows';
+    if (Platform.isAndroid) return 'android';
+    if (Platform.isMacOS) return 'macos';
+    if (Platform.isLinux) return 'linux';
+    return 'unknown';
+  }
+
+  static Uri buildUpdateEndpoint({String? platform, String? arch}) {
+    final p = platform ?? currentPlatformName();
+    final a = arch ?? (p == 'android' ? 'arm64-v8a' : 'x64');
+    return Uri.parse('$_baseUrl?app=$appCode&platform=$p&arch=$a');
+  }
+
+  /// Checks the central Cloudflare Worker for a newer release matching this OS/ABI.
   static Future<AppUpdateInfo?> checkForUpdate({
     http.Client? client,
     String? currentVersionOverride,
+    String? platformOverride,
+    String? archOverride,
   }) async {
     final httpClient = client ?? http.Client();
     final shouldClose = client == null;
     try {
+      final platform = platformOverride ?? currentPlatformName();
+      final arch = archOverride ?? await detectTargetArch();
+      final endpoint = buildUpdateEndpoint(platform: platform, arch: arch);
+
       final response = await httpClient
-          .get(updateEndpoint)
+          .get(endpoint)
           .timeout(const Duration(seconds: 15));
 
       if (response.statusCode != 200) {
@@ -66,7 +100,7 @@ class UpdateService {
         return null;
       }
 
-      final info = AppUpdateInfo.fromJson(decoded);
+      var info = AppUpdateInfo.fromJson(decoded);
       if (info.tagName.isEmpty || info.downloadUrl.isEmpty) {
         return null;
       }
@@ -74,10 +108,35 @@ class UpdateService {
       final currentVersion = currentVersionOverride ??
           (await PackageInfo.fromPlatform()).version;
 
-      if (isNewerVersion(info.tagName, currentVersion)) {
-        return info;
+      if (!isNewerVersion(info.tagName, currentVersion)) {
+        return null;
       }
-      return null;
+
+      // If the worker returned an asset for a different OS or ABI, resolve the
+      // exact matching asset from the release's assets list (or public tag API).
+      if (!matchesTarget(info.downloadUrl, platform: platform, arch: arch)) {
+        final assetsList = decoded['assets'];
+        AppUpdateInfo? matched;
+        if (assetsList is List) {
+          matched = pickMatchingAsset(
+            baseInfo: info,
+            assets: assetsList.whereType<Map<String, dynamic>>().toList(),
+            platform: platform,
+            arch: arch,
+          );
+        }
+        matched ??= await _resolveFromPublicRelease(
+          httpClient,
+          info,
+          platform: platform,
+          arch: arch,
+        );
+        if (matched != null) {
+          info = matched;
+        }
+      }
+
+      return info;
     } finally {
       if (shouldClose) {
         httpClient.close();
@@ -85,8 +144,78 @@ class UpdateService {
     }
   }
 
+  /// Returns `true` if [downloadUrl] matches the expected OS installer or Android ABI.
+  static bool matchesTarget(
+    String downloadUrl, {
+    required String platform,
+    required String arch,
+  }) {
+    final lower = downloadUrl.toLowerCase();
+    switch (platform) {
+      case 'windows':
+        return lower.endsWith('.exe') || lower.endsWith('.msi');
+      case 'android':
+        return lower.endsWith('.apk') && lower.contains(arch.toLowerCase());
+      case 'macos':
+        return lower.endsWith('.dmg');
+      case 'linux':
+        return lower.endsWith('.appimage') || lower.endsWith('.tar.gz');
+      default:
+        return true;
+    }
+  }
+
+  /// Selects the best matching asset from a GitHub release `assets` JSON array.
+  static AppUpdateInfo? pickMatchingAsset({
+    required AppUpdateInfo baseInfo,
+    required List<Map<String, dynamic>> assets,
+    required String platform,
+    required String arch,
+  }) {
+    for (final asset in assets) {
+      final url = (asset['browser_download_url'] ?? asset['download_url'] ?? '')
+          .toString();
+      if (url.isEmpty) continue;
+      if (matchesTarget(url, platform: platform, arch: arch)) {
+        final size = (asset['size'] is num)
+            ? (asset['size'] as num).toInt()
+            : baseInfo.assetSize;
+        return AppUpdateInfo(
+          tagName: baseInfo.tagName,
+          name: baseInfo.name,
+          body: baseInfo.body,
+          assetSize: size,
+          downloadUrl: url,
+        );
+      }
+    }
+    return null;
+  }
+
+  static Future<AppUpdateInfo?> _resolveFromPublicRelease(
+    http.Client client,
+    AppUpdateInfo baseInfo, {
+    required String platform,
+    required String arch,
+  }) async {
+    try {
+      final uri = Uri.parse('$_publicReleasesApi${baseInfo.tagName}');
+      final resp = await client.get(uri).timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) return null;
+      final data = jsonDecode(resp.body);
+      if (data is! Map<String, dynamic> || data['assets'] is! List) return null;
+      return pickMatchingAsset(
+        baseInfo: baseInfo,
+        assets: (data['assets'] as List).whereType<Map<String, dynamic>>().toList(),
+        platform: platform,
+        arch: arch,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Compares two semantic version strings (ignoring leading `v` or `+build`).
-  /// Returns `true` when [remoteTag] is strictly newer than [currentVersion].
   static bool isNewerVersion(String remoteTag, String currentVersion) {
     final remoteParts = _parseSemver(remoteTag);
     final currentParts = _parseSemver(currentVersion);
@@ -111,8 +240,8 @@ class UpdateService {
     });
   }
 
-  /// Streams the APK from [downloadUrl] into the temporary directory,
-  /// reporting `(receivedBytes, totalBytes)` progress, then opens the installer.
+  /// Streams the platform installer (`.exe` on Windows, `.apk` on Android)
+  /// into the temporary directory, then launches it in-place.
   static Future<String> downloadAndInstall(
     AppUpdateInfo info, {
     required void Function(int received, int total) onProgress,
@@ -123,8 +252,10 @@ class UpdateService {
     }
 
     final tempDir = await getTemporaryDirectory();
-    final safeTag = info.tagName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
-    final filePath = '${tempDir.path}${Platform.pathSeparator}pakdm_$safeTag.apk';
+    final urlFilename = uri.pathSegments.isNotEmpty
+        ? uri.pathSegments.last.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_')
+        : 'pakdm_update';
+    final filePath = '${tempDir.path}${Platform.pathSeparator}$urlFilename';
     final partPath = '$filePath.part';
 
     final client = http.Client();
@@ -158,7 +289,12 @@ class UpdateService {
       }
       await partFile.rename(filePath);
 
-      await OpenFilex.open(filePath);
+      if (Platform.isWindows && filePath.toLowerCase().endsWith('.exe')) {
+        await Process.start(filePath, [], mode: ProcessStartMode.detached);
+        exit(0);
+      } else {
+        await OpenFilex.open(filePath);
+      }
       return filePath;
     } finally {
       await sink?.close();
