@@ -1,0 +1,7 @@
+{
+  "name": "com.pakdm.host",
+  "description": "Pak Download Manager Native Messaging Host",
+  "path": "pak-nmhost.exe",
+  "type": "stdio",
+  "allowed_origins": []
+}

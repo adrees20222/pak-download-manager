@@ -21,12 +21,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - name: Build Android APK
-        run: flutter build apk --release
+      - name: Build Split-ABI Android APKs
+        run: flutter build apk --release --split-per-abi
       - uses: actions/upload-artifact@v4
         with:
-          name: pakdm-android-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          name: pakdm-android-apks
+          path: build/app/outputs/flutter-apk/app-*-release.apk
 
   build-windows:
     runs-on: windows-latest
