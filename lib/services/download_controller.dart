@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/models/download_item.dart';
+import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -212,6 +213,155 @@ class DownloadController extends ChangeNotifier {
     notifyListeners();
     _saveState();
     return item.uiId;
+  }
+
+  /// Immediately queues all playlist entries in the UI and resolves/downloads
+  /// their streams concurrently in small batches.
+  Future<void> queuePlaylist({
+    required List<PlaylistEntry> entries,
+    required int maxHeight,
+    required bool audioOnly,
+    required bool preferMp3,
+  }) async {
+    final queuedItems = <(DownloadItem item, String pageUrl)>[];
+    for (final entry in entries.reversed) {
+      final safeTitle = MediaService.sanitizeTitle(entry.title);
+      final ext = audioOnly ? (preferMp3 ? 'mp3' : 'm4a') : 'mp4';
+      final item = DownloadItem(
+        uiId: _nextUiId++,
+        url: entry.url,
+        filename: '$safeTitle.$ext',
+        saveDir: defaultSaveDir,
+        category: audioOnly ? DownloadCategory.music : DownloadCategory.video,
+        maxConnections: defaultMaxConnections,
+        speedLimitBps: (globalSpeedLimitKbps * 1024).clamp(0, 1 << 30),
+        status: DownloadItemStatus.queued,
+      );
+      _items.insert(0, item);
+      queuedItems.add((item, entry.url));
+    }
+    notifyListeners();
+    _saveState();
+
+    // Process 3 playlist items concurrently so downloads start immediately.
+    const concurrency = 3;
+    for (var i = 0; i < queuedItems.length; i += concurrency) {
+      final batch = queuedItems.skip(i).take(concurrency);
+      await Future.wait(batch.map((pair) async {
+        final (item, pageUrl) = pair;
+        if (item.status == DownloadItemStatus.paused) return;
+        try {
+          item.status = DownloadItemStatus.running;
+          notifyListeners();
+          final stream = await MediaService.resolveBestYouTubeStream(
+            pageUrl,
+            maxHeight: maxHeight,
+            audioOnly: audioOnly,
+          );
+          if (stream == null) {
+            item.status = DownloadItemStatus.failed;
+            item.error = 'No matching stream found.';
+            notifyListeners();
+            return;
+          }
+          final ext = (audioOnly && preferMp3) ? 'mp3' : stream.extension;
+          final base = item.filename.replaceFirst(RegExp(r'\.[^.]+$'), '');
+          item.filename = '$base.$ext';
+          item.totalBytes = stream.sizeBytes;
+
+          if (!_ffi.isAvailable) {
+            await _startDartDownloadUrl(item, stream.directUrl);
+          } else {
+            final engineId = _ffi.startDownload(
+              url: stream.directUrl,
+              saveDir: item.saveDir,
+              filename: item.filename,
+              maxConnections: item.maxConnections,
+              speedLimitBps: item.speedLimitBps,
+            );
+            if (engineId == 0) {
+              item.status = DownloadItemStatus.failed;
+              item.error = 'Could not start stream.';
+            } else {
+              item.engineId = engineId;
+            }
+            notifyListeners();
+          }
+        } catch (e) {
+          item.status = DownloadItemStatus.failed;
+          item.error = e.toString();
+          notifyListeners();
+        }
+      }));
+    }
+    _saveState();
+  }
+
+  Future<void> _startDartDownloadUrl(DownloadItem item, String directUrl) async {
+    _dartCancelFlags[item.uiId] = false;
+    final client = http.Client();
+    IOSink? sink;
+    try {
+      final req = http.Request('GET', Uri.parse(directUrl));
+      req.headers['User-Agent'] =
+          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36';
+      final streamed = await client.send(req);
+      if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+        throw HttpException('HTTP ${streamed.statusCode}');
+      }
+      item.totalBytes = streamed.contentLength ?? item.totalBytes;
+      item.activeConnections = 1;
+
+      final dir = Directory(item.saveDir);
+      await dir.create(recursive: true);
+      final outPath = '${dir.path}${Platform.pathSeparator}${item.filename}';
+      final partFile = File('$outPath.pak.part');
+      sink = partFile.openWrite();
+
+      var lastBytes = 0;
+      var lastTick = DateTime.now();
+      await for (final chunk in streamed.stream) {
+        if (_dartCancelFlags[item.uiId] == true) {
+          item.status = DownloadItemStatus.paused;
+          item.speedBps = 0;
+          item.activeConnections = 0;
+          notifyListeners();
+          return;
+        }
+        sink.add(chunk);
+        item.downloadedBytes += chunk.length;
+        final now = DateTime.now();
+        final ms = now.difference(lastTick).inMilliseconds;
+        if (ms >= 300) {
+          item.speedBps =
+              (((item.downloadedBytes - lastBytes) * 1000) / ms).round();
+          lastBytes = item.downloadedBytes;
+          lastTick = now;
+          notifyListeners();
+        }
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      final target = File(outPath);
+      if (await target.exists()) await target.delete();
+      await partFile.rename(outPath);
+      item.finalPath = outPath;
+      item.status = DownloadItemStatus.completed;
+      item.speedBps = 0;
+      item.activeConnections = 0;
+      notifyListeners();
+    } catch (e) {
+      item.status = DownloadItemStatus.failed;
+      item.speedBps = 0;
+      item.activeConnections = 0;
+      item.error = e.toString();
+      notifyListeners();
+    } finally {
+      await sink?.close();
+      client.close();
+      _dartCancelFlags.remove(item.uiId);
+    }
   }
 
   Future<void> _startDartDownload(DownloadItem item) async {

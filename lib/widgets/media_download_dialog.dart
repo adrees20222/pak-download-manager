@@ -105,8 +105,8 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
     if (res == null) return;
 
     if (res.isPlaylist) {
-      Navigator.of(context).pop();
       final audioOnly = _playlistQuality.isAudioOnly;
+      final preferMp3 = _playlistQuality == MediaQuality.audioMp3;
       final maxHeight = switch (_playlistQuality) {
         MediaQuality.p1080 => 1080,
         MediaQuality.p720 => 720,
@@ -114,23 +114,13 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
         MediaQuality.p360 => 360,
         _ => 720,
       };
-      for (final entry in res.playlistEntries) {
-        final stream = await MediaService.resolveBestYouTubeStream(
-          entry.url,
-          maxHeight: maxHeight,
-          audioOnly: audioOnly,
-        );
-        if (stream != null) {
-          final safeTitle = MediaService.sanitizeTitle(entry.title);
-          final ext = _playlistQuality == MediaQuality.audioMp3
-              ? 'mp3'
-              : stream.extension;
-          widget.controller.addDownload(
-            url: stream.directUrl,
-            filename: '$safeTitle.$ext',
-          );
-        }
-      }
+      Navigator.of(context).pop();
+      widget.controller.queuePlaylist(
+        entries: res.playlistEntries,
+        maxHeight: maxHeight,
+        audioOnly: audioOnly,
+        preferMp3: preferMp3,
+      );
       return;
     }
 

@@ -1,6 +1,7 @@
 const toggle = document.getElementById("toggle");
 const grab = document.getElementById("grab");
-const grabLinks = document.getElementById("grabLinks");
+const scanBtn = document.getElementById("scan");
+const linksEl = document.getElementById("links");
 const statusEl = document.getElementById("status");
 
 fetch("http://127.0.0.1:41788/capture", { method: "OPTIONS" })
@@ -31,12 +32,52 @@ grab.addEventListener("click", () => {
   });
 });
 
-grabLinks.addEventListener("click", () => {
+scanBtn.addEventListener("click", () => {
+  linksEl.textContent = "Scanning page...";
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const tab = tabs[0];
-    if (!tab?.url) return;
-    chrome.runtime.sendMessage({ action: "downloadMedia", url: tab.url }, () => {
-      window.close();
-    });
+    if (!tab?.id) return;
+    chrome.scripting.executeScript(
+      {
+        target: { tabId: tab.id },
+        func: () => {
+          const exts = /\.(mp4|mkv|webm|mp3|m4a|flac|zip|rar|7z|pdf|apk|exe|msi|iso)(\?|$)/i;
+          const found = new Set();
+          document.querySelectorAll("a[href], video source[src], video[src], audio[src]").forEach((el) => {
+            const u = el.href || el.src;
+            if (u && u.startsWith("http") && exts.test(u)) found.add(u);
+          });
+          return Array.from(found).slice(0, 30);
+        }
+      },
+      (results) => {
+        const urls = results?.[0]?.result || [];
+        linksEl.innerHTML = "";
+        if (urls.length === 0) {
+          linksEl.textContent = "No direct file links found. Use Download Page Video above.";
+          return;
+        }
+        urls.forEach((u) => {
+          const row = document.createElement("div");
+          row.className = "link-row";
+          const name = document.createElement("span");
+          name.className = "link-name";
+          name.textContent = u.split("/").pop().split("?")[0] || u;
+          name.title = u;
+          const btn = document.createElement("button");
+          btn.className = "dl-btn";
+          btn.textContent = "Get";
+          btn.onclick = () => {
+            chrome.runtime.sendMessage({ action: "downloadDirect", url: u }, () => {
+              btn.textContent = "Sent";
+              btn.disabled = true;
+            });
+          };
+          row.appendChild(name);
+          row.appendChild(btn);
+          linksEl.appendChild(row);
+        });
+      }
+    );
   });
 });

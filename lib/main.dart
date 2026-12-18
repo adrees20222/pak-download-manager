@@ -58,6 +58,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   static const _shareChannel = MethodChannel('com.pakdm/share');
+  static const _windowChannel = MethodChannel('com.pakdm/window');
   final DownloadController _controller = DownloadController();
   late final LocalIpcServer _ipc;
   late final WifiHandoffService _handoff;
@@ -164,9 +165,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  void _handleBrowserCapture(Map<String, dynamic> payload) {
+  Future<void> _handleBrowserCapture(Map<String, dynamic> payload) async {
     final url = payload['url']?.toString() ?? '';
     if (url.isEmpty || !mounted) return;
+    if (Platform.isWindows) {
+      try {
+        await _windowChannel.invokeMethod('showAndFocus');
+      } catch (_) {}
+    }
+    if (!mounted) return;
     if (payload['kind'] == 'media' || MediaService.isMediaSiteUrl(url)) {
       MediaDownloadDialog.show(
         context,

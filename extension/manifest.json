@@ -1,14 +1,20 @@
 {
   "manifest_version": 3,
   "name": "Pak Download Manager Companion",
-  "version": "1.0.0",
-  "description": "Catch browser downloads, videos, and links with Pak Download Manager.",
+  "version": "1.0.8",
+  "description": "Catch browser downloads, videos, playlists, and links with Pak Download Manager.",
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
   "permissions": [
     "downloads",
     "nativeMessaging",
     "contextMenus",
     "cookies",
     "activeTab",
+    "scripting",
     "storage"
   ],
   "host_permissions": [
@@ -19,7 +25,12 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Pak Download Manager"
+    "default_title": "Pak Download Manager",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
   },
   "content_scripts": [
     {
