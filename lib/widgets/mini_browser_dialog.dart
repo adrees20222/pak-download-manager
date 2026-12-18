@@ -144,7 +144,7 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
                           Navigator.of(context).pop();
                           MediaDownloadDialog.show(
                             context,
-                            saveDir: widget.controller.defaultSaveDir,
+                            controller: widget.controller,
                             initialUrl: u,
                           );
                         },

@@ -66,9 +66,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       Navigator.of(context).pop();
       MediaDownloadDialog.show(
         context,
-        saveDir: _dirCtrl.text.trim().isNotEmpty
-            ? _dirCtrl.text.trim()
-            : widget.controller.defaultSaveDir,
+        controller: widget.controller,
         initialUrl: url,
       );
       return;

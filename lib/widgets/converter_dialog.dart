@@ -128,14 +128,19 @@ class _ConverterDialogState extends State<ConverterDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('Media Converter (Offline FFmpeg)'),
+      title: const Text('Media Converter'),
       content: SizedBox(
         width: 460,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            TextField(
+            if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) ...[
+              const Text(
+                'Local file conversion uses FFmpeg on Desktop (Windows, macOS, Linux).\n\nOn Android, use the Social & Video Downloader to download Audio (MP3 / M4A) directly!',
+              ),
+            ] else ...[
+              TextField(
               controller: _inputCtrl,
               enabled: !_busy,
               decoration: const InputDecoration(
@@ -171,14 +176,15 @@ class _ConverterDialogState extends State<ConverterDialog> {
                 label: const Text('Install FFmpeg Helper (1-click)'),
               ),
             ],
-            if (_status.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Text(
-                _status,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
+              if (_status.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _status,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
             ],
           ],
         ),
@@ -188,11 +194,12 @@ class _ConverterDialogState extends State<ConverterDialog> {
           onPressed: _busy ? null : () => Navigator.of(context).pop(),
           child: const Text('Close'),
         ),
-        FilledButton.icon(
-          onPressed: (_busy || !_tools.hasFfmpeg) ? null : _convert,
-          icon: const Icon(Icons.transform_rounded),
-          label: const Text('Convert'),
-        ),
+        if (Platform.isWindows || Platform.isLinux || Platform.isMacOS)
+          FilledButton.icon(
+            onPressed: (_busy || !_tools.hasFfmpeg) ? null : _convert,
+            icon: const Icon(Icons.transform_rounded),
+            label: const Text('Convert'),
+          ),
       ],
     );
   }

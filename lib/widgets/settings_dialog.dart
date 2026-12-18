@@ -107,7 +107,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 ),
               ],
             ),
-            if (Platform.isWindows)
+            if (Platform.isWindows) ...[
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Start Pak Download Manager on Windows boot'),
@@ -116,6 +116,20 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 value: _autostart,
                 onChanged: (v) => setState(() => _autostart = v),
               ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final exeDir = File(Platform.resolvedExecutable).parent.path;
+                  final extDir = '$exeDir\\extension';
+                  if (await Directory(extDir).exists()) {
+                    await Process.run('explorer', [extDir]);
+                  }
+                  await Process.run('cmd', ['/c', 'start', 'chrome://extensions']);
+                },
+                icon: const Icon(Icons.extension_outlined),
+                label: const Text('Setup Browser Extension (Chrome / Edge)'),
+              ),
+            ],
             if (Platform.isAndroid) ...[
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,

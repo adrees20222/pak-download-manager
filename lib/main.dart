@@ -98,7 +98,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (url == null || !mounted) return;
     MediaDownloadDialog.show(
       context,
-      saveDir: _controller.defaultSaveDir,
+      controller: _controller,
       initialUrl: url,
     );
   }
@@ -109,7 +109,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (payload['kind'] == 'media') {
       MediaDownloadDialog.show(
         context,
-        saveDir: _controller.defaultSaveDir,
+        controller: _controller,
         initialUrl: url,
       );
     } else {
@@ -205,7 +205,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 tooltip: 'Social & Video Downloader',
                 onPressed: () => MediaDownloadDialog.show(
                   context,
-                  saveDir: _controller.defaultSaveDir,
+                  controller: _controller,
                 ),
                 icon: const Icon(Icons.video_library_outlined),
               ),
@@ -473,13 +473,15 @@ class _DownloadCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 4),
-            Text(
-              item.url,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 10),
+            if (proMode) ...[
+              Text(
+                item.url,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 8),
+            ],
             LinearProgressIndicator(value: progress),
             if (proMode && item.segments.isNotEmpty) ...[
               const SizedBox(height: 6),
@@ -505,11 +507,15 @@ class _DownloadCard extends StatelessWidget {
               children: [
                 Expanded(
                   child: Text(
-                    item.status == DownloadItemStatus.running
-                        ? '$doneText / $totalText  •  ${DownloadItem.formatBytes(item.speedBps)}/s  •  ETA ${item.etaText}  •  ${item.activeConnections} conns'
-                        : item.error != null
+                    proMode
+                        ? (item.status == DownloadItemStatus.running
+                            ? '$doneText / $totalText  •  ${DownloadItem.formatBytes(item.speedBps)}/s  •  ETA ${item.etaText}  •  ${item.activeConnections} conns'
+                            : item.error != null
+                                ? item.error!
+                                : '$doneText / $totalText  •  ${item.category.label}')
+                        : (item.error != null
                             ? item.error!
-                            : '$doneText / $totalText',
+                            : '$doneText / $totalText${progress != null ? ' (${(progress * 100).toStringAsFixed(0)}%)' : ''}'),
                     style: Theme.of(context).textTheme.bodySmall,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,

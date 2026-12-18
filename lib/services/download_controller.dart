@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 import 'package:path_provider/path_provider.dart';
@@ -10,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 class DownloadController extends ChangeNotifier {
   final PakEngineFfi _ffi;
   final List<DownloadItem> _items = [];
+  final Map<int, bool> _dartCancelFlags = {};
   Timer? _pollTimer;
   int _nextUiId = 1;
 
@@ -171,6 +173,14 @@ class DownloadController extends ChangeNotifier {
     final isTorrent = trimmedUrl.startsWith('magnet:') ||
         trimmedUrl.toLowerCase().endsWith('.torrent');
 
+    if (!_ffi.isAvailable && !isTorrent) {
+      _items.insert(0, item);
+      notifyListeners();
+      _saveState();
+      _startDartDownload(item);
+      return;
+    }
+
     final engineId = isTorrent
         ? _ffi.startTorrent(source: item.url, saveDir: item.saveDir)
         : _ffi.startDownload(
@@ -186,7 +196,7 @@ class DownloadController extends ChangeNotifier {
       item.status = DownloadItemStatus.failed;
       item.error = _ffi.isAvailable
           ? 'Invalid download URL or parameters.'
-          : 'Native engine (pak_ffi) not loaded.';
+          : 'BitTorrent requires native engine (pak_ffi).';
     } else {
       item.engineId = engineId;
     }
@@ -196,7 +206,85 @@ class DownloadController extends ChangeNotifier {
     _saveState();
   }
 
+  Future<void> _startDartDownload(DownloadItem item) async {
+    _dartCancelFlags[item.uiId] = false;
+    final client = http.Client();
+    IOSink? sink;
+    try {
+      final uri = Uri.parse(item.url);
+      final req = http.Request('GET', uri);
+      req.headers['User-Agent'] =
+          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36';
+      final streamed = await client.send(req);
+      if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+        throw HttpException('HTTP ${streamed.statusCode}');
+      }
+
+      item.totalBytes = streamed.contentLength ?? item.totalBytes;
+      item.activeConnections = 1;
+
+      final dir = Directory(item.saveDir);
+      await dir.create(recursive: true);
+      final outPath = '${dir.path}${Platform.pathSeparator}${item.filename}';
+      final partFile = File('$outPath.pak.part');
+      sink = partFile.openWrite();
+
+      var lastBytes = 0;
+      var lastTick = DateTime.now();
+
+      await for (final chunk in streamed.stream) {
+        if (_dartCancelFlags[item.uiId] == true) {
+          item.status = DownloadItemStatus.paused;
+          item.speedBps = 0;
+          item.activeConnections = 0;
+          notifyListeners();
+          _saveState();
+          return;
+        }
+        sink.add(chunk);
+        item.downloadedBytes += chunk.length;
+
+        final now = DateTime.now();
+        final ms = now.difference(lastTick).inMilliseconds;
+        if (ms >= 300) {
+          item.speedBps =
+              (((item.downloadedBytes - lastBytes) * 1000) / ms).round();
+          lastBytes = item.downloadedBytes;
+          lastTick = now;
+          notifyListeners();
+        }
+      }
+
+      await sink.flush();
+      await sink.close();
+      sink = null;
+
+      final target = File(outPath);
+      if (await target.exists()) await target.delete();
+      await partFile.rename(outPath);
+
+      item.finalPath = outPath;
+      item.status = DownloadItemStatus.completed;
+      item.speedBps = 0;
+      item.activeConnections = 0;
+      notifyListeners();
+      _saveState();
+    } catch (e) {
+      item.status = DownloadItemStatus.failed;
+      item.speedBps = 0;
+      item.activeConnections = 0;
+      item.error = e.toString();
+      notifyListeners();
+      _saveState();
+    } finally {
+      await sink?.close();
+      client.close();
+      _dartCancelFlags.remove(item.uiId);
+    }
+  }
+
   void pauseOrCancel(DownloadItem item) {
+    _dartCancelFlags[item.uiId] = true;
     if (item.engineId != null) {
       _ffi.cancelDownload(item.engineId!);
     }
@@ -210,6 +298,14 @@ class DownloadController extends ChangeNotifier {
   void resumeOrRetry(DownloadItem item) {
     item.error = null;
     item.status = DownloadItemStatus.running;
+    if (!_ffi.isAvailable &&
+        !item.url.startsWith('magnet:') &&
+        !item.url.toLowerCase().endsWith('.torrent')) {
+      item.downloadedBytes = 0;
+      notifyListeners();
+      _startDartDownload(item);
+      return;
+    }
     final engineId = _ffi.startDownload(
       url: item.url,
       saveDir: item.saveDir,
