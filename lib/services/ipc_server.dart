@@ -1,0 +1,111 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+/// Token-protected localhost-only IPC server for browser Native Messaging (`pak-nmhost`).
+/// Rejects web `Origin` headers, validates `Host`, and requires `X-Pak-Token`.
+class LocalIpcServer {
+  static const int port = 41788;
+  HttpServer? _server;
+  String _token = '';
+
+  final void Function(Map<String, dynamic> payload) onCapture;
+
+  LocalIpcServer({required this.onCapture});
+
+  Future<void> start() async {
+    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
+      return;
+    }
+    _token = await _ensureToken();
+    try {
+      _server = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
+      _server!.listen(_handleRequest);
+    } catch (_) {
+      // Port may already be bound by another instance or test runner.
+    }
+  }
+
+  Future<File> _tokenFile() async {
+    final String base;
+    if (Platform.isWindows) {
+      base = Platform.environment['APPDATA'] ?? Directory.current.path;
+    } else {
+      final home = Platform.environment['HOME'] ?? Directory.current.path;
+      base = '$home/.local/share';
+    }
+    return File(
+        '$base${Platform.pathSeparator}pak_download_manager${Platform.pathSeparator}ipc_token');
+  }
+
+  Future<String> _ensureToken() async {
+    final file = await _tokenFile();
+    await file.parent.create(recursive: true);
+    if (await file.exists()) {
+      final existing = (await file.readAsString()).trim();
+      if (existing.length >= 32) return existing;
+    }
+    final rng = Random.secure();
+    final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    await file.writeAsString(hex, flush: true);
+    return hex;
+  }
+
+  Future<void> _handleRequest(HttpRequest req) async {
+    try {
+      // Block DNS rebinding and cross-origin browser requests.
+      final host = req.headers.value(HttpHeaders.hostHeader) ?? '';
+      if (host != '127.0.0.1:$port') {
+        req.response.statusCode = HttpStatus.forbidden;
+        await req.response.close();
+        return;
+      }
+      final origin = req.headers.value('origin');
+      if (origin != null && origin.isNotEmpty) {
+        req.response.statusCode = HttpStatus.forbidden;
+        await req.response.close();
+        return;
+      }
+
+      final provided = req.headers.value('x-pak-token') ?? '';
+      if (!_constantTimeEquals(provided, _token)) {
+        req.response.statusCode = HttpStatus.unauthorized;
+        await req.response.close();
+        return;
+      }
+
+      if (req.method == 'POST' && req.uri.path == '/capture') {
+        final body = await utf8.decoder.bind(req).join();
+        final decoded = jsonDecode(body);
+        if (decoded is Map<String, dynamic>) {
+          onCapture(decoded);
+          req.response.statusCode = HttpStatus.ok;
+          req.response.write('{"ok":true}');
+          await req.response.close();
+          return;
+        }
+      }
+
+      req.response.statusCode = HttpStatus.badRequest;
+      await req.response.close();
+    } catch (_) {
+      req.response.statusCode = HttpStatus.internalServerError;
+      await req.response.close();
+    }
+  }
+
+  bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length || a.isEmpty) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  Future<void> stop() async {
+    await _server?.close(force: true);
+    _server = null;
+  }
+}

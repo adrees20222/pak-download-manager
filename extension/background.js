@@ -1,0 +1,110 @@
+const HOST_NAME = "com.pakdm.host";
+
+const CAPTURE_EXTS = new Set([
+  "zip", "rar", "7z", "tar", "gz", "xz", "bz2",
+  "exe", "msi", "apk", "dmg", "deb", "appimage", "iso",
+  "mp4", "mkv", "webm", "avi", "mov", "mp3", "flac", "aac", "m4a",
+  "pdf", "docx", "xlsx", "pptx", "epub"
+]);
+
+let captureEnabled = true;
+chrome.storage.local.get({ captureEnabled: true }, (res) => {
+  captureEnabled = res.captureEnabled;
+});
+
+chrome.storage.onChanged.addListener((changes) => {
+  if (changes.captureEnabled) {
+    captureEnabled = changes.captureEnabled.newValue;
+  }
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.contextMenus.create({
+    id: "pak-download-link",
+    title: "Download with Pak Download Manager",
+    contexts: ["link", "video", "audio"]
+  });
+  chrome.contextMenus.create({
+    id: "pak-download-page-video",
+    title: "Download page media with Pak",
+    contexts: ["page"]
+  });
+});
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  const url = info.linkUrl || info.srcUrl || info.pageUrl;
+  if (!url) return;
+  const isMedia = info.menuItemId === "pak-download-page-video";
+  sendToPak({
+    kind: isMedia ? "media" : "download",
+    url,
+    referer: tab?.url || "",
+    ua: navigator.userAgent
+  });
+});
+
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  if (!captureEnabled || !item.url || !item.url.startsWith("http")) {
+    suggest();
+    return;
+  }
+
+  const filename = item.filename || "";
+  const dot = filename.lastIndexOf(".");
+  const ext = dot >= 0 ? filename.slice(dot + 1).toLowerCase() : "";
+
+  if (!CAPTURE_EXTS.has(ext)) {
+    suggest();
+    return;
+  }
+
+  chrome.cookies.getAll({ url: item.url }, (cookies) => {
+    const cookieHeader = (cookies || []).map((c) => `${c.name}=${c.value}`).join("; ");
+    sendToPak(
+      {
+        kind: "download",
+        url: item.finalUrl || item.url,
+        filename,
+        referer: item.referrer || "",
+        cookies: cookieHeader,
+        ua: navigator.userAgent
+      },
+      (accepted) => {
+        if (accepted) {
+          chrome.downloads.cancel(item.id, () => {
+            chrome.downloads.erase({ id: item.id });
+          });
+        } else {
+          suggest();
+        }
+      }
+    );
+  });
+
+  return true;
+});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.action === "downloadMedia" && msg.url) {
+    sendToPak(
+      {
+        kind: "media",
+        url: msg.url,
+        referer: sender.tab?.url || msg.url,
+        ua: navigator.userAgent
+      },
+      (ok) => sendResponse({ ok })
+    );
+    return true;
+  }
+});
+
+function sendToPak(payload, cb) {
+  chrome.runtime.sendNativeMessage(HOST_NAME, payload, (resp) => {
+    if (chrome.runtime.lastError || !resp?.ok) {
+      if (cb) cb(false);
+      return;
+    }
+    if (cb) cb(true);
+  });
+}

@@ -1,0 +1,368 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:pak_download_manager/models/download_item.dart';
+import 'package:pak_download_manager/services/pak_engine_ffi.dart';
+import 'package:path_provider/path_provider.dart';
+
+class DownloadController extends ChangeNotifier {
+  final PakEngineFfi _ffi;
+  final List<DownloadItem> _items = [];
+  Timer? _pollTimer;
+  int _nextUiId = 1;
+
+  bool proMode = true;
+  bool wifiOnlyMode = false;
+  bool batteryGuardEnabled = true;
+  bool vaultUnlocked = false;
+  int defaultMaxConnections = 8;
+  int globalSpeedLimitKbps = 0;
+  String defaultSaveDir = '';
+  DownloadCategory selectedCategory = DownloadCategory.all;
+  String searchQuery = '';
+
+  DownloadController({PakEngineFfi? ffi}) : _ffi = ffi ?? PakEngineFfi();
+
+  bool get engineReady => _ffi.isAvailable;
+
+  List<DownloadItem> get items {
+    return _items.where((item) {
+      if (item.isVaulted && !vaultUnlocked) {
+        return false;
+      }
+      if (selectedCategory != DownloadCategory.all &&
+          item.category != selectedCategory) {
+        return false;
+      }
+      if (searchQuery.trim().isNotEmpty) {
+        final q = searchQuery.trim().toLowerCase();
+        if (!item.filename.toLowerCase().contains(q) &&
+            !item.url.toLowerCase().contains(q)) {
+          return false;
+        }
+      }
+      return true;
+    }).toList();
+  }
+
+  int get totalSpeedBps => _items
+      .where((i) => i.status == DownloadItemStatus.running)
+      .fold(0, (sum, i) => sum + i.speedBps);
+
+  int get activeCount =>
+      _items.where((i) => i.status == DownloadItemStatus.running).length;
+
+  Future<void> init() async {
+    await _resolveDefaultSaveDir();
+    await _loadState();
+    _pollTimer?.cancel();
+    _pollTimer = Timer.periodic(
+      const Duration(milliseconds: 250),
+      (_) => _drainEngineEvents(),
+    );
+  }
+
+  Future<void> _resolveDefaultSaveDir() async {
+    if (defaultSaveDir.isNotEmpty) return;
+    try {
+      final dl = await getDownloadsDirectory();
+      if (dl != null) {
+        defaultSaveDir = dl.path;
+        return;
+      }
+    } catch (_) {}
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      defaultSaveDir = docs.path;
+    } catch (_) {
+      defaultSaveDir = Directory.current.path;
+    }
+  }
+
+  Future<File> _stateFile() async {
+    final support = await getApplicationSupportDirectory();
+    return File('${support.path}${Platform.pathSeparator}downloads_ui.json');
+  }
+
+  Future<void> _loadState() async {
+    try {
+      final file = await _stateFile();
+      if (!await file.exists()) return;
+      final raw = jsonDecode(await file.readAsString());
+      if (raw is Map<String, dynamic>) {
+        final list = raw['items'];
+        if (list is List) {
+          _items
+            ..clear()
+            ..addAll(list
+                .whereType<Map<String, dynamic>>()
+                .map(DownloadItem.fromJson));
+          final maxId =
+              _items.fold<int>(0, (m, i) => i.uiId > m ? i.uiId : m);
+          _nextUiId = maxId + 1;
+        }
+        proMode = raw['proMode'] as bool? ?? true;
+        defaultMaxConnections =
+            (raw['defaultMaxConnections'] as num?)?.toInt() ?? 8;
+        globalSpeedLimitKbps =
+            (raw['globalSpeedLimitKbps'] as num?)?.toInt() ?? 0;
+        final savedDir = raw['defaultSaveDir']?.toString() ?? '';
+        if (savedDir.isNotEmpty) defaultSaveDir = savedDir;
+        notifyListeners();
+      }
+    } catch (_) {
+      // Ignore corrupt/missing state on startup.
+    }
+  }
+
+  Future<void> _saveState() async {
+    try {
+      final file = await _stateFile();
+      await file.parent.create(recursive: true);
+      final tmp = File('${file.path}.tmp');
+      final payload = jsonEncode({
+        'proMode': proMode,
+        'defaultMaxConnections': defaultMaxConnections,
+        'globalSpeedLimitKbps': globalSpeedLimitKbps,
+        'defaultSaveDir': defaultSaveDir,
+        'items': _items.map((e) => e.toJson()).toList(),
+      });
+      await tmp.writeAsString(payload, flush: true);
+      await tmp.rename(file.path);
+    } catch (_) {}
+  }
+
+  void addDownload({
+    required String url,
+    String? filename,
+    String? saveDir,
+    int? maxConnections,
+    int? speedLimitKbps,
+    String? expectedSha256,
+  }) {
+    final trimmedUrl = url.trim();
+    if (trimmedUrl.isEmpty) return;
+
+    final resolvedName = (filename != null && filename.trim().isNotEmpty)
+        ? filename.trim()
+        : _guessFilename(trimmedUrl);
+    final dir = (saveDir != null && saveDir.trim().isNotEmpty)
+        ? saveDir.trim()
+        : defaultSaveDir;
+    final conns = maxConnections ?? defaultMaxConnections;
+    final limitBps =
+        ((speedLimitKbps ?? globalSpeedLimitKbps) * 1024).clamp(0, 1 << 30);
+
+    final item = DownloadItem(
+      uiId: _nextUiId++,
+      url: trimmedUrl,
+      filename: resolvedName,
+      saveDir: dir,
+      category: DownloadCategory.fromFilename(resolvedName),
+      maxConnections: conns,
+      speedLimitBps: limitBps,
+      expectedSha256:
+          expectedSha256?.trim().isEmpty == true ? null : expectedSha256?.trim(),
+      status: DownloadItemStatus.running,
+    );
+
+    final engineId = _ffi.startDownload(
+      url: item.url,
+      saveDir: item.saveDir,
+      filename: filename?.trim().isEmpty == true ? null : filename?.trim(),
+      maxConnections: item.maxConnections,
+      speedLimitBps: item.speedLimitBps,
+      expectedSha256: item.expectedSha256,
+    );
+
+    if (engineId == 0) {
+      item.status = DownloadItemStatus.failed;
+      item.error = _ffi.isAvailable
+          ? 'Invalid download URL or parameters.'
+          : 'Native engine (pak_ffi) not loaded.';
+    } else {
+      item.engineId = engineId;
+    }
+
+    _items.insert(0, item);
+    notifyListeners();
+    _saveState();
+  }
+
+  void pauseOrCancel(DownloadItem item) {
+    if (item.engineId != null) {
+      _ffi.cancelDownload(item.engineId!);
+    }
+    item.status = DownloadItemStatus.paused;
+    item.speedBps = 0;
+    item.activeConnections = 0;
+    notifyListeners();
+    _saveState();
+  }
+
+  void resumeOrRetry(DownloadItem item) {
+    item.error = null;
+    item.status = DownloadItemStatus.running;
+    final engineId = _ffi.startDownload(
+      url: item.url,
+      saveDir: item.saveDir,
+      filename: item.filename,
+      maxConnections: item.maxConnections,
+      speedLimitBps: item.speedLimitBps,
+      expectedSha256: item.expectedSha256,
+    );
+    if (engineId == 0) {
+      item.status = DownloadItemStatus.failed;
+      item.error = 'Could not start download.';
+    } else {
+      item.engineId = engineId;
+    }
+    notifyListeners();
+    _saveState();
+  }
+
+  void removeItem(DownloadItem item) {
+    if (item.status == DownloadItemStatus.running && item.engineId != null) {
+      _ffi.cancelDownload(item.engineId!);
+    }
+    _items.removeWhere((e) => e.uiId == item.uiId);
+    notifyListeners();
+    _saveState();
+  }
+
+  void setCategory(DownloadCategory cat) {
+    selectedCategory = cat;
+    notifyListeners();
+  }
+
+  void setSearchQuery(String q) {
+    searchQuery = q;
+    notifyListeners();
+  }
+
+  void toggleProMode() {
+    proMode = !proMode;
+    notifyListeners();
+    _saveState();
+  }
+
+  void toggleVaultLock(bool unlocked) {
+    vaultUnlocked = unlocked;
+    notifyListeners();
+  }
+
+  void toggleItemVault(DownloadItem item) {
+    item.isVaulted = !item.isVaulted;
+    notifyListeners();
+    _saveState();
+  }
+
+  void updateSettings({
+    required int maxConnections,
+    required int globalLimitKbps,
+    required String saveDir,
+    bool? wifiOnly,
+    bool? batteryGuard,
+  }) {
+    defaultMaxConnections = maxConnections.clamp(1, 32);
+    globalSpeedLimitKbps = globalLimitKbps.clamp(0, 1000000);
+    if (wifiOnly != null) wifiOnlyMode = wifiOnly;
+    if (batteryGuard != null) batteryGuardEnabled = batteryGuard;
+    if (saveDir.trim().isNotEmpty) {
+      defaultSaveDir = saveDir.trim();
+    }
+    notifyListeners();
+    _saveState();
+  }
+
+  void _drainEngineEvents() {
+    final events = _ffi.pollEvents();
+    if (events.isEmpty) return;
+
+    var changed = false;
+    var shouldSave = false;
+
+    for (final ev in events) {
+      final id = (ev['id'] as num?)?.toInt();
+      if (id == null) continue;
+      final idx = _items.indexWhere((i) => i.engineId == id);
+      if (idx < 0) continue;
+      final item = _items[idx];
+
+      switch (ev['type']) {
+        case 'progress':
+          item.downloadedBytes =
+              (ev['downloaded_bytes'] as num?)?.toInt() ?? item.downloadedBytes;
+          item.totalBytes = (ev['total_bytes'] as num?)?.toInt();
+          item.speedBps = (ev['speed_bps'] as num?)?.toInt() ?? 0;
+          item.activeConnections =
+              (ev['active_connections'] as num?)?.toInt() ?? 0;
+          final segs = ev['segments'];
+          if (segs is List) {
+            item.segments = segs
+                .whereType<Map<String, dynamic>>()
+                .map(SegmentInfo.fromJson)
+                .toList();
+          }
+          changed = true;
+          break;
+        case 'completed':
+          item.status = DownloadItemStatus.completed;
+          item.speedBps = 0;
+          item.activeConnections = 0;
+          item.finalPath = ev['final_path']?.toString();
+          if (item.finalPath != null) {
+            final sep = Platform.pathSeparator;
+            final name = item.finalPath!.split(sep).last;
+            if (name.isNotEmpty) {
+              item.filename = name;
+              item.category = DownloadCategory.fromFilename(name);
+            }
+          }
+          if (item.totalBytes != null) {
+            item.downloadedBytes = item.totalBytes!;
+          }
+          changed = true;
+          shouldSave = true;
+          break;
+        case 'failed':
+          item.status = DownloadItemStatus.failed;
+          item.speedBps = 0;
+          item.activeConnections = 0;
+          item.error = ev['error']?.toString() ?? 'Download failed';
+          changed = true;
+          shouldSave = true;
+          break;
+        case 'cancelled':
+          if (item.status == DownloadItemStatus.running) {
+            item.status = DownloadItemStatus.paused;
+          }
+          item.speedBps = 0;
+          item.activeConnections = 0;
+          changed = true;
+          shouldSave = true;
+          break;
+      }
+    }
+
+    if (changed) notifyListeners();
+    if (shouldSave) _saveState();
+  }
+
+  String _guessFilename(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl);
+    if (uri != null && uri.pathSegments.isNotEmpty) {
+      final last = uri.pathSegments.last.trim();
+      if (last.isNotEmpty) return last;
+    }
+    return 'download.bin';
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    super.dispose();
+  }
+}

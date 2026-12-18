@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["pak-core", "pak-ffi", "pak-nmhost"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
