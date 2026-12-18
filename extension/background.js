@@ -100,11 +100,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 function sendToPak(payload, cb) {
-  chrome.runtime.sendNativeMessage(HOST_NAME, payload, (resp) => {
-    if (chrome.runtime.lastError || !resp?.ok) {
-      if (cb) cb(false);
-      return;
-    }
-    if (cb) cb(true);
-  });
+  fetch("http://127.0.0.1:41788/capture", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  })
+    .then((res) => {
+      if (res.ok) {
+        if (cb) cb(true);
+        return;
+      }
+      throw new Error("HTTP " + res.status);
+    })
+    .catch(() => {
+      chrome.runtime.sendNativeMessage(HOST_NAME, payload, (resp) => {
+        if (chrome.runtime.lastError || !resp?.ok) {
+          if (cb) cb(false);
+          return;
+        }
+        if (cb) cb(true);
+      });
+    });
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import 'package:open_filex/open_filex.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/ipc_server.dart';
+import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/update_service.dart';
 import 'package:pak_download_manager/services/wifi_handoff_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
@@ -53,16 +55,19 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   static const _shareChannel = MethodChannel('com.pakdm/share');
   final DownloadController _controller = DownloadController();
   late final LocalIpcServer _ipc;
   late final WifiHandoffService _handoff;
+  Timer? _clipboardTimer;
+  String _lastClipboardUrl = '';
   bool _checkingUpdate = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _controller.init();
     _ipc = LocalIpcServer(onCapture: _handleBrowserCapture);
     _ipc.start();
@@ -73,7 +78,62 @@ class _HomeScreenState extends State<HomeScreen> {
       }),
     );
     _initAndroidShareListener();
+    _initClipboardWatcher();
     _checkUpdatesSilently();
+  }
+
+  void _initClipboardWatcher() {
+    _checkClipboardNow();
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      _clipboardTimer = Timer.periodic(
+        const Duration(milliseconds: 1500),
+        (_) => _checkClipboardNow(),
+      );
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _checkClipboardNow();
+    }
+  }
+
+  Future<void> _checkClipboardNow() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final raw = data?.text?.trim() ?? '';
+      if (raw.isEmpty || raw == _lastClipboardUrl) return;
+      final isLink = raw.startsWith('http://') ||
+          raw.startsWith('https://') ||
+          raw.startsWith('magnet:');
+      if (!isLink || raw.contains('\n') || raw.contains(' ')) return;
+
+      _lastClipboardUrl = raw;
+      if (!mounted) return;
+
+      if (MediaService.isMediaSiteUrl(raw)) {
+        MediaDownloadDialog.show(
+          context,
+          controller: _controller,
+          initialUrl: raw,
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Link detected: $raw',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            action: SnackBarAction(
+              label: 'Download',
+              onPressed: () => _controller.addDownload(url: raw),
+            ),
+          ),
+        );
+      }
+    } catch (_) {}
   }
 
   Future<void> _initAndroidShareListener() async {
@@ -122,6 +182,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _clipboardTimer?.cancel();
     _ipc.stop();
     _handoff.stopReceiver();
     _controller.dispose();

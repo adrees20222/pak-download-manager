@@ -108,19 +108,185 @@ class MediaService {
     return cleaned.length > 90 ? cleaned.substring(0, 90) : cleaned;
   }
 
+  static final Map<String, ({DateTime at, MediaInspectionResult result})> _cache = {};
+
   /// Inspects a YouTube, TikTok, Instagram, or Facebook URL and returns
   /// available resolutions with exact file sizes (or playlist items).
   static Future<MediaInspectionResult> inspectUrl(String rawUrl) async {
     final url = rawUrl.trim();
-    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    final cached = _cache[url];
+    if (cached != null &&
+        DateTime.now().difference(cached.at) < const Duration(minutes: 15)) {
+      return cached.result;
+    }
 
+    MediaInspectionResult res;
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      try {
+        res = await _inspectWithYtDlp(url);
+        _cache[url] = (at: DateTime.now(), result: res);
+        return res;
+      } catch (_) {
+        // Fall through to pure-Dart extractors if yt-dlp fails.
+      }
+    }
+
+    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
     if (host.contains('youtube.com') || host.contains('youtu.be')) {
-      return _inspectYouTube(url);
+      res = await _inspectYouTube(url);
+    } else if (host.contains('tiktok.com')) {
+      res = await _inspectTikTok(url);
+    } else {
+      res = await _inspectGenericSocial(url);
     }
-    if (host.contains('tiktok.com')) {
-      return _inspectTikTok(url);
+    _cache[url] = (at: DateTime.now(), result: res);
+    return res;
+  }
+
+  static Future<MediaInspectionResult> _inspectWithYtDlp(String url) async {
+    var tools = await detectTools();
+    if (!tools.hasYtDlp && Platform.isWindows) {
+      await installOrUpdateYtDlp();
+      tools = await detectTools();
     }
-    return _inspectGenericSocial(url);
+    final ytDlp = tools.ytDlpPath;
+    if (ytDlp == null) {
+      throw Exception('yt-dlp not available');
+    }
+
+    final proc = await Process.run(
+      ytDlp,
+      ['-J', '--ignore-config', '--no-warnings', '--flat-playlist', '--', url],
+      environment: {'PYTHONIOENCODING': 'utf-8'},
+    ).timeout(const Duration(seconds: 45));
+
+    if (proc.exitCode != 0) {
+      throw Exception(proc.stderr.toString().trim());
+    }
+
+    final json = jsonDecode(proc.stdout.toString());
+    if (json is! Map<String, dynamic>) {
+      throw Exception('Invalid yt-dlp metadata');
+    }
+
+    final title = (json['title'] ?? 'video').toString();
+    if (json['_type'] == 'playlist' && json['entries'] is List) {
+      final entries = <PlaylistEntry>[];
+      for (final e in (json['entries'] as List).take(50)) {
+        if (e is Map<String, dynamic>) {
+          final eUrl = (e['webpage_url'] ?? e['url'] ?? '').toString();
+          if (eUrl.startsWith('http')) {
+            entries.add(PlaylistEntry(
+              title: (e['title'] ?? 'video').toString(),
+              url: eUrl,
+            ));
+          }
+        }
+      }
+      if (entries.isNotEmpty) {
+        return MediaInspectionResult(
+          title: title,
+          isPlaylist: true,
+          playlistEntries: entries,
+        );
+      }
+    }
+
+    final formatsRaw = (json['formats'] as List?) ?? const [];
+    final byHeight = <int, MediaFormatOption>{};
+    MediaFormatOption? bestAudio;
+
+    for (final f in formatsRaw.whereType<Map<String, dynamic>>()) {
+      final fUrl = (f['url'] ?? '').toString();
+      if (!fUrl.startsWith('http')) continue;
+      final vcodec = (f['vcodec'] ?? 'none').toString();
+      final acodec = (f['acodec'] ?? 'none').toString();
+      final ext = (f['ext'] ?? 'mp4').toString();
+      final size = (f['filesize'] as num?)?.toInt() ??
+          (f['filesize_approx'] as num?)?.toInt();
+
+      if (vcodec != 'none' && acodec != 'none') {
+        final h = (f['height'] as num?)?.toInt() ?? 0;
+        if (h > 0) {
+          byHeight[h] = MediaFormatOption(
+            label: '${h}p (${ext.toUpperCase()})',
+            extension: ext,
+            sizeBytes: size,
+            directUrl: fUrl,
+          );
+        }
+      } else if (vcodec == 'none' && acodec != 'none') {
+        bestAudio = MediaFormatOption(
+          label: 'Audio Only (${ext.toUpperCase()})',
+          extension: ext == 'webm' ? 'm4a' : ext,
+          sizeBytes: size,
+          directUrl: fUrl,
+        );
+      }
+    }
+
+    final sortedHeights = byHeight.keys.toList()..sort((a, b) => b.compareTo(a));
+    final formats = <MediaFormatOption>[
+      for (final h in sortedHeights) byHeight[h]!,
+      ?bestAudio,
+    ];
+
+    if (formats.isEmpty) {
+      final fallbackUrl = (json['url'] ?? '').toString();
+      if (fallbackUrl.startsWith('http')) {
+        formats.add(MediaFormatOption(
+          label: 'Best (${(json['ext'] ?? 'mp4').toString().toUpperCase()})',
+          extension: (json['ext'] ?? 'mp4').toString(),
+          sizeBytes: (json['filesize'] as num?)?.toInt(),
+          directUrl: fallbackUrl,
+        ));
+      }
+    }
+
+    if (formats.isEmpty) {
+      throw Exception('No direct streams returned.');
+    }
+
+    return MediaInspectionResult(title: title, formats: formats);
+  }
+
+  static Future<String> installOrUpdateYtDlp() async {
+    final dir = await toolsDir();
+    final assetName = Platform.isWindows
+        ? 'yt-dlp.exe'
+        : Platform.isMacOS
+            ? 'yt-dlp_macos'
+            : 'yt-dlp';
+    final targetName = Platform.isWindows ? 'yt-dlp.exe' : 'yt-dlp';
+    final target = File('${dir.path}${Platform.pathSeparator}$targetName');
+    final part = File('${target.path}.part');
+
+    final uri = Uri.parse(
+        'https://github.com/yt-dlp/yt-dlp/releases/latest/download/$assetName');
+    final client = http.Client();
+    IOSink? sink;
+    try {
+      final streamed = await client.send(http.Request('GET', uri));
+      if (streamed.statusCode != 200) {
+        throw HttpException('Failed to download yt-dlp: HTTP ${streamed.statusCode}');
+      }
+      sink = part.openWrite();
+      await for (final chunk in streamed.stream) {
+        sink.add(chunk);
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      if (await target.exists()) await target.delete();
+      await part.rename(target.path);
+      if (!Platform.isWindows) {
+        await Process.run('chmod', ['+x', target.path]);
+      }
+      return target.path;
+    } finally {
+      await sink?.close();
+      client.close();
+    }
   }
 
   static Future<MediaInspectionResult> _inspectYouTube(String url) async {
@@ -144,7 +310,10 @@ class MediaService {
       }
 
       final video = await yt.videos.get(url);
-      final manifest = await yt.videos.streams.getManifest(video.id);
+      final manifest = await yt.videos.streams.getManifest(
+        video.id,
+        ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios],
+      );
 
       final formats = <MediaFormatOption>[];
 

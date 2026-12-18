@@ -61,18 +61,22 @@ class LocalIpcServer {
         await req.response.close();
         return;
       }
-      final origin = req.headers.value('origin');
-      if (origin != null && origin.isNotEmpty) {
+      final origin = req.headers.value('origin') ?? '';
+      final isExtension = origin.startsWith('chrome-extension://') ||
+          origin.startsWith('moz-extension://');
+      if (origin.isNotEmpty && !isExtension) {
         req.response.statusCode = HttpStatus.forbidden;
         await req.response.close();
         return;
       }
 
-      final provided = req.headers.value('x-pak-token') ?? '';
-      if (!_constantTimeEquals(provided, _token)) {
-        req.response.statusCode = HttpStatus.unauthorized;
-        await req.response.close();
-        return;
+      if (!isExtension) {
+        final provided = req.headers.value('x-pak-token') ?? '';
+        if (!_constantTimeEquals(provided, _token)) {
+          req.response.statusCode = HttpStatus.unauthorized;
+          await req.response.close();
+          return;
+        }
       }
 
       if (req.method == 'POST' && req.uri.path == '/capture') {
