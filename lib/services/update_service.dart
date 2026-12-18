@@ -12,6 +12,7 @@ class AppUpdateInfo {
   final String tagName;
   final String name;
   final String body;
+  final String assetName;
   final int assetSize;
   final String downloadUrl;
 
@@ -19,6 +20,7 @@ class AppUpdateInfo {
     required this.tagName,
     required this.name,
     required this.body,
+    this.assetName = '',
     required this.assetSize,
     required this.downloadUrl,
   });
@@ -28,6 +30,7 @@ class AppUpdateInfo {
       tagName: (json['tag_name'] ?? '').toString(),
       name: (json['name'] ?? '').toString(),
       body: (json['body'] ?? '').toString(),
+      assetName: (json['asset_name'] ?? '').toString(),
       assetSize: (json['asset_size'] is num)
           ? (json['asset_size'] as num).toInt()
           : int.tryParse('${json['asset_size'] ?? 0}') ?? 0,
@@ -114,7 +117,9 @@ class UpdateService {
 
       // If the worker returned an asset for a different OS or ABI, resolve the
       // exact matching asset from the release's assets list (or public tag API).
-      if (!matchesTarget(info.downloadUrl, platform: platform, arch: arch)) {
+      final targetToCheck =
+          info.assetName.isNotEmpty ? info.assetName : info.downloadUrl;
+      if (!matchesTarget(targetToCheck, platform: platform, arch: arch)) {
         final assetsList = decoded['assets'];
         AppUpdateInfo? matched;
         if (assetsList is List) {
@@ -252,10 +257,15 @@ class UpdateService {
     }
 
     final tempDir = await getTemporaryDirectory();
-    final urlFilename = uri.pathSegments.isNotEmpty
-        ? uri.pathSegments.last.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_')
-        : 'pakdm_update';
-    final filePath = '${tempDir.path}${Platform.pathSeparator}$urlFilename';
+    final rawName = info.assetName.isNotEmpty
+        ? info.assetName
+        : (uri.pathSegments.isNotEmpty && uri.pathSegments.last.contains('.')
+            ? uri.pathSegments.last
+            : (Platform.isWindows
+                ? 'PakDownloadManager-Setup-${info.tagName}.exe'
+                : 'pakdm-${info.tagName}.apk'));
+    final safeName = rawName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final filePath = '${tempDir.path}${Platform.pathSeparator}$safeName';
     final partPath = '$filePath.part';
 
     final client = http.Client();
