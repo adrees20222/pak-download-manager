@@ -1,5 +1,5 @@
 #define MyAppName "Pak Download Manager"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Muhammad Adrees (madreesdigipro)"
 #define MyAppURL "https://madreesdigipro.blogspot.com/"
 #define MyAppExeName "pak_download_manager.exe"
@@ -36,6 +36,7 @@ Name: "autostart"; Description: "Start Pak Download Manager automatically when W
 
 [Files]
 Source: "..\..\build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\extension\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "com.pakdm.host.json"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

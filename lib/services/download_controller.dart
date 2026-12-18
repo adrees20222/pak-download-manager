@@ -168,14 +168,19 @@ class DownloadController extends ChangeNotifier {
       status: DownloadItemStatus.running,
     );
 
-    final engineId = _ffi.startDownload(
-      url: item.url,
-      saveDir: item.saveDir,
-      filename: filename?.trim().isEmpty == true ? null : filename?.trim(),
-      maxConnections: item.maxConnections,
-      speedLimitBps: item.speedLimitBps,
-      expectedSha256: item.expectedSha256,
-    );
+    final isTorrent = trimmedUrl.startsWith('magnet:') ||
+        trimmedUrl.toLowerCase().endsWith('.torrent');
+
+    final engineId = isTorrent
+        ? _ffi.startTorrent(source: item.url, saveDir: item.saveDir)
+        : _ffi.startDownload(
+            url: item.url,
+            saveDir: item.saveDir,
+            filename: filename?.trim().isEmpty == true ? null : filename?.trim(),
+            maxConnections: item.maxConnections,
+            speedLimitBps: item.speedLimitBps,
+            expectedSha256: item.expectedSha256,
+          );
 
     if (engineId == 0) {
       item.status = DownloadItemStatus.failed;

@@ -5,11 +5,14 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 enum MediaQuality {
-  best('Best Video (MP4)', 'bv*+ba/b'),
-  p1080('1080p HD', 'bv*[height<=1080]+ba/b[height<=1080]'),
-  p720('720p HD', 'bv*[height<=720]+ba/b[height<=720]'),
-  p480('480p SD', 'bv*[height<=480]+ba/b[height<=480]'),
-  audioMp3('Audio Only (MP3)', 'ba/b'),
+  best('Best Available (Auto)', 'bv*+ba/b'),
+  p2160('2160p (4K UHD)', 'bv*[height<=2160]+ba/b[height<=2160]'),
+  p1440('1440p (2K QHD)', 'bv*[height<=1440]+ba/b[height<=1440]'),
+  p1080('1080p (Full HD)', 'bv*[height<=1080]+ba/b[height<=1080]'),
+  p720('720p (HD)', 'bv*[height<=720]+ba/b[height<=720]'),
+  p480('480p (SD)', 'bv*[height<=480]+ba/b[height<=480]'),
+  p360('360p (Low Data)', 'bv*[height<=360]+ba/b[height<=360]'),
+  audioMp3('Audio Only (MP3 320kbps)', 'ba/b'),
   audioM4a('Audio Only (M4A)', 'ba/b');
 
   final String label;
@@ -33,6 +36,76 @@ class MediaToolStatus {
 /// Manages local `yt-dlp` and `ffmpeg` execution for 100% offline
 /// TikTok (no-watermark), Facebook, Instagram, and YouTube playlist/video downloads.
 class MediaService {
+  static const _mediaHosts = [
+    'youtube.com',
+    'youtu.be',
+    'tiktok.com',
+    'instagram.com',
+    'facebook.com',
+    'fb.watch',
+    'twitter.com',
+    'x.com',
+    'vimeo.com',
+    'dailymotion.com',
+    'twitch.tv',
+    'soundcloud.com',
+  ];
+
+  /// Returns `true` if [rawUrl] belongs to a supported social/video platform.
+  static bool isMediaSiteUrl(String rawUrl) {
+    final host = Uri.tryParse(rawUrl.trim())?.host.toLowerCase() ?? '';
+    return _mediaHosts.any((h) => host == h || host.endsWith('.$h'));
+  }
+
+  /// Downloads official `ffmpeg` build into `tools/` on Windows.
+  static Future<String> installFfmpeg({
+    void Function(String status)? onStatus,
+  }) async {
+    if (!Platform.isWindows) {
+      throw UnsupportedError('Install ffmpeg using your system package manager.');
+    }
+    final dir = await toolsDir();
+    final zipFile = File('${dir.path}\\ffmpeg_tmp.zip');
+    final target = File('${dir.path}\\ffmpeg.exe');
+
+    onStatus?.call('Downloading FFmpeg archive...');
+    final uri = Uri.parse(
+        'https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip');
+    final client = http.Client();
+    IOSink? sink;
+    try {
+      final streamed = await client.send(http.Request('GET', uri));
+      if (streamed.statusCode != 200) {
+        throw HttpException('Failed to download ffmpeg: HTTP ${streamed.statusCode}');
+      }
+      var got = 0;
+      sink = zipFile.openWrite();
+      await for (final chunk in streamed.stream) {
+        sink.add(chunk);
+        got += chunk.length;
+        onStatus?.call('Downloading FFmpeg: ${(got / (1024 * 1024)).toStringAsFixed(1)} MB');
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+
+      onStatus?.call('Extracting ffmpeg.exe...');
+      final res = await Process.run('powershell', [
+        '-NoProfile',
+        '-Command',
+        "Expand-Archive -Path '${zipFile.path}' -DestinationPath '${dir.path}\\ff_ext' -Force; "
+            "Get-ChildItem -Recurse -Filter ffmpeg.exe '${dir.path}\\ff_ext' | Select-Object -First 1 | Copy-Item -Destination '${target.path}' -Force; "
+            "Remove-Item -Recurse -Force '${dir.path}\\ff_ext', '${zipFile.path}'",
+      ]);
+      if (res.exitCode != 0 || !await target.exists()) {
+        throw Exception('Failed to extract ffmpeg.exe');
+      }
+      return target.path;
+    } finally {
+      await sink?.close();
+      client.close();
+    }
+  }
   static Future<Directory> toolsDir() async {
     final support = await getApplicationSupportDirectory();
     final dir = Directory('${support.path}${Platform.pathSeparator}tools');

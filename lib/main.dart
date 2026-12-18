@@ -10,6 +10,7 @@ import 'package:pak_download_manager/services/update_service.dart';
 import 'package:pak_download_manager/services/wifi_handoff_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/add_download_dialog.dart';
+import 'package:pak_download_manager/widgets/converter_dialog.dart';
 import 'package:pak_download_manager/widgets/handoff_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
@@ -207,6 +208,14 @@ class _HomeScreenState extends State<HomeScreen> {
                   saveDir: _controller.defaultSaveDir,
                 ),
                 icon: const Icon(Icons.video_library_outlined),
+              ),
+              IconButton(
+                tooltip: 'Media Converter (FFmpeg)',
+                onPressed: () => ConverterDialog.show(
+                  context,
+                  defaultSaveDir: _controller.defaultSaveDir,
+                ),
+                icon: const Icon(Icons.transform_rounded),
               ),
               IconButton(
                 tooltip: 'Wi-Fi Handoff (PC ↔ Phone)',

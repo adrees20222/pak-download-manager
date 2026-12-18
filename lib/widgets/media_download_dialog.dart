@@ -179,12 +179,55 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
                 value: _skipSponsors,
                 onChanged: _busy ? null : (v) => setState(() => _skipSponsors = v),
               ),
-              if (!_tools.hasYtDlp) ...[
+              if (!_tools.hasYtDlp || !_tools.hasFfmpeg) ...[
                 const SizedBox(height: 8),
-                FilledButton.tonalIcon(
-                  onPressed: _busy ? null : _installYtDlp,
-                  icon: const Icon(Icons.download_for_offline_outlined),
-                  label: const Text('Install yt-dlp Helper (1-click)'),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (!_tools.hasYtDlp)
+                      FilledButton.tonalIcon(
+                        onPressed: _busy ? null : _installYtDlp,
+                        icon: const Icon(Icons.download_for_offline_outlined),
+                        label: const Text('Install yt-dlp (1-click)'),
+                      ),
+                    if (!_tools.hasFfmpeg)
+                      FilledButton.tonalIcon(
+                        onPressed: _busy
+                            ? null
+                            : () async {
+                                setState(() {
+                                  _busy = true;
+                                  _statusLine = 'Installing FFmpeg...';
+                                });
+                                try {
+                                  await MediaService.installFfmpeg(
+                                    onStatus: (s) {
+                                      if (mounted) {
+                                        setState(() => _statusLine = s);
+                                      }
+                                    },
+                                  );
+                                  await _refreshTools();
+                                  if (mounted) {
+                                    setState(() {
+                                      _busy = false;
+                                      _statusLine = 'FFmpeg installed & ready.';
+                                    });
+                                  }
+                                } catch (e) {
+                                  if (mounted) {
+                                    setState(() {
+                                      _busy = false;
+                                      _statusLine = 'FFmpeg failed: $e';
+                                    });
+                                  }
+                                }
+                              },
+                        icon: const Icon(Icons.audiotrack_outlined),
+                        label: const Text('Install FFmpeg (for MP3/4K)'),
+                      ),
+                  ],
                 ),
               ],
               if (_statusLine.isNotEmpty) ...[

@@ -4,8 +4,8 @@
 #![allow(unsafe_code)]
 
 use pak_core::{
-    download_file, extract_remote_zip_entry, list_remote_zip, DownloadConfig, ProgressSnapshot,
-    RemoteZipEntry, Segment,
+    download_file, download_torrent, extract_remote_zip_entry, list_remote_zip, DownloadConfig,
+    ProgressSnapshot, RemoteZipEntry, Segment, TorrentProgress,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -229,4 +229,65 @@ pub extern "C" fn pak_extract_remote_zip_entry(json_ptr: *const c_char) -> *mut 
     CString::new(json)
         .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
         .into_raw()
+}
+
+#[derive(Deserialize)]
+struct TorrentRequest {
+    source: String,
+    save_dir: String,
+}
+
+/// Starts a BitTorrent / Magnet download. Returns assigned job `id` (> 0).
+#[no_mangle]
+pub extern "C" fn pak_start_torrent(json_ptr: *const c_char) -> u64 {
+    if json_ptr.is_null() {
+        return 0;
+    }
+    let raw = unsafe { CStr::from_ptr(json_ptr) }.to_string_lossy();
+    let Ok(req) = serde_json::from_str::<TorrentRequest>(&raw) else {
+        return 0;
+    };
+
+    let id = host().next_id.fetch_add(1, Ordering::Relaxed);
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut jobs) = host().jobs.lock() {
+        jobs.insert(id, cancel.clone());
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<TorrentProgress>();
+    host().rt.spawn(async move {
+        let forwarder = tokio::spawn(async move {
+            while let Some(tp) = rx.recv().await {
+                push_event(FfiEvent::Progress {
+                    id,
+                    downloaded_bytes: tp.downloaded_bytes,
+                    total_bytes: if tp.total_bytes > 0 { Some(tp.total_bytes) } else { None },
+                    speed_bps: tp.speed_bps,
+                    active_connections: tp.peers,
+                    segments: Vec::new(),
+                });
+            }
+        });
+
+        let res = download_torrent(req.source, PathBuf::from(req.save_dir), cancel, Some(tx)).await;
+        let _ = forwarder.await;
+
+        if let Ok(mut jobs) = host().jobs.lock() {
+            jobs.remove(&id);
+        }
+
+        match res {
+            Ok(name) => push_event(FfiEvent::Completed {
+                id,
+                final_path: name,
+            }),
+            Err(pak_core::PakError::Cancelled) => push_event(FfiEvent::Cancelled { id }),
+            Err(e) => push_event(FfiEvent::Failed {
+                id,
+                error: e.to_string(),
+            }),
+        }
+    });
+
+    id
 }

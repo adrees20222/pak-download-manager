@@ -83,6 +83,35 @@ class DeveloperAboutDialog extends StatelessWidget {
               'Fast, lightweight, privacy-first download manager powered by Rust & Flutter.',
             ),
             const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Theme.of(context)
+                    .colorScheme
+                    .surfaceContainerHighest
+                    .withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Developer: Muhammad Adrees',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 4),
+                  InkWell(
+                    onTap: () =>
+                        openUrl(context, 'mailto:adrees.saleem20222@gmail.com'),
+                    child: const Text(
+                      'Email: adrees.saleem20222@gmail.com',
+                      style: TextStyle(decoration: TextDecoration.underline),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
             const Text(
               'Developer Credits & Links',
               style: TextStyle(fontWeight: FontWeight.w600),

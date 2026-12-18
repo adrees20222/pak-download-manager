@@ -22,6 +22,9 @@ typedef _ZipListDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _ZipExtractNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _ZipExtractDart = Pointer<Utf8> Function(Pointer<Utf8>);
 
+typedef _TorrentStartNative = Uint64 Function(Pointer<Utf8>);
+typedef _TorrentStartDart = int Function(Pointer<Utf8>);
+
 /// Thin Dart FFI wrapper around `pak_ffi` (`rust/pak-ffi`).
 class PakEngineFfi {
   DynamicLibrary? _lib;
@@ -31,6 +34,7 @@ class PakEngineFfi {
   _FreeDart? _free;
   _ZipListDart? _zipList;
   _ZipExtractDart? _zipExtract;
+  _TorrentStartDart? _torrentStart;
 
   bool get isAvailable => _lib != null;
 
@@ -65,6 +69,8 @@ class PakEngineFfi {
             'pak_list_remote_zip');
         _zipExtract = lib.lookupFunction<_ZipExtractNative, _ZipExtractDart>(
             'pak_extract_remote_zip_entry');
+        _torrentStart = lib.lookupFunction<_TorrentStartNative, _TorrentStartDart>(
+            'pak_start_torrent');
         _lib = lib;
         return;
       } catch (_) {
@@ -160,6 +166,16 @@ class PakEngineFfi {
     } finally {
       malloc.free(payloadPtr);
       if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  int startTorrent({required String source, required String saveDir}) {
+    if (_torrentStart == null) return 0;
+    final ptr = jsonEncode({'source': source, 'save_dir': saveDir}).toNativeUtf8();
+    try {
+      return _torrentStart!(ptr);
+    } finally {
+      malloc.free(ptr);
     }
   }
 }

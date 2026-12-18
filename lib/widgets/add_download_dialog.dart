@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 
 class AddDownloadDialog extends StatefulWidget {
   final DownloadController controller;
@@ -60,6 +62,17 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
   void _submit() {
     final url = _urlCtrl.text.trim();
     if (url.isEmpty) return;
+    if (MediaService.isMediaSiteUrl(url)) {
+      Navigator.of(context).pop();
+      MediaDownloadDialog.show(
+        context,
+        saveDir: _dirCtrl.text.trim().isNotEmpty
+            ? _dirCtrl.text.trim()
+            : widget.controller.defaultSaveDir,
+        initialUrl: url,
+      );
+      return;
+    }
     widget.controller.addDownload(
       url: url,
       filename: _nameCtrl.text,
@@ -85,8 +98,8 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
                 controller: _urlCtrl,
                 autofocus: true,
                 decoration: const InputDecoration(
-                  labelText: 'Download URL',
-                  hintText: 'https://example.com/file.zip',
+                  labelText: 'Download URL, Magnet, or .torrent path',
+                  hintText: 'https://... or magnet:?xt=urn:btih:...',
                   border: OutlineInputBorder(),
                 ),
               ),
