@@ -13,6 +13,7 @@ import 'package:pak_download_manager/services/wifi_handoff_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/add_download_dialog.dart';
 import 'package:pak_download_manager/widgets/converter_dialog.dart';
+import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/handoff_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
@@ -166,17 +167,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _handleBrowserCapture(Map<String, dynamic> payload) {
     final url = payload['url']?.toString() ?? '';
     if (url.isEmpty || !mounted) return;
-    if (payload['kind'] == 'media') {
+    if (payload['kind'] == 'media' || MediaService.isMediaSiteUrl(url)) {
       MediaDownloadDialog.show(
         context,
         controller: _controller,
         initialUrl: url,
       );
     } else {
-      _controller.addDownload(
+      final uiId = _controller.addDownload(
         url: url,
         filename: payload['filename']?.toString(),
       );
+      if (uiId > 0) {
+        DownloadProgressDialog.show(
+          context,
+          controller: _controller,
+          uiId: uiId,
+        );
+      }
     }
   }
 

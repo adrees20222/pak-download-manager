@@ -193,42 +193,61 @@ class MediaService {
     }
 
     final formatsRaw = (json['formats'] as List?) ?? const [];
-    final byHeight = <int, MediaFormatOption>{};
-    MediaFormatOption? bestAudio;
+    final muxedByHeight = <int, MediaFormatOption>{};
+    final videoByHeight = <int, MediaFormatOption>{};
+    MediaFormatOption? bestM4a;
+    int? bestAudioSize;
 
     for (final f in formatsRaw.whereType<Map<String, dynamic>>()) {
       final fUrl = (f['url'] ?? '').toString();
       if (!fUrl.startsWith('http')) continue;
       final vcodec = (f['vcodec'] ?? 'none').toString();
       final acodec = (f['acodec'] ?? 'none').toString();
-      final ext = (f['ext'] ?? 'mp4').toString();
+      final ext = (f['ext'] ?? 'mp4').toString().toLowerCase();
       final size = (f['filesize'] as num?)?.toInt() ??
           (f['filesize_approx'] as num?)?.toInt();
 
-      if (vcodec != 'none' && acodec != 'none') {
+      if (vcodec == 'none' && acodec != 'none') {
+        final audioExt = ext == 'webm' ? 'm4a' : ext;
+        if (bestM4a == null || ext == 'm4a' || ext == 'mp3') {
+          bestAudioSize = size;
+          bestM4a = MediaFormatOption(
+            label: 'Audio Only (${audioExt.toUpperCase()})',
+            extension: audioExt,
+            sizeBytes: size,
+            directUrl: fUrl,
+          );
+        }
+      } else if (vcodec != 'none' && acodec != 'none') {
         final h = (f['height'] as num?)?.toInt() ?? 0;
-        if (h > 0) {
-          byHeight[h] = MediaFormatOption(
-            label: '${h}p (${ext.toUpperCase()})',
+        if (h > 0 && (ext == 'mp4' || !muxedByHeight.containsKey(h))) {
+          muxedByHeight[h] = MediaFormatOption(
+            label: '${h}p Video + Audio (${ext.toUpperCase()})',
             extension: ext,
             sizeBytes: size,
             directUrl: fUrl,
           );
         }
-      } else if (vcodec == 'none' && acodec != 'none') {
-        bestAudio = MediaFormatOption(
-          label: 'Audio Only (${ext.toUpperCase()})',
-          extension: ext == 'webm' ? 'm4a' : ext,
-          sizeBytes: size,
-          directUrl: fUrl,
-        );
+      } else if (vcodec != 'none' && acodec == 'none') {
+        final h = (f['height'] as num?)?.toInt() ?? 0;
+        if (h >= 360 && (ext == 'mp4' || !videoByHeight.containsKey(h))) {
+          videoByHeight[h] = MediaFormatOption(
+            label: '${h}p HD (${ext.toUpperCase()})',
+            extension: ext,
+            sizeBytes: size != null && bestAudioSize != null
+                ? size + bestAudioSize
+                : size,
+            directUrl: fUrl,
+          );
+        }
       }
     }
 
-    final sortedHeights = byHeight.keys.toList()..sort((a, b) => b.compareTo(a));
+    final merged = <int, MediaFormatOption>{...videoByHeight, ...muxedByHeight};
+    final sortedHeights = merged.keys.toList()..sort((a, b) => b.compareTo(a));
     final formats = <MediaFormatOption>[
-      for (final h in sortedHeights) byHeight[h]!,
-      ?bestAudio,
+      for (final h in sortedHeights) merged[h]!,
+      ?bestM4a,
     ];
 
     if (formats.isEmpty) {
@@ -315,29 +334,55 @@ class MediaService {
         ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios],
       );
 
-      final formats = <MediaFormatOption>[];
+      final byHeight = <int, MediaFormatOption>{};
 
-      // Muxed streams (video + audio together, directly playable everywhere)
-      final muxed = manifest.muxed.toList()
-        ..sort((a, b) =>
-            b.videoResolution.height.compareTo(a.videoResolution.height));
-      for (final s in muxed) {
-        formats.add(MediaFormatOption(
-          label: '${s.qualityLabel} (${s.container.name.toUpperCase()})',
-          extension: s.container.name,
-          sizeBytes: s.size.totalBytes,
-          directUrl: s.url.toString(),
-        ));
+      // Prefer MP4 muxed streams (video + audio together).
+      for (final s in manifest.muxed) {
+        final h = s.videoResolution.height;
+        final isMp4 = s.container.name.toLowerCase() == 'mp4';
+        if (isMp4 || !byHeight.containsKey(h)) {
+          byHeight[h] = MediaFormatOption(
+            label: '${s.qualityLabel} (${s.container.name.toUpperCase()})',
+            extension: s.container.name,
+            sizeBytes: s.size.totalBytes,
+            directUrl: s.url.toString(),
+          );
+        }
       }
 
-      // Highest-bitrate Audio-only stream
+      // Also include MP4 video streams for 1080p/720p/480p if muxed lacked them.
+      for (final s in manifest.videoOnly) {
+        final h = s.videoResolution.height;
+        final isMp4 = s.container.name.toLowerCase() == 'mp4';
+        if (h >= 360 && isMp4 && !byHeight.containsKey(h)) {
+          byHeight[h] = MediaFormatOption(
+            label: '${s.qualityLabel} (MP4)',
+            extension: 'mp4',
+            sizeBytes: s.size.totalBytes,
+            directUrl: s.url.toString(),
+          );
+        }
+      }
+
+      final sortedHeights = byHeight.keys.toList()..sort((a, b) => b.compareTo(a));
+      final formats = <MediaFormatOption>[
+        for (final h in sortedHeights) byHeight[h]!,
+      ];
+
+      // Highest-bitrate Audio-only stream (prefer M4A/MP4 over WebM).
       final audioStreams = manifest.audioOnly.toList()
-        ..sort((a, b) => b.bitrate.compareTo(a.bitrate));
+        ..sort((a, b) {
+          final aMp4 = a.container.name == 'mp4' ? 1 : 0;
+          final bMp4 = b.container.name == 'mp4' ? 1 : 0;
+          if (aMp4 != bMp4) return bMp4.compareTo(aMp4);
+          return b.bitrate.compareTo(a.bitrate);
+        });
       if (audioStreams.isNotEmpty) {
         final bestAudio = audioStreams.first;
+        final ext = bestAudio.container.name == 'mp4' ? 'm4a' : bestAudio.container.name;
         formats.add(MediaFormatOption(
-          label: 'Audio Only (${bestAudio.container.name.toUpperCase()})',
-          extension: bestAudio.container.name == 'mp4' ? 'm4a' : bestAudio.container.name,
+          label: 'Audio Only (${ext.toUpperCase()})',
+          extension: ext,
           sizeBytes: bestAudio.size.totalBytes,
           directUrl: bestAudio.url.toString(),
         ));

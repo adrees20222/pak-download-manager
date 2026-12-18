@@ -1,0 +1,201 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:pak_download_manager/models/download_item.dart';
+import 'package:pak_download_manager/services/download_controller.dart';
+
+/// IDM-style live download progress window box.
+class DownloadProgressDialog extends StatelessWidget {
+  final DownloadController controller;
+  final int uiId;
+
+  const DownloadProgressDialog({
+    super.key,
+    required this.controller,
+    required this.uiId,
+  });
+
+  static Future<void> show(
+    BuildContext context, {
+    required DownloadController controller,
+    required int uiId,
+  }) {
+    return showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (_) => DownloadProgressDialog(
+        controller: controller,
+        uiId: uiId,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final item = controller.findByUiId(uiId);
+        if (item == null) {
+          return AlertDialog(
+            title: const Text('Download'),
+            content: const Text('Download removed.'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Close'),
+              ),
+            ],
+          );
+        }
+
+        final progress = item.progress;
+        final pct = progress != null
+            ? '${(progress * 100).toStringAsFixed(1)}%'
+            : 'Downloading...';
+        final totalText = item.totalBytes != null
+            ? DownloadItem.formatBytes(item.totalBytes!)
+            : 'Unknown';
+        final doneText = DownloadItem.formatBytes(item.downloadedBytes);
+
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(
+                item.status == DownloadItemStatus.completed
+                    ? Icons.check_circle_outline
+                    : item.status == DownloadItemStatus.failed
+                        ? Icons.error_outline
+                        : Icons.downloading_rounded,
+                color: item.status == DownloadItemStatus.failed
+                    ? Theme.of(context).colorScheme.error
+                    : Theme.of(context).colorScheme.primary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  item.filename,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 16),
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _InfoRow(label: 'Status', value: item.error ?? item.status.name.toUpperCase()),
+                _InfoRow(label: 'File size', value: totalText),
+                _InfoRow(label: 'Downloaded', value: '$doneText ($pct)'),
+                _InfoRow(
+                  label: 'Transfer rate',
+                  value: item.status == DownloadItemStatus.running
+                      ? '${DownloadItem.formatBytes(item.speedBps)}/s'
+                      : '--',
+                ),
+                _InfoRow(label: 'Time left', value: item.etaText),
+                _InfoRow(
+                  label: 'Connections',
+                  value: '${item.activeConnections} / ${item.maxConnections}',
+                ),
+                const SizedBox(height: 12),
+                LinearProgressIndicator(value: progress, minHeight: 8),
+                if (item.segments.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 6,
+                    child: Row(
+                      children: item.segments
+                          .map((s) => Expanded(
+                                child: Padding(
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 1),
+                                  child: LinearProgressIndicator(
+                                    value: s.fraction,
+                                    minHeight: 6,
+                                  ),
+                                ),
+                              ))
+                          .toList(),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: Text(
+                item.status == DownloadItemStatus.completed
+                    ? 'Close'
+                    : 'Run in Background',
+              ),
+            ),
+            if (item.status == DownloadItemStatus.running)
+              FilledButton.tonalIcon(
+                onPressed: () => controller.pauseOrCancel(item),
+                icon: const Icon(Icons.pause_rounded),
+                label: const Text('Pause'),
+              )
+            else if (item.status == DownloadItemStatus.completed)
+              FilledButton.icon(
+                onPressed: () async {
+                  final path = item.finalPath ??
+                      '${item.saveDir}${Platform.pathSeparator}${item.filename}';
+                  if (await File(path).exists()) {
+                    await OpenFilex.open(path);
+                  }
+                },
+                icon: const Icon(Icons.play_circle_outline),
+                label: const Text('Open File'),
+              )
+            else
+              FilledButton.icon(
+                onPressed: () => controller.resumeOrRetry(item),
+                icon: const Icon(Icons.play_arrow_rounded),
+                label: const Text('Resume'),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _InfoRow extends StatelessWidget {
+  final String label;
+  final String value;
+  const _InfoRow({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 110,
+            child: Text(
+              label,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w500, fontSize: 13),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

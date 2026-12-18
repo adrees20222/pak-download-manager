@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 
 class AddDownloadDialog extends StatefulWidget {
@@ -71,7 +72,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       );
       return;
     }
-    widget.controller.addDownload(
+    final uiId = widget.controller.addDownload(
       url: url,
       filename: _nameCtrl.text,
       saveDir: _dirCtrl.text,
@@ -80,6 +81,13 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       expectedSha256: _shaCtrl.text,
     );
     Navigator.of(context).pop();
+    if (uiId > 0) {
+      DownloadProgressDialog.show(
+        context,
+        controller: widget.controller,
+        uiId: uiId,
+      );
+    }
   }
 
   @override

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 
 class MediaDownloadDialog extends StatefulWidget {
   final DownloadController controller;
@@ -101,10 +102,17 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
     final safeTitle = MediaService.sanitizeTitle(res.title);
 
     Navigator.of(context).pop();
-    widget.controller.addDownload(
+    final uiId = widget.controller.addDownload(
       url: fmt.directUrl,
       filename: '$safeTitle.${fmt.extension}',
     );
+    if (uiId > 0 && mounted) {
+      DownloadProgressDialog.show(
+        context,
+        controller: widget.controller,
+        uiId: uiId,
+      );
+    }
   }
 
   @override

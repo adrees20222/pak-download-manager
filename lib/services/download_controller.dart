@@ -29,6 +29,13 @@ class DownloadController extends ChangeNotifier {
 
   bool get engineReady => _ffi.isAvailable;
 
+  DownloadItem? findByUiId(int uiId) {
+    for (final item in _items) {
+      if (item.uiId == uiId) return item;
+    }
+    return null;
+  }
+
   List<DownloadItem> get items {
     return _items.where((item) {
       if (item.isVaulted && !vaultUnlocked) {
@@ -136,7 +143,7 @@ class DownloadController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  void addDownload({
+  int addDownload({
     required String url,
     String? filename,
     String? saveDir,
@@ -145,7 +152,7 @@ class DownloadController extends ChangeNotifier {
     String? expectedSha256,
   }) {
     final trimmedUrl = url.trim();
-    if (trimmedUrl.isEmpty) return;
+    if (trimmedUrl.isEmpty) return 0;
 
     final resolvedName = (filename != null && filename.trim().isNotEmpty)
         ? filename.trim()
@@ -178,7 +185,7 @@ class DownloadController extends ChangeNotifier {
       notifyListeners();
       _saveState();
       _startDartDownload(item);
-      return;
+      return item.uiId;
     }
 
     final engineId = isTorrent
@@ -204,6 +211,7 @@ class DownloadController extends ChangeNotifier {
     _items.insert(0, item);
     notifyListeners();
     _saveState();
+    return item.uiId;
   }
 
   Future<void> _startDartDownload(DownloadItem item) async {
