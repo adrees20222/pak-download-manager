@@ -9,21 +9,60 @@ import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 import 'package:path_provider/path_provider.dart';
 
+enum StatusFilter {
+  all('All'),
+  inProgress('In Progress'),
+  completed('Completed'),
+  paused('Paused'),
+  queued('Queued'),
+  failed('Failed');
+
+  final String label;
+  const StatusFilter(this.label);
+}
+
+enum OnFinishAction {
+  none('Do Nothing'),
+  exitApp('Exit App'),
+  shutdownPc('Shutdown PC');
+
+  final String label;
+  const OnFinishAction(this.label);
+}
+
 class DownloadController extends ChangeNotifier {
   final PakEngineFfi _ffi;
   final List<DownloadItem> _items = [];
   final Map<int, bool> _dartCancelFlags = {};
   Timer? _pollTimer;
+  Timer? _schedulerTimer;
   int _nextUiId = 1;
 
   bool proMode = true;
   bool wifiOnlyMode = false;
   bool batteryGuardEnabled = true;
   bool vaultUnlocked = false;
+  bool clipboardAutoDetect = true;
+  bool minimizeToTray = true;
+  bool confirmDelete = false;
+  bool useDoh = false;
+  String duplicateRule = 'rename'; // rename, overwrite, skip
+  String proxyMode = 'system'; // system, manual, none
+  String proxyHost = '';
+  int proxyPort = 8080;
+
+  bool schedulerEnabled = false;
+  int scheduleStartHour = 1;
+  int scheduleStartMinute = 0;
+  int scheduleStopHour = 7;
+  int scheduleStopMinute = 0;
+  OnFinishAction onFinishAction = OnFinishAction.none;
+
   int defaultMaxConnections = 8;
   int globalSpeedLimitKbps = 0;
   String defaultSaveDir = '';
   DownloadCategory selectedCategory = DownloadCategory.all;
+  StatusFilter selectedStatus = StatusFilter.all;
   String searchQuery = '';
 
   DownloadController({PakEngineFfi? ffi}) : _ffi = ffi ?? PakEngineFfi();
@@ -41,6 +80,17 @@ class DownloadController extends ChangeNotifier {
     return _items.where((item) {
       if (item.isVaulted && !vaultUnlocked) {
         return false;
+      }
+      if (selectedStatus != StatusFilter.all) {
+        final match = switch (selectedStatus) {
+          StatusFilter.inProgress => item.status == DownloadItemStatus.running,
+          StatusFilter.completed => item.status == DownloadItemStatus.completed,
+          StatusFilter.paused => item.status == DownloadItemStatus.paused,
+          StatusFilter.queued => item.status == DownloadItemStatus.queued,
+          StatusFilter.failed => item.status == DownloadItemStatus.failed,
+          StatusFilter.all => true,
+        };
+        if (!match) return false;
       }
       if (selectedCategory != DownloadCategory.all &&
           item.category != selectedCategory) {
@@ -64,6 +114,18 @@ class DownloadController extends ChangeNotifier {
   int get activeCount =>
       _items.where((i) => i.status == DownloadItemStatus.running).length;
 
+  int get queuedCount =>
+      _items.where((i) => i.status == DownloadItemStatus.queued).length;
+
+  int get pausedCount =>
+      _items.where((i) => i.status == DownloadItemStatus.paused).length;
+
+  int get completedCount =>
+      _items.where((i) => i.status == DownloadItemStatus.completed).length;
+
+  int get failedCount =>
+      _items.where((i) => i.status == DownloadItemStatus.failed).length;
+
   Future<void> init() async {
     await _resolveDefaultSaveDir();
     await _loadState();
@@ -72,6 +134,21 @@ class DownloadController extends ChangeNotifier {
       const Duration(milliseconds: 250),
       (_) => _drainEngineEvents(),
     );
+    _schedulerTimer?.cancel();
+    _schedulerTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _checkScheduler(),
+    );
+  }
+
+  void _checkScheduler() {
+    if (!schedulerEnabled) return;
+    final now = DateTime.now();
+    if (now.hour == scheduleStartHour && now.minute == scheduleStartMinute) {
+      startAll();
+    } else if (now.hour == scheduleStopHour && now.minute == scheduleStopMinute) {
+      stopAll();
+    }
   }
 
   Future<void> _resolveDefaultSaveDir() async {
@@ -496,6 +573,70 @@ class DownloadController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setStatusFilter(StatusFilter filter) {
+    selectedStatus = filter;
+    notifyListeners();
+  }
+
+  void startAll() {
+    for (final item in _items) {
+      if (item.status == DownloadItemStatus.paused ||
+          item.status == DownloadItemStatus.queued ||
+          item.status == DownloadItemStatus.failed) {
+        resumeOrRetry(item);
+      }
+    }
+  }
+
+  void stopAll() {
+    for (final item in _items) {
+      if (item.status == DownloadItemStatus.running ||
+          item.status == DownloadItemStatus.queued) {
+        pauseOrCancel(item);
+      }
+    }
+  }
+
+  void clearCompleted() {
+    _items.removeWhere((i) => i.status == DownloadItemStatus.completed);
+    notifyListeners();
+    _saveState();
+  }
+
+  String exportUrlsText() => _items.map((i) => i.url).join('\n');
+
+  int importUrlsText(String raw) {
+    var count = 0;
+    for (final line in raw.split(RegExp(r'[\r\n]+'))) {
+      final u = line.trim();
+      if (u.startsWith('http://') ||
+          u.startsWith('https://') ||
+          u.startsWith('magnet:')) {
+        addDownload(url: u);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  void updateScheduler({
+    required bool enabled,
+    required int startHour,
+    required int startMinute,
+    required int stopHour,
+    required int stopMinute,
+    required OnFinishAction onFinish,
+  }) {
+    schedulerEnabled = enabled;
+    scheduleStartHour = startHour;
+    scheduleStartMinute = startMinute;
+    scheduleStopHour = stopHour;
+    scheduleStopMinute = stopMinute;
+    onFinishAction = onFinish;
+    notifyListeners();
+    _saveState();
+  }
+
   void setSearchQuery(String q) {
     searchQuery = q;
     notifyListeners();
@@ -524,11 +665,27 @@ class DownloadController extends ChangeNotifier {
     required String saveDir,
     bool? wifiOnly,
     bool? batteryGuard,
+    bool? clipboardDetect,
+    bool? trayMinimize,
+    bool? confirmDel,
+    bool? doh,
+    String? dupRule,
+    String? pMode,
+    String? pHost,
+    int? pPort,
   }) {
     defaultMaxConnections = maxConnections.clamp(1, 32);
     globalSpeedLimitKbps = globalLimitKbps.clamp(0, 1000000);
     if (wifiOnly != null) wifiOnlyMode = wifiOnly;
     if (batteryGuard != null) batteryGuardEnabled = batteryGuard;
+    if (clipboardDetect != null) clipboardAutoDetect = clipboardDetect;
+    if (trayMinimize != null) minimizeToTray = trayMinimize;
+    if (confirmDel != null) confirmDelete = confirmDel;
+    if (doh != null) useDoh = doh;
+    if (dupRule != null) duplicateRule = dupRule;
+    if (pMode != null) proxyMode = pMode;
+    if (pHost != null) proxyHost = pHost;
+    if (pPort != null) proxyPort = pPort;
     if (saveDir.trim().isNotEmpty) {
       defaultSaveDir = saveDir.trim();
     }
@@ -629,6 +786,7 @@ class DownloadController extends ChangeNotifier {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _schedulerTimer?.cancel();
     super.dispose();
   }
 }

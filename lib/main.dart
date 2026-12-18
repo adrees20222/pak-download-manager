@@ -15,9 +15,11 @@ import 'package:pak_download_manager/widgets/add_download_dialog.dart';
 import 'package:pak_download_manager/widgets/converter_dialog.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/handoff_dialog.dart';
+import 'package:pak_download_manager/widgets/import_export_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
 import 'package:pak_download_manager/widgets/remote_zip_dialog.dart';
+import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 import 'package:pak_download_manager/widgets/settings_dialog.dart';
 import 'package:pak_download_manager/widgets/update_dialog.dart';
 import 'package:pak_download_manager/widgets/vault_dialog.dart';
@@ -65,6 +67,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Timer? _clipboardTimer;
   String _lastClipboardUrl = '';
   bool _checkingUpdate = false;
+  bool _compactPopupMode = false;
 
   @override
   void initState() {
@@ -102,6 +105,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _checkClipboardNow() async {
+    if (!_controller.clipboardAutoDetect) return;
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       final raw = data?.text?.trim() ?? '';
@@ -130,7 +134,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ),
             action: SnackBarAction(
               label: 'Download',
-              onPressed: () => _controller.addDownload(url: raw),
+              onPressed: () {
+                final id = _controller.addDownload(url: raw);
+                if (id > 0 && mounted) {
+                  DownloadProgressDialog.show(
+                    context,
+                    controller: _controller,
+                    uiId: id,
+                  );
+                }
+              },
             ),
           ),
         );
@@ -168,14 +181,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _handleBrowserCapture(Map<String, dynamic> payload) async {
     final url = payload['url']?.toString() ?? '';
     if (url.isEmpty || !mounted) return;
+
     if (Platform.isWindows) {
       try {
-        await _windowChannel.invokeMethod('showAndFocus');
+        final wasHidden =
+            await _windowChannel.invokeMethod<bool>('isHidden') ?? false;
+        if (wasHidden) {
+          if (mounted) setState(() => _compactPopupMode = true);
+          await _windowChannel.invokeMethod('showPopupBox');
+        } else {
+          await _windowChannel.invokeMethod('showAndFocus');
+        }
       } catch (_) {}
     }
+
     if (!mounted) return;
     if (payload['kind'] == 'media' || MediaService.isMediaSiteUrl(url)) {
-      MediaDownloadDialog.show(
+      await MediaDownloadDialog.show(
         context,
         controller: _controller,
         initialUrl: url,
@@ -185,13 +207,31 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         url: url,
         filename: payload['filename']?.toString(),
       );
-      if (uiId > 0) {
-        DownloadProgressDialog.show(
+      if (uiId > 0 && mounted) {
+        await DownloadProgressDialog.show(
           context,
           controller: _controller,
           uiId: uiId,
         );
       }
+    }
+  }
+
+  Future<void> _expandToFullWindow() async {
+    setState(() => _compactPopupMode = false);
+    if (Platform.isWindows) {
+      try {
+        await _windowChannel.invokeMethod('showFullWindow');
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _hideBackToTray() async {
+    setState(() => _compactPopupMode = false);
+    if (Platform.isWindows) {
+      try {
+        await _windowChannel.invokeMethod('hideToTray');
+      } catch (_) {}
     }
   }
 
@@ -237,10 +277,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _openItem(DownloadItem item) async {
-    final path = item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
+    final path =
+        item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
     if (await File(path).exists()) {
       await OpenFilex.open(path);
     }
+  }
+
+  void _cycleSpeedLimit() {
+    final next = switch (_controller.globalSpeedLimitKbps) {
+      0 => 1024,
+      1024 => 512,
+      512 => 256,
+      _ => 0,
+    };
+    _controller.updateSettings(
+      maxConnections: _controller.defaultMaxConnections,
+      globalLimitKbps: next,
+      saveDir: _controller.defaultSaveDir,
+    );
   }
 
   @override
@@ -248,8 +303,61 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return ListenableBuilder(
       listenable: _controller,
       builder: (context, _) {
+        if (_compactPopupMode) {
+          return Scaffold(
+            appBar: AppBar(
+              title: const Text('Pak Download Popup', style: TextStyle(fontSize: 15)),
+              actions: [
+                TextButton.icon(
+                  onPressed: _expandToFullWindow,
+                  icon: const Icon(Icons.open_in_full, size: 16),
+                  label: const Text('Full Window'),
+                ),
+                IconButton(
+                  tooltip: 'Hide to Tray',
+                  onPressed: _hideBackToTray,
+                  icon: const Icon(Icons.close),
+                ),
+              ],
+            ),
+            body: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.downloading_rounded, size: 48),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Active: ${_controller.activeCount}  •  Completed: ${_controller.completedCount}',
+                    ),
+                    const SizedBox(height: 16),
+                    Wrap(
+                      spacing: 10,
+                      children: [
+                        FilledButton.icon(
+                          onPressed: () => AddDownloadDialog.show(context, _controller),
+                          icon: const Icon(Icons.add),
+                          label: const Text('Add URL'),
+                        ),
+                        OutlinedButton(
+                          onPressed: _expandToFullWindow,
+                          child: const Text('Open Main App'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
         final isWide = MediaQuery.of(context).size.width >= 760;
         final items = _controller.items;
+        final limitLabel = _controller.globalSpeedLimitKbps == 0
+            ? 'Speed: Max'
+            : 'Limit: ${_controller.globalSpeedLimitKbps} KB/s';
 
         return Scaffold(
           appBar: AppBar(
@@ -257,7 +365,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             actions: [
               if (_controller.totalSpeedBps > 0)
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
                   child: Chip(
                     avatar: const Icon(Icons.speed, size: 16),
                     label: Text(
@@ -318,7 +426,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               ),
               IconButton(
-                tooltip: _controller.proMode ? 'Switch to Simple Mode' : 'Switch to Pro Mode',
+                tooltip: _controller.proMode
+                    ? 'Switch to Simple Mode'
+                    : 'Switch to Pro Mode',
                 onPressed: _controller.toggleProMode,
                 icon: Icon(
                   _controller.proMode ? Icons.analytics : Icons.analytics_outlined,
@@ -371,12 +481,66 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               Expanded(
                 child: Column(
                   children: [
+                    // Action Toolbar
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                      child: Row(
+                        children: [
+                          FilledButton.tonalIcon(
+                            onPressed: _controller.startAll,
+                            icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                            label: const Text('Start All'),
+                          ),
+                          const SizedBox(width: 6),
+                          FilledButton.tonalIcon(
+                            onPressed: _controller.stopAll,
+                            icon: const Icon(Icons.stop_rounded, size: 18),
+                            label: const Text('Stop All'),
+                          ),
+                          const SizedBox(width: 6),
+                          OutlinedButton.icon(
+                            onPressed: _controller.clearCompleted,
+                            icon: const Icon(Icons.cleaning_services_outlined, size: 16),
+                            label: const Text('Clear Done'),
+                          ),
+                          const SizedBox(width: 6),
+                          OutlinedButton.icon(
+                            onPressed: () =>
+                                ImportExportDialog.show(context, _controller),
+                            icon: const Icon(Icons.import_export, size: 16),
+                            label: const Text('Import / Export'),
+                          ),
+                          const SizedBox(width: 6),
+                          OutlinedButton.icon(
+                            onPressed: () =>
+                                SchedulerDialog.show(context, _controller),
+                            icon: Icon(
+                              _controller.schedulerEnabled
+                                  ? Icons.schedule_send
+                                  : Icons.schedule,
+                              size: 16,
+                            ),
+                            label: Text(_controller.schedulerEnabled
+                                ? 'Scheduler ON'
+                                : 'Scheduler'),
+                          ),
+                          const SizedBox(width: 6),
+                          ActionChip(
+                            avatar: const Icon(Icons.speed, size: 16),
+                            label: Text(limitLabel),
+                            onPressed: _cycleSpeedLimit,
+                          ),
+                        ],
+                      ),
+                    ),
+                    // Search + Status Filter
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                      padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
                       child: TextField(
                         onChanged: _controller.setSearchQuery,
                         decoration: InputDecoration(
-                          hintText: 'Search downloads...',
+                          hintText: 'Search downloads by name or URL...',
                           prefixIcon: const Icon(Icons.search),
                           isDense: true,
                           border: OutlineInputBorder(
@@ -385,14 +549,31 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
+                    SizedBox(
+                      height: 40,
+                      child: ListView.separated(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        scrollDirection: Axis.horizontal,
+                        itemCount: StatusFilter.values.length,
+                        separatorBuilder: (_, _) => const SizedBox(width: 6),
+                        itemBuilder: (_, idx) {
+                          final f = StatusFilter.values[idx];
+                          return FilterChip(
+                            label: Text(f.label),
+                            selected: _controller.selectedStatus == f,
+                            onSelected: (_) => _controller.setStatusFilter(f),
+                          );
+                        },
+                      ),
+                    ),
                     if (!isWide)
                       SizedBox(
-                        height: 44,
+                        height: 42,
                         child: ListView.separated(
                           padding: const EdgeInsets.symmetric(horizontal: 16),
                           scrollDirection: Axis.horizontal,
                           itemCount: DownloadCategory.values.length,
-                          separatorBuilder: (_, _) => const SizedBox(width: 8),
+                          separatorBuilder: (_, _) => const SizedBox(width: 6),
                           itemBuilder: (_, idx) {
                             final cat = DownloadCategory.values[idx];
                             return ChoiceChip(
@@ -425,6 +606,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                     _controller.removeItem(items[idx]),
                               ),
                             ),
+                    ),
+                    // Summary Footer Bar
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 8),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          top: BorderSide(
+                            color: Theme.of(context).dividerColor,
+                          ),
+                        ),
+                      ),
+                      child: Text(
+                        'Active: ${_controller.activeCount}  •  Queued: ${_controller.queuedCount}  •  Paused: ${_controller.pausedCount}  •  Completed: ${_controller.completedCount}  •  Failed: ${_controller.failedCount}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
                   ],
                 ),
@@ -477,14 +676,14 @@ class _EmptyState extends StatelessWidget {
             ),
             const SizedBox(height: 16),
             const Text(
-              'No downloads yet',
+              'No downloads match',
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 8),
             Text(
               engineReady
                   ? 'Multi-segment Rust engine ready. Tap "Add URL" to start.'
-                  : 'UI ready. Build pak_ffi to activate native acceleration.',
+                  : 'Download engine ready. Tap "Add URL" to start.',
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 16),

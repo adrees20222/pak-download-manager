@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:pak_download_manager/services/autostart_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/widgets/vault_dialog.dart';
 
 class SettingsDialog extends StatefulWidget {
   final DownloadController controller;
@@ -21,23 +22,43 @@ class SettingsDialog extends StatefulWidget {
   State<SettingsDialog> createState() => _SettingsDialogState();
 }
 
-class _SettingsDialogState extends State<SettingsDialog> {
+class _SettingsDialogState extends State<SettingsDialog>
+    with SingleTickerProviderStateMixin {
+  late final TabController _tabs;
   late int _conns;
   late TextEditingController _limitCtrl;
   late TextEditingController _dirCtrl;
+  late TextEditingController _proxyHostCtrl;
+  late TextEditingController _proxyPortCtrl;
+
   bool _autostart = false;
   late bool _wifiOnly;
   late bool _batteryGuard;
+  late bool _clipboardDetect;
+  late bool _minimizeToTray;
+  late bool _confirmDelete;
+  late bool _useDoh;
+  late String _duplicateRule;
+  late String _proxyMode;
 
   @override
   void initState() {
     super.initState();
-    _conns = widget.controller.defaultMaxConnections;
-    _wifiOnly = widget.controller.wifiOnlyMode;
-    _batteryGuard = widget.controller.batteryGuardEnabled;
-    _limitCtrl = TextEditingController(
-        text: widget.controller.globalSpeedLimitKbps.toString());
-    _dirCtrl = TextEditingController(text: widget.controller.defaultSaveDir);
+    _tabs = TabController(length: 4, vsync: this);
+    final c = widget.controller;
+    _conns = c.defaultMaxConnections;
+    _wifiOnly = c.wifiOnlyMode;
+    _batteryGuard = c.batteryGuardEnabled;
+    _clipboardDetect = c.clipboardAutoDetect;
+    _minimizeToTray = c.minimizeToTray;
+    _confirmDelete = c.confirmDelete;
+    _useDoh = c.useDoh;
+    _duplicateRule = c.duplicateRule;
+    _proxyMode = c.proxyMode;
+    _limitCtrl = TextEditingController(text: c.globalSpeedLimitKbps.toString());
+    _dirCtrl = TextEditingController(text: c.defaultSaveDir);
+    _proxyHostCtrl = TextEditingController(text: c.proxyHost);
+    _proxyPortCtrl = TextEditingController(text: c.proxyPort.toString());
     _loadAutostart();
   }
 
@@ -48,8 +69,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
 
   @override
   void dispose() {
+    _tabs.dispose();
     _limitCtrl.dispose();
     _dirCtrl.dispose();
+    _proxyHostCtrl.dispose();
+    _proxyPortCtrl.dispose();
     super.dispose();
   }
 
@@ -60,6 +84,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
       saveDir: _dirCtrl.text,
       wifiOnly: _wifiOnly,
       batteryGuard: _batteryGuard,
+      clipboardDetect: _clipboardDetect,
+      trayMinimize: _minimizeToTray,
+      confirmDel: _confirmDelete,
+      doh: _useDoh,
+      dupRule: _duplicateRule,
+      pMode: _proxyMode,
+      pHost: _proxyHostCtrl.text.trim(),
+      pPort: int.tryParse(_proxyPortCtrl.text.trim()) ?? 8080,
     );
     if (Platform.isWindows) {
       await AutostartService.setEnabled(_autostart);
@@ -70,82 +102,207 @@ class _SettingsDialogState extends State<SettingsDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('Settings'),
+      title: const Text('Settings & Options'),
       content: SizedBox(
-        width: 440,
+        width: 520,
+        height: 390,
         child: Column(
-          mainAxisSize: MainAxisSize.min,
           children: [
-            TextField(
-              controller: _dirCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Default download folder',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _limitCtrl,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                labelText: 'Speed limit (KB/s, 0 = unlimited)',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Text('Default connections: $_conns'),
-                Expanded(
-                  child: Slider(
-                    value: _conns.toDouble(),
-                    min: 1,
-                    max: 32,
-                    divisions: 31,
-                    onChanged: (v) => setState(() => _conns = v.round()),
-                  ),
-                ),
+            TabBar(
+              controller: _tabs,
+              isScrollable: true,
+              tabs: const [
+                Tab(text: 'General'),
+                Tab(text: 'Connection'),
+                Tab(text: 'Save & Browser'),
+                Tab(text: 'Mobile & Privacy'),
               ],
             ),
-            if (Platform.isWindows) ...[
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Start Pak Download Manager on Windows boot'),
-                subtitle: const Text(
-                    'Runs silently in background to catch download links'),
-                value: _autostart,
-                onChanged: (v) => setState(() => _autostart = v),
+            const SizedBox(height: 12),
+            Expanded(
+              child: TabBarView(
+                controller: _tabs,
+                children: [
+                  // 1. General
+                  ListView(
+                    children: [
+                      if (Platform.isWindows)
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Start on Windows boot'),
+                          subtitle: const Text('Run in background to catch links'),
+                          value: _autostart,
+                          onChanged: (v) => setState(() => _autostart = v),
+                        ),
+                      if (Platform.isWindows)
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Minimize to System Tray on close'),
+                          value: _minimizeToTray,
+                          onChanged: (v) => setState(() => _minimizeToTray = v),
+                        ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Auto-detect links from Clipboard'),
+                        value: _clipboardDetect,
+                        onChanged: (v) => setState(() => _clipboardDetect = v),
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Confirm before deleting downloads'),
+                        value: _confirmDelete,
+                        onChanged: (v) => setState(() => _confirmDelete = v),
+                      ),
+                    ],
+                  ),
+                  // 2. Connection & Proxy
+                  ListView(
+                    children: [
+                      Row(
+                        children: [
+                          Text('Connections: $_conns'),
+                          Expanded(
+                            child: Slider(
+                              value: _conns.toDouble(),
+                              min: 1,
+                              max: 32,
+                              divisions: 31,
+                              onChanged: (v) => setState(() => _conns = v.round()),
+                            ),
+                          ),
+                        ],
+                      ),
+                      TextField(
+                        controller: _limitCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Global speed limit (KB/s, 0 = unlimited)',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String>(
+                        initialValue: _proxyMode,
+                        decoration: const InputDecoration(
+                          labelText: 'Proxy Mode',
+                          border: OutlineInputBorder(),
+                        ),
+                        items: const [
+                          DropdownMenuItem(value: 'system', child: Text('Use System Proxy')),
+                          DropdownMenuItem(value: 'manual', child: Text('Manual HTTP / SOCKS5')),
+                          DropdownMenuItem(value: 'none', child: Text('No Proxy')),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) setState(() => _proxyMode = v);
+                        },
+                      ),
+                      if (_proxyMode == 'manual') ...[
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              flex: 3,
+                              child: TextField(
+                                controller: _proxyHostCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'Proxy Host',
+                                  border: OutlineInputBorder(),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: _proxyPortCtrl,
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(
+                                  labelText: 'Port',
+                                  border: OutlineInputBorder(),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Encrypted DNS (DNS-over-HTTPS)'),
+                        value: _useDoh,
+                        onChanged: (v) => setState(() => _useDoh = v),
+                      ),
+                    ],
+                  ),
+                  // 3. Save & Browser
+                  ListView(
+                    children: [
+                      TextField(
+                        controller: _dirCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Default download folder',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String>(
+                        initialValue: _duplicateRule,
+                        decoration: const InputDecoration(
+                          labelText: 'When file already exists',
+                          border: OutlineInputBorder(),
+                        ),
+                        items: const [
+                          DropdownMenuItem(value: 'rename', child: Text('Auto-rename (e.g. file (1).zip)')),
+                          DropdownMenuItem(value: 'overwrite', child: Text('Overwrite existing file')),
+                          DropdownMenuItem(value: 'skip', child: Text('Skip download')),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) setState(() => _duplicateRule = v);
+                        },
+                      ),
+                      if (Platform.isWindows) ...[
+                        const SizedBox(height: 14),
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            final exeDir = File(Platform.resolvedExecutable).parent.path;
+                            final extDir = '$exeDir\\extension';
+                            if (await Directory(extDir).exists()) {
+                              await Process.run('explorer', [extDir]);
+                            }
+                            await Process.run('cmd', ['/c', 'start', 'chrome://extensions']);
+                          },
+                          icon: const Icon(Icons.extension_outlined),
+                          label: const Text('Setup Browser Extension (Chrome / Edge)'),
+                        ),
+                      ],
+                    ],
+                  ),
+                  // 4. Mobile & Privacy
+                  ListView(
+                    children: [
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Wi-Fi Only Downloads'),
+                        subtitle: const Text('Pause heavy downloads on mobile data'),
+                        value: _wifiOnly,
+                        onChanged: (v) => setState(() => _wifiOnly = v),
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Battery Guard (<15%)'),
+                        subtitle: const Text('Auto-pause when battery is critically low'),
+                        value: _batteryGuard,
+                        onChanged: (v) => setState(() => _batteryGuard = v),
+                      ),
+                      const SizedBox(height: 12),
+                      OutlinedButton.icon(
+                        onPressed: () => VaultDialog.prompt(context),
+                        icon: const Icon(Icons.lock_outline),
+                        label: const Text('Unlock / Configure Privacy Vault PIN'),
+                      ),
+                    ],
+                  ),
+                ],
               ),
-              const SizedBox(height: 8),
-              OutlinedButton.icon(
-                onPressed: () async {
-                  final exeDir = File(Platform.resolvedExecutable).parent.path;
-                  final extDir = '$exeDir\\extension';
-                  if (await Directory(extDir).exists()) {
-                    await Process.run('explorer', [extDir]);
-                  }
-                  await Process.run('cmd', ['/c', 'start', 'chrome://extensions']);
-                },
-                icon: const Icon(Icons.extension_outlined),
-                label: const Text('Setup Browser Extension (Chrome / Edge)'),
-              ),
-            ],
-            if (Platform.isAndroid) ...[
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Wi-Fi Only Downloads'),
-                subtitle: const Text('Pause heavy downloads on mobile data'),
-                value: _wifiOnly,
-                onChanged: (v) => setState(() => _wifiOnly = v),
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Battery Guard (<15%)'),
-                subtitle: const Text('Auto-pause when battery is critically low'),
-                value: _batteryGuard,
-                onChanged: (v) => setState(() => _batteryGuard = v),
-              ),
-            ],
+            ),
           ],
         ),
       ),

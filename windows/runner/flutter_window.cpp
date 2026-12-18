@@ -45,11 +45,30 @@ bool FlutterWindow::OnCreate() {
   channel->SetMethodCallHandler(
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
-        if (call.method_name() == "showAndFocus") {
-          HWND hwnd = GetHandle();
-          ShowWindow(hwnd, SW_SHOW);
+        HWND hwnd = GetHandle();
+        if (call.method_name() == "isHidden") {
+          result->Success(flutter::EncodableValue(!IsWindowVisible(hwnd)));
+        } else if (call.method_name() == "showAndFocus" ||
+                   call.method_name() == "showFullWindow") {
+          int sw = GetSystemMetrics(SM_CXSCREEN);
+          int sh = GetSystemMetrics(SM_CYSCREEN);
+          int w = 1120;
+          int h = 700;
+          SetWindowPos(hwnd, HWND_TOP, (sw - w) / 2, (sh - h) / 2, w, h, SWP_SHOWWINDOW);
           ShowWindow(hwnd, SW_RESTORE);
           SetForegroundWindow(hwnd);
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "showPopupBox") {
+          int sw = GetSystemMetrics(SM_CXSCREEN);
+          int sh = GetSystemMetrics(SM_CYSCREEN);
+          int w = 540;
+          int h = 480;
+          SetWindowPos(hwnd, HWND_TOP, (sw - w) / 2, (sh - h) / 2, w, h, SWP_SHOWWINDOW);
+          ShowWindow(hwnd, SW_RESTORE);
+          SetForegroundWindow(hwnd);
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "hideToTray") {
+          ShowWindow(hwnd, SW_HIDE);
           result->Success(flutter::EncodableValue(true));
         } else {
           result->NotImplemented();
@@ -114,7 +133,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
     case kTrayIconMsg:
       if (lparam == WM_LBUTTONDBLCLK || lparam == WM_LBUTTONUP) {
-        ShowWindow(hwnd, SW_SHOW);
+        int sw = GetSystemMetrics(SM_CXSCREEN);
+        int sh = GetSystemMetrics(SM_CYSCREEN);
+        SetWindowPos(hwnd, HWND_TOP, (sw - 1120) / 2, (sh - 700) / 2, 1120, 700, SWP_SHOWWINDOW);
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
       } else if (lparam == WM_RBUTTONUP) {
@@ -129,7 +150,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                                   pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(menu);
         if (cmd == kMenuOpen) {
-          ShowWindow(hwnd, SW_SHOW);
+          int sw = GetSystemMetrics(SM_CXSCREEN);
+          int sh = GetSystemMetrics(SM_CYSCREEN);
+          SetWindowPos(hwnd, HWND_TOP, (sw - 1120) / 2, (sh - 700) / 2, 1120, 700, SWP_SHOWWINDOW);
           ShowWindow(hwnd, SW_RESTORE);
           SetForegroundWindow(hwnd);
         } else if (cmd == kMenuExit) {
