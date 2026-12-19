@@ -468,7 +468,10 @@ class MediaService {
     final formats = <MediaFormatOption>[];
 
     Future<void> addIfValid(String label, String ext, dynamic rawUrl, dynamic sizeHint) async {
-      final u = rawUrl?.toString() ?? '';
+      var u = rawUrl?.toString().trim() ?? '';
+      if (u.startsWith('/')) {
+        u = 'https://www.tikwm.com$u';
+      }
       if (!u.startsWith('http')) return;
       var size = (sizeHint is num) ? sizeHint.toInt() : null;
       size ??= await _probeContentLength(u);

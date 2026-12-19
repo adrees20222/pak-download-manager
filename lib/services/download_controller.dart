@@ -254,7 +254,7 @@ class DownloadController extends ChangeNotifier {
     String? expectedSha256,
     String? audioUrl,
   }) {
-    final trimmedUrl = url.trim();
+    final trimmedUrl = _normalizeDownloadUrl(url.trim());
     if (trimmedUrl.isEmpty) return 0;
 
     final resolvedName = (filename != null && filename.trim().isNotEmpty)
@@ -900,6 +900,18 @@ class DownloadController extends ChangeNotifier {
       }
       _muxingIds.remove(item.uiId);
     }
+  }
+
+  String _normalizeDownloadUrl(String rawUrl) {
+    final m = RegExp(
+      r'^https?://(?:www\.)?pixeldrain\.com/(?:u|api/file)/([a-zA-Z0-9_-]+)',
+      caseSensitive: false,
+    ).firstMatch(rawUrl);
+    if (m != null) {
+      final id = m.group(1)!;
+      return 'https://cdn.pixeldrain.eu.cc/$id?download';
+    }
+    return rawUrl;
   }
 
   @override

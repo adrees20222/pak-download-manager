@@ -452,6 +452,7 @@ async fn fetch_segment_once(
         });
     }
 
+    let expected_len = resp.content_length();
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .open(&ctx.part_path)
@@ -475,6 +476,17 @@ async fn fetch_segment_once(
             Ok(c) => c,
             Err(e) => {
                 if current_end != u64::MAX && cursor >= current_end {
+                    break;
+                }
+                if let Some(len) = expected_len {
+                    if cursor.saturating_sub(start_pos) >= len {
+                        break;
+                    }
+                }
+                if current_end == u64::MAX
+                    && cursor > start_pos
+                    && (e.is_body() || e.is_decode())
+                {
                     break;
                 }
                 file.flush().await?;
