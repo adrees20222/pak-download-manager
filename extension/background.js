@@ -118,6 +118,11 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.action === "suppressClipboard") {
+    sendToPak({ kind: "suppress_clipboard", url: msg.url || "" });
+    sendResponse({ ok: true });
+    return true;
+  }
   if (
     (msg?.action === "downloadMedia" ||
       msg?.action === "downloadDirect" ||

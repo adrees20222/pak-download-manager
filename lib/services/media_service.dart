@@ -97,6 +97,8 @@ class MediaService {
     'dailymotion.com',
     'twitch.tv',
     'soundcloud.com',
+    'snapchat.com',
+    't.snapchat.com',
   ];
 
   static bool isMediaSiteUrl(String rawUrl) {
@@ -140,6 +142,12 @@ class MediaService {
       res = await _inspectYouTube(url);
     } else if (host.contains('tiktok.com')) {
       res = await _inspectTikTok(url);
+    } else if (host.contains('x.com') || host.contains('twitter.com')) {
+      res = await _inspectTwitter(url);
+    } else if (host.contains('instagram.com')) {
+      res = await _inspectInstagram(url);
+    } else if (host.contains('snapchat.com')) {
+      res = await _inspectSnapchat(url);
     } else {
       res = await _inspectGenericSocial(url);
     }
@@ -333,7 +341,24 @@ class MediaService {
     }
   }
 
-  static Future<MediaInspectionResult> _inspectYouTube(String url) async {
+  static String _normalizeYouTubeUrl(String url) {
+    final shorts = RegExp(
+      r'https?://(?:www\.|m\.)?youtube\.com/shorts/([a-zA-Z0-9_-]{11})',
+    ).firstMatch(url);
+    if (shorts != null) {
+      return 'https://www.youtube.com/watch?v=${shorts.group(1)}';
+    }
+    final shortBe = RegExp(
+      r'https?://youtu\.be/([a-zA-Z0-9_-]{11})',
+    ).firstMatch(url);
+    if (shortBe != null) {
+      return 'https://www.youtube.com/watch?v=${shortBe.group(1)}';
+    }
+    return url;
+  }
+
+  static Future<MediaInspectionResult> _inspectYouTube(String rawUrl) async {
+    final url = _normalizeYouTubeUrl(rawUrl);
     final yt = YoutubeExplode();
     try {
       final parsed = Uri.parse(url);
@@ -500,6 +525,256 @@ class MediaService {
     return MediaInspectionResult(title: title, formats: formats);
   }
 
+  static String _decodeHtmlEntities(String input) {
+    var s = input
+        .replaceAll('&amp;', '&')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>');
+    s = s.replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
+      final code = int.tryParse(m.group(1)!, radix: 16);
+      return code != null ? String.fromCharCode(code) : m.group(0)!;
+    });
+    s = s.replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
+      final code = int.tryParse(m.group(1)!);
+      return code != null ? String.fromCharCode(code) : m.group(0)!;
+    });
+    return s;
+  }
+
+  static Future<MediaInspectionResult> _inspectTwitter(String url) async {
+    final m = RegExp(
+      r'(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)',
+      caseSensitive: false,
+    ).firstMatch(url);
+    final idOnly = RegExp(r'/status/(\d+)').firstMatch(url)?.group(1);
+    final user = m?.group(1) ?? 'i';
+    final id = m?.group(2) ?? idOnly;
+    if (id == null) {
+      return _inspectGenericSocial(url);
+    }
+
+    final formats = <MediaFormatOption>[];
+    var title = 'x_video_$id';
+
+    // 1. Try FxTwitter API (public, no login required)
+    try {
+      final resp = await http
+          .get(
+            Uri.parse('https://api.fxtwitter.com/$user/status/$id'),
+            headers: {'User-Agent': 'PakDownloadManager/1.2'},
+          )
+          .timeout(const Duration(seconds: 15));
+      if (resp.statusCode == 200) {
+        final json = jsonDecode(resp.body);
+        if (json is Map && json['tweet'] is Map) {
+          final tweet = json['tweet'] as Map;
+          final text = (tweet['text'] ?? '').toString().trim();
+          if (text.isNotEmpty) {
+            title = text.length > 70 ? text.substring(0, 70) : text;
+          }
+          final media = tweet['media'];
+          final videos = (media is Map ? media['videos'] : null) as List? ?? [];
+          for (final v in videos.whereType<Map>()) {
+            final vUrl = (v['url'] ?? '').toString();
+            if (vUrl.startsWith('http')) {
+              final w = v['width'];
+              final h = v['height'];
+              final size = await _probeContentLength(vUrl);
+              formats.add(MediaFormatOption(
+                label: (w != null && h != null)
+                    ? 'HD Video (${w}x$h MP4)'
+                    : 'Video (MP4)',
+                extension: 'mp4',
+                sizeBytes: size,
+                directUrl: vUrl,
+              ));
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 2. Fallback to VxTwitter API
+    if (formats.isEmpty) {
+      try {
+        final resp = await http
+            .get(
+              Uri.parse('https://api.vxtwitter.com/$user/status/$id'),
+              headers: {'User-Agent': 'PakDownloadManager/1.2'},
+            )
+            .timeout(const Duration(seconds: 15));
+        if (resp.statusCode == 200) {
+          final json = jsonDecode(resp.body);
+          if (json is Map) {
+            final text = (json['text'] ?? '').toString().trim();
+            if (text.isNotEmpty) {
+              title = text.length > 70 ? text.substring(0, 70) : text;
+            }
+            final mediaExt = (json['media_extended'] as List?) ?? [];
+            for (final mItem in mediaExt.whereType<Map>()) {
+              final vUrl = (mItem['url'] ?? '').toString();
+              if (vUrl.startsWith('http') &&
+                  (mItem['type'] == 'video' || vUrl.contains('.mp4'))) {
+                final size = await _probeContentLength(vUrl);
+                formats.add(MediaFormatOption(
+                  label: 'Video (MP4)',
+                  extension: 'mp4',
+                  sizeBytes: size,
+                  directUrl: vUrl,
+                ));
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (formats.isNotEmpty) {
+      return MediaInspectionResult(title: title, formats: formats);
+    }
+    return _inspectGenericSocial(url);
+  }
+
+  static Future<MediaInspectionResult> _inspectInstagram(String url) async {
+    final code = RegExp(
+      r'instagram\.com/(?:reel|reels|p|tv)/([a-zA-Z0-9_-]+)',
+      caseSensitive: false,
+    ).firstMatch(url)?.group(1);
+
+    if (code != null) {
+      // 1. Try Instagram Web GraphQL endpoint (public reel/post metadata)
+      try {
+        final gqlResp = await http
+            .post(
+              Uri.parse('https://www.instagram.com/graphql/query'),
+              headers: {
+                'User-Agent':
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                'X-IG-App-ID': '936619743392459',
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Referer': 'https://www.instagram.com/reel/$code/',
+              },
+              body: {
+                'variables': jsonEncode({'shortcode': code}),
+                'doc_id': '10015901848480474',
+              },
+            )
+            .timeout(const Duration(seconds: 15));
+
+        if (gqlResp.statusCode == 200 && gqlResp.body.contains('video_url')) {
+          final raw = gqlResp.body;
+          final vMatch = RegExp(r'"video_url"\s*:\s*"([^"]+)"').firstMatch(raw);
+          if (vMatch != null) {
+            final vUrl = vMatch
+                .group(1)!
+                .replaceAll(r'\/', '/')
+                .replaceAll(r'\u0026', '&');
+            if (vUrl.startsWith('http')) {
+              final size = await _probeContentLength(vUrl);
+              return MediaInspectionResult(
+                title: 'instagram_$code',
+                formats: [
+                  MediaFormatOption(
+                    label: 'HD Reel / Video (MP4)',
+                    extension: 'mp4',
+                    sizeBytes: size,
+                    directUrl: vUrl,
+                  ),
+                ],
+              );
+            }
+          }
+        }
+      } catch (_) {}
+
+      // 2. Try mobile ?__a=1&__d=dis endpoint
+      try {
+        final a1Resp = await http
+            .get(
+              Uri.parse('https://www.instagram.com/p/$code/?__a=1&__d=dis'),
+              headers: {
+                'User-Agent':
+                    'Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-S918B)',
+                'X-IG-App-ID': '936619743392459',
+              },
+            )
+            .timeout(const Duration(seconds: 15));
+        if (a1Resp.statusCode == 200) {
+          final vMatch = RegExp(
+            r'"url"\s*:\s*"(https:[^"]+\.mp4[^"]*)"',
+          ).firstMatch(a1Resp.body);
+          if (vMatch != null) {
+            final vUrl = vMatch
+                .group(1)!
+                .replaceAll(r'\/', '/')
+                .replaceAll(r'\u0026', '&');
+            final size = await _probeContentLength(vUrl);
+            return MediaInspectionResult(
+              title: 'instagram_$code',
+              formats: [
+                MediaFormatOption(
+                  label: 'HD Reel / Video (MP4)',
+                  extension: 'mp4',
+                  sizeBytes: size,
+                  directUrl: vUrl,
+                ),
+              ],
+            );
+          }
+        }
+      } catch (_) {}
+    }
+
+    return _inspectGenericSocial(url);
+  }
+
+  static Future<MediaInspectionResult> _inspectSnapchat(String url) async {
+    try {
+      final resp = await http.get(
+        Uri.parse(url),
+        headers: {
+          'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        },
+      ).timeout(const Duration(seconds: 15));
+
+      if (resp.statusCode == 200) {
+        final nextData = RegExp(
+          r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+          dotAll: true,
+        ).firstMatch(resp.body)?.group(1);
+
+        if (nextData != null) {
+          // Prefer raw unwatermarked cf-st.sc-cdn.net mediaUrl / boltMediaUrl
+          final cleanMatch = RegExp(
+            r'"(?:mediaUrl|boltMediaUrl)"\s*:\s*"(https:[^"]+sc-cdn\.net[^"]+)"',
+          ).firstMatch(nextData);
+          if (cleanMatch != null) {
+            final cleanUrl = cleanMatch
+                .group(1)!
+                .replaceAll(r'\/', '/')
+                .replaceAll(r'\u0026', '&');
+            final size = await _probeContentLength(cleanUrl);
+            return MediaInspectionResult(
+              title: 'snapchat_video',
+              formats: [
+                MediaFormatOption(
+                  label: 'Clean Video (MP4)',
+                  extension: 'mp4',
+                  sizeBytes: size,
+                  directUrl: cleanUrl,
+                ),
+              ],
+            );
+          }
+        }
+      }
+    } catch (_) {}
+    return _inspectGenericSocial(url);
+  }
+
   static Future<MediaInspectionResult> _inspectGenericSocial(String url) async {
     final headers = {
       'User-Agent':
@@ -559,11 +834,12 @@ class MediaService {
       caseSensitive: false,
     ).firstMatch(body)?.group(1);
 
-    final ogTitle = RegExp(
+    final ogTitleRaw = RegExp(
           r'''<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']''',
           caseSensitive: false,
         ).firstMatch(body)?.group(1) ??
         'social_video';
+    final ogTitle = _decodeHtmlEntities(ogTitleRaw);
 
     final bestUrl = hdUrl ?? extractedUrl;
     if (bestUrl == null || !bestUrl.startsWith('http')) {

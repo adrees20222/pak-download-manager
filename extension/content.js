@@ -70,9 +70,15 @@
   }
 
   function getExactTikTokLinkViaShare() {
-    return new Promise((resolve) => {
+    return new Promise(async (resolve) => {
       const domUrl = findDomTikTokVideoUrl(activeVideo);
       if (domUrl) return resolve(domUrl);
+
+      safeSendMessage({ action: "suppressClipboard", url: location.href });
+      let prevClip = null;
+      try {
+        prevClip = await navigator.clipboard.readText();
+      } catch (_) {}
 
       try {
         const shareButtons = document.querySelectorAll(
@@ -117,6 +123,9 @@
           setTimeout(async () => {
             try {
               const txt = await navigator.clipboard.readText();
+              if (prevClip !== null) {
+                navigator.clipboard.writeText(prevClip).catch(() => {});
+              }
               if (txt && txt.includes("tiktok.com")) {
                 return resolve(txt.split("?")[0]);
               }

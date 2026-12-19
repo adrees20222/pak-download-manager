@@ -84,6 +84,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   late final WifiHandoffService _handoff;
   Timer? _clipboardTimer;
   String _lastClipboardUrl = '';
+  DateTime? _suppressClipboardUntil;
   bool _checkingUpdate = false;
   bool _compactPopupMode = false;
   bool _sidebarCompact = false;
@@ -135,6 +136,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _checkClipboardNow() async {
     if (!_controller.clipboardAutoDetect) return;
+    if (_suppressClipboardUntil != null &&
+        DateTime.now().isBefore(_suppressClipboardUntil!)) {
+      return;
+    }
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       final raw = data?.text?.trim() ?? '';
@@ -213,9 +218,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _handleBrowserCapture(Map<String, dynamic> payload) async {
+    if (payload['kind'] == 'suppress_clipboard') {
+      _suppressClipboardUntil =
+          DateTime.now().add(const Duration(seconds: 4));
+      return;
+    }
     final url = payload['url']?.toString() ?? '';
     if (url.isEmpty || !mounted) return;
     _lastClipboardUrl = url;
+    _suppressClipboardUntil = DateTime.now().add(const Duration(seconds: 4));
 
     // Confirmed downloads coming back from the separate popup window
     if (payload['confirmed'] == true) {
