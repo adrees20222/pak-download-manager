@@ -78,6 +78,7 @@ class DownloadItem {
   int maxConnections;
   int speedLimitBps;
   String? expectedSha256;
+  String? audioUrl;
   DownloadItemStatus status;
   String? error;
   String? finalPath;
@@ -99,6 +100,7 @@ class DownloadItem {
     this.maxConnections = 8,
     this.speedLimitBps = 0,
     this.expectedSha256,
+    this.audioUrl,
     this.status = DownloadItemStatus.queued,
     this.error,
     this.finalPath,

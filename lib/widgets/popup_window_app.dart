@@ -180,6 +180,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           'kind': _kind == 'torrent' ? 'torrent' : 'download',
           'url': targetUrl,
           'filename': filename.isNotEmpty ? filename : null,
+          'audioUrl': _selectedFormat?.audioUrl,
         }));
       }
       final resp = await req.close();

@@ -132,6 +132,7 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
     final uiId = widget.controller.addDownload(
       url: fmt.directUrl,
       filename: '$safeTitle.${fmt.extension}',
+      audioUrl: fmt.audioUrl,
     );
     if (uiId > 0 && mounted) {
       DownloadProgressDialog.show(

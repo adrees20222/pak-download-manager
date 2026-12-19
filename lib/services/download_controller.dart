@@ -35,6 +35,7 @@ class DownloadController extends ChangeNotifier {
   final PakEngineFfi _ffi;
   final List<DownloadItem> _items = [];
   final Map<int, bool> _dartCancelFlags = {};
+  final Set<int> _muxingIds = {};
   Timer? _pollTimer;
   Timer? _schedulerTimer;
   int _nextUiId = 1;
@@ -251,6 +252,7 @@ class DownloadController extends ChangeNotifier {
     int? maxConnections,
     int? speedLimitKbps,
     String? expectedSha256,
+    String? audioUrl,
   }) {
     final trimmedUrl = url.trim();
     if (trimmedUrl.isEmpty) return 0;
@@ -275,6 +277,7 @@ class DownloadController extends ChangeNotifier {
       speedLimitBps: limitBps,
       expectedSha256:
           expectedSha256?.trim().isEmpty == true ? null : expectedSha256?.trim(),
+      audioUrl: audioUrl?.trim().isEmpty == true ? null : audioUrl?.trim(),
       status: DownloadItemStatus.running,
     );
 
@@ -529,6 +532,7 @@ class DownloadController extends ChangeNotifier {
       _notifyAndroidGallery(outPath);
       notifyListeners();
       _saveState();
+      await _muxAudioIfNeeded(item);
     } catch (e) {
       item.status = DownloadItemStatus.failed;
       item.speedBps = 0;
@@ -766,6 +770,9 @@ class DownloadController extends ChangeNotifier {
             item.downloadedBytes = item.totalBytes!;
           }
           _notifyAndroidGallery(item.finalPath);
+          if (item.audioUrl != null && item.audioUrl!.isNotEmpty) {
+            _muxAudioIfNeeded(item);
+          }
           changed = true;
           shouldSave = true;
           break;
@@ -807,6 +814,92 @@ class DownloadController extends ChangeNotifier {
       }
     }
     return 'download.bin';
+  }
+
+  Future<void> _muxAudioIfNeeded(DownloadItem item) async {
+    final audioUrl = item.audioUrl;
+    final videoPath = item.finalPath;
+    if (audioUrl == null ||
+        audioUrl.isEmpty ||
+        videoPath == null ||
+        videoPath.isEmpty ||
+        _muxingIds.contains(item.uiId)) {
+      return;
+    }
+    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) return;
+
+    _muxingIds.add(item.uiId);
+    final audioFile = File('$videoPath.audio.m4a');
+    final muxedFile = File('$videoPath.muxed.mp4');
+    final client = http.Client();
+    IOSink? sink;
+    try {
+      var tools = await MediaService.detectTools();
+      if (!tools.hasFfmpeg && Platform.isWindows) {
+        await MediaService.installFfmpeg();
+        tools = await MediaService.detectTools();
+      }
+      final ffmpeg = tools.ffmpegPath;
+      if (ffmpeg == null) return;
+
+      final req = http.Request('GET', Uri.parse(audioUrl));
+      req.headers['User-Agent'] =
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36';
+      final resp = await client.send(req);
+      if (resp.statusCode < 200 || resp.statusCode >= 300) return;
+
+      sink = audioFile.openWrite();
+      await for (final chunk in resp.stream) {
+        sink.add(chunk);
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+
+      final proc = await Process.run(ffmpeg, [
+        '-y',
+        '-i',
+        videoPath,
+        '-i',
+        audioFile.path,
+        '-c',
+        'copy',
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-movflags',
+        '+faststart',
+        muxedFile.path,
+      ]);
+      if (proc.exitCode == 0 && await muxedFile.exists()) {
+        final orig = File(videoPath);
+        if (await orig.exists()) await orig.delete();
+        await muxedFile.rename(videoPath);
+        final len = await File(videoPath).length();
+        item.totalBytes = len;
+        item.downloadedBytes = len;
+        item.audioUrl = null;
+        notifyListeners();
+        _saveState();
+      }
+    } catch (_) {
+      // Keep downloaded file if muxing fails
+    } finally {
+      await sink?.close();
+      client.close();
+      if (await audioFile.exists()) {
+        try {
+          await audioFile.delete();
+        } catch (_) {}
+      }
+      if (await muxedFile.exists()) {
+        try {
+          await muxedFile.delete();
+        } catch (_) {}
+      }
+      _muxingIds.remove(item.uiId);
+    }
   }
 
   @override

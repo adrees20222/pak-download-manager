@@ -29,12 +29,14 @@ class MediaFormatOption {
   final String extension;
   final int? sizeBytes;
   final String directUrl;
+  final String? audioUrl;
 
   const MediaFormatOption({
     required this.label,
     required this.extension,
     this.sizeBytes,
     required this.directUrl,
+    this.audioUrl,
   });
 
   String get sizeLabel {
@@ -238,6 +240,23 @@ class MediaService {
                 ? size + bestAudioSize
                 : size,
             directUrl: fUrl,
+            audioUrl: bestM4a?.directUrl,
+          );
+        }
+      }
+    }
+
+    // Ensure every video-only entry carries the best audio URL (even if audio appeared later in JSON)
+    if (bestM4a != null) {
+      for (final h in videoByHeight.keys.toList()) {
+        final v = videoByHeight[h]!;
+        if (v.audioUrl == null) {
+          videoByHeight[h] = MediaFormatOption(
+            label: v.label,
+            extension: v.extension,
+            sizeBytes: v.sizeBytes,
+            directUrl: v.directUrl,
+            audioUrl: bestM4a.directUrl,
           );
         }
       }
@@ -358,25 +377,6 @@ class MediaService {
         }
       }
 
-      // Also include MP4 video streams for 1080p/720p/480p if muxed lacked them.
-      for (final s in manifest.videoOnly) {
-        final h = s.videoResolution.height;
-        final isMp4 = s.container.name.toLowerCase() == 'mp4';
-        if (h >= 360 && isMp4 && !byHeight.containsKey(h)) {
-          byHeight[h] = MediaFormatOption(
-            label: '${s.qualityLabel} (MP4)',
-            extension: 'mp4',
-            sizeBytes: s.size.totalBytes,
-            directUrl: s.url.toString(),
-          );
-        }
-      }
-
-      final sortedHeights = byHeight.keys.toList()..sort((a, b) => b.compareTo(a));
-      final formats = <MediaFormatOption>[
-        for (final h in sortedHeights) byHeight[h]!,
-      ];
-
       // Highest-bitrate Audio-only stream (prefer M4A/MP4 over WebM).
       final audioStreams = manifest.audioOnly.toList()
         ..sort((a, b) {
@@ -385,8 +385,33 @@ class MediaService {
           if (aMp4 != bMp4) return bMp4.compareTo(aMp4);
           return b.bitrate.compareTo(a.bitrate);
         });
-      if (audioStreams.isNotEmpty) {
-        final bestAudio = audioStreams.first;
+      final bestAudio = audioStreams.isNotEmpty ? audioStreams.first : null;
+
+      // Also include MP4 video streams for 1080p/720p/480p on Desktop (auto-muxed with FFmpeg).
+      if (!Platform.isAndroid || byHeight.isEmpty) {
+        for (final s in manifest.videoOnly) {
+          final h = s.videoResolution.height;
+          final isMp4 = s.container.name.toLowerCase() == 'mp4';
+          if (h >= 360 && isMp4 && !byHeight.containsKey(h)) {
+            byHeight[h] = MediaFormatOption(
+              label: '${s.qualityLabel} (MP4)',
+              extension: 'mp4',
+              sizeBytes: bestAudio != null
+                  ? s.size.totalBytes + bestAudio.size.totalBytes
+                  : s.size.totalBytes,
+              directUrl: s.url.toString(),
+              audioUrl: bestAudio?.url.toString(),
+            );
+          }
+        }
+      }
+
+      final sortedHeights = byHeight.keys.toList()..sort((a, b) => b.compareTo(a));
+      final formats = <MediaFormatOption>[
+        for (final h in sortedHeights) byHeight[h]!,
+      ];
+
+      if (bestAudio != null) {
         final ext = bestAudio.container.name == 'mp4' ? 'm4a' : bestAudio.container.name;
         formats.add(MediaFormatOption(
           label: 'Audio Only (${ext.toUpperCase()})',

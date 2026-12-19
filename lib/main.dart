@@ -248,6 +248,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final uiId = _controller.addDownload(
         url: url,
         filename: payload['filename']?.toString(),
+        audioUrl: payload['audioUrl']?.toString(),
       );
       if (uiId > 0 && mounted) {
         await DownloadProgressDialog.show(
@@ -303,6 +304,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final uiId = _controller.addDownload(
         url: url,
         filename: payload['filename']?.toString(),
+        audioUrl: payload['audioUrl']?.toString(),
       );
       if (uiId > 0 && mounted) {
         await DownloadProgressDialog.show(
@@ -378,6 +380,40 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
     if (await File(path).exists()) {
       await OpenFilex.open(path);
+    } else if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('File not found: $path')),
+      );
+    }
+  }
+
+  Future<void> _openContainingFolder(DownloadItem item) async {
+    final path =
+        item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
+    try {
+      if (Platform.isWindows) {
+        if (await File(path).exists()) {
+          await Process.run('explorer.exe', ['/select,$path']);
+        } else {
+          await Process.run('explorer.exe', [item.saveDir]);
+        }
+      } else if (Platform.isMacOS) {
+        if (await File(path).exists()) {
+          await Process.run('open', ['-R', path]);
+        } else {
+          await Process.run('open', [item.saveDir]);
+        }
+      } else if (Platform.isLinux) {
+        await Process.run('xdg-open', [item.saveDir]);
+      } else {
+        await OpenFilex.open(item.saveDir);
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Saved in: ${item.saveDir}')),
+        );
+      }
     }
   }
 
@@ -750,6 +786,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 onResume: () =>
                                     _controller.resumeOrRetry(items[idx]),
                                 onOpen: () => _openItem(items[idx]),
+                                onOpenFolder: () =>
+                                    _openContainingFolder(items[idx]),
                                 onDelete: () =>
                                     _controller.removeItem(items[idx]),
                               ),
@@ -834,6 +872,7 @@ class _DownloadCard extends StatelessWidget {
   final VoidCallback onPause;
   final VoidCallback onResume;
   final VoidCallback onOpen;
+  final VoidCallback onOpenFolder;
   final VoidCallback onDelete;
 
   const _DownloadCard({
@@ -842,6 +881,7 @@ class _DownloadCard extends StatelessWidget {
     required this.onPause,
     required this.onResume,
     required this.onOpen,
+    required this.onOpenFolder,
     required this.onDelete,
   });
 
@@ -932,13 +972,18 @@ class _DownloadCard extends StatelessWidget {
                     onPressed: onPause,
                     icon: const Icon(Icons.pause_rounded),
                   )
-                else if (item.status == DownloadItemStatus.completed)
+                else if (item.status == DownloadItemStatus.completed) ...[
                   IconButton(
                     tooltip: 'Open file',
                     onPressed: onOpen,
+                    icon: const Icon(Icons.play_circle_outline_rounded),
+                  ),
+                  IconButton(
+                    tooltip: 'Open folder',
+                    onPressed: onOpenFolder,
                     icon: const Icon(Icons.folder_open_rounded),
-                  )
-                else
+                  ),
+                ] else
                   IconButton(
                     tooltip: 'Resume / Retry',
                     onPressed: onResume,
