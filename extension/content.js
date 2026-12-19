@@ -2,8 +2,21 @@
   const SKIP_HOSTS = ["gstatic.com", "tenor.co", "giphy.com"];
   if (SKIP_HOSTS.some((h) => location.hostname.endsWith(h))) return;
 
+  const POS_KEY = `pakdmPillPos_${location.hostname}`;
   let pill = null;
   let activeVideo = null;
+  let savedPos = null; // { x, y } fixed viewport coordinates
+  let isDragging = false;
+  let wasDragged = false;
+
+  try {
+    chrome.storage?.local?.get([POS_KEY], (res) => {
+      if (res && res[POS_KEY] && typeof res[POS_KEY].x === "number") {
+        savedPos = res[POS_KEY];
+        applySavedPosition();
+      }
+    });
+  } catch (_) {}
 
   function isTikTok() {
     return location.hostname.includes("tiktok.com");
@@ -97,17 +110,82 @@
     });
   }
 
+  function clampPosition(x, y) {
+    const w = pill ? pill.offsetWidth || 180 : 180;
+    const h = pill ? pill.offsetHeight || 34 : 34;
+    return {
+      x: Math.max(8, Math.min(window.innerWidth - w - 8, x)),
+      y: Math.max(8, Math.min(window.innerHeight - h - 8, y)),
+    };
+  }
+
+  function applySavedPosition() {
+    if (!pill || !savedPos) return;
+    const clamped = clampPosition(savedPos.x, savedPos.y);
+    pill.style.left = `${clamped.x}px`;
+    pill.style.top = `${clamped.y}px`;
+  }
+
   function ensurePill() {
     if (pill) return pill;
     pill = document.createElement("button");
     pill.type = "button";
     pill.className = "pakdm-video-pill";
+    pill.title = "Click to download • Drag anywhere to fix position";
     pill.textContent = isPixeldrain()
-      ? "⬇ Bypass & Download with Pak"
-      : "⬇ Download with Pak";
+      ? "⋮⋮ ⬇ Bypass & Download with Pak"
+      : "⋮⋮ ⬇ Download with Pak";
+
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+
+    pill.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      isDragging = true;
+      wasDragged = false;
+      startX = e.clientX;
+      startY = e.clientY;
+      const rect = pill.getBoundingClientRect();
+      origLeft = rect.left;
+      origTop = rect.top;
+      pill.setPointerCapture?.(e.pointerId);
+    });
+
+    pill.addEventListener("pointermove", (e) => {
+      if (!isDragging) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+        wasDragged = true;
+      }
+      if (wasDragged) {
+        const clamped = clampPosition(origLeft + dx, origTop + dy);
+        pill.style.left = `${clamped.x}px`;
+        pill.style.top = `${clamped.y}px`;
+        savedPos = clamped;
+      }
+    });
+
+    pill.addEventListener("pointerup", (e) => {
+      if (!isDragging) return;
+      isDragging = false;
+      pill.releasePointerCapture?.(e.pointerId);
+      if (wasDragged && savedPos) {
+        try {
+          chrome.storage?.local?.set({ [POS_KEY]: savedPos });
+        } catch (_) {}
+      }
+    });
+
     pill.addEventListener("click", async (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (wasDragged) {
+        wasDragged = false;
+        return;
+      }
 
       if (isPixeldrain()) {
         chrome.runtime.sendMessage({
@@ -134,16 +212,24 @@
         url: location.href,
       });
     });
+
     document.documentElement.appendChild(pill);
     return pill;
   }
 
   function updatePosition() {
+    if (isDragging) return;
+
     if (isPixeldrain() && /\/u\/[a-zA-Z0-9_-]+/i.test(location.pathname)) {
       const el = ensurePill();
       el.style.display = "flex";
-      el.style.top = "16px";
-      el.style.left = `${Math.max(16, window.innerWidth - 240)}px`;
+      if (savedPos) {
+        applySavedPosition();
+      } else {
+        const c = clampPosition(window.innerWidth - 250, 16);
+        el.style.top = `${c.y}px`;
+        el.style.left = `${c.x}px`;
+      }
       return;
     }
 
@@ -165,16 +251,23 @@
     });
 
     activeVideo = videos[0];
-    const r = activeVideo.getBoundingClientRect();
     const el = ensurePill();
     el.style.display = "flex";
-    el.style.top = `${Math.max(8, window.scrollY + r.top + 8)}px`;
-    el.style.left = `${Math.max(8, window.scrollX + r.right - 168)}px`;
+
+    if (savedPos) {
+      applySavedPosition();
+    } else {
+      const r = activeVideo.getBoundingClientRect();
+      const c = clampPosition(r.right - 190, r.top + 10);
+      el.style.top = `${c.y}px`;
+      el.style.left = `${c.x}px`;
+    }
   }
 
   setInterval(updatePosition, 600);
-  window.addEventListener("scroll", updatePosition, { passive: true });
-  window.addEventListener("resize", updatePosition, { passive: true });
+  window.addEventListener("resize", () => {
+    if (savedPos) applySavedPosition();
+  }, { passive: true });
 
   // Intercept magnet: and .torrent link clicks
   document.addEventListener(

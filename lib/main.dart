@@ -11,6 +11,7 @@ import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/ipc_server.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/update_service.dart';
+import 'package:pak_download_manager/services/vault_service.dart';
 import 'package:pak_download_manager/services/wifi_handoff_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/add_download_dialog.dart';
@@ -153,28 +154,33 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           initialUrl: raw,
         );
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Link detected: $raw',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              behavior: SnackBarBehavior.floating,
+              showCloseIcon: true,
+              duration: const Duration(seconds: 6),
+              content: Text(
+                'Link detected: $raw',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              action: SnackBarAction(
+                label: 'Download',
+                onPressed: () {
+                  final id = _controller.addDownload(url: raw);
+                  if (id > 0 && mounted) {
+                    DownloadProgressDialog.show(
+                      context,
+                      controller: _controller,
+                      uiId: id,
+                    );
+                  }
+                },
+              ),
             ),
-            action: SnackBarAction(
-              label: 'Download',
-              onPressed: () {
-                final id = _controller.addDownload(url: raw);
-                if (id > 0 && mounted) {
-                  DownloadProgressDialog.show(
-                    context,
-                    controller: _controller,
-                    uiId: id,
-                  );
-                }
-              },
-            ),
-          ),
-        );
+          );
       }
     } catch (_) {}
   }
@@ -378,6 +384,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _openItem(DownloadItem item) async {
     final path =
         item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
+    if (item.isVaulted && item.finalPath != null) {
+      try {
+        final previewPath = await VaultService.openPreviewFromVault(
+          item.finalPath!,
+          item.filename,
+        );
+        await OpenFilex.open(previewPath);
+        return;
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Vault open failed: $e')),
+          );
+        }
+        return;
+      }
+    }
     if (await File(path).exists()) {
       await OpenFilex.open(path);
     } else if (mounted) {
@@ -387,19 +410,46 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _toggleItemVault(DownloadItem item) async {
+    if (!await VaultService.hasPinConfigured()) {
+      if (!mounted) return;
+      final ok = await VaultDialog.prompt(context);
+      if (!ok) return;
+      _controller.toggleVaultLock(true);
+    }
+    final success = item.isVaulted
+        ? await _controller.restoreFromVault(item)
+        : await _controller.moveToVault(item);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 3),
+        content: Text(
+          success
+              ? (item.isVaulted
+                  ? 'Moved to encrypted Privacy Vault'
+                  : 'Restored to ${item.saveDir}')
+              : 'Could not update Vault for this file.',
+        ),
+      ),
+    );
+  }
+
   Future<void> _openContainingFolder(DownloadItem item) async {
-    final path =
+    final rawPath =
         item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
     try {
       if (Platform.isWindows) {
-        if (await File(path).exists()) {
-          await Process.run('explorer.exe', ['/select,$path']);
+        final winPath = rawPath.replaceAll('/', '\\');
+        final winDir = item.saveDir.replaceAll('/', '\\');
+        if (await File(winPath).exists()) {
+          await Process.run('explorer.exe', ['/select,', winPath]);
         } else {
-          await Process.run('explorer.exe', [item.saveDir]);
+          await Process.run('explorer.exe', [winDir]);
         }
       } else if (Platform.isMacOS) {
-        if (await File(path).exists()) {
-          await Process.run('open', ['-R', path]);
+        if (await File(rawPath).exists()) {
+          await Process.run('open', ['-R', rawPath]);
         } else {
           await Process.run('open', [item.saveDir]);
         }
@@ -788,6 +838,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 onOpen: () => _openItem(items[idx]),
                                 onOpenFolder: () =>
                                     _openContainingFolder(items[idx]),
+                                onToggleVault: () =>
+                                    _toggleItemVault(items[idx]),
                                 onDelete: () =>
                                     _controller.removeItem(items[idx]),
                               ),
@@ -873,6 +925,7 @@ class _DownloadCard extends StatelessWidget {
   final VoidCallback onResume;
   final VoidCallback onOpen;
   final VoidCallback onOpenFolder;
+  final VoidCallback onToggleVault;
   final VoidCallback onDelete;
 
   const _DownloadCard({
@@ -882,6 +935,7 @@ class _DownloadCard extends StatelessWidget {
     required this.onResume,
     required this.onOpen,
     required this.onOpenFolder,
+    required this.onToggleVault,
     required this.onDelete,
   });
 
@@ -978,10 +1032,21 @@ class _DownloadCard extends StatelessWidget {
                     onPressed: onOpen,
                     icon: const Icon(Icons.play_circle_outline_rounded),
                   ),
+                  if (!item.isVaulted)
+                    IconButton(
+                      tooltip: 'Open folder',
+                      onPressed: onOpenFolder,
+                      icon: const Icon(Icons.folder_open_rounded),
+                    ),
                   IconButton(
-                    tooltip: 'Open folder',
-                    onPressed: onOpenFolder,
-                    icon: const Icon(Icons.folder_open_rounded),
+                    tooltip:
+                        item.isVaulted ? 'Restore from Vault' : 'Move to Vault',
+                    onPressed: onToggleVault,
+                    icon: Icon(
+                      item.isVaulted
+                          ? Icons.lock_open_rounded
+                          : Icons.lock_outline_rounded,
+                    ),
                   ),
                 ] else
                   IconButton(

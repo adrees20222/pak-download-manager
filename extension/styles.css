@@ -1,20 +1,26 @@
 .pakdm-video-pill {
-  position: absolute;
+  position: fixed;
   z-index: 2147483647;
   display: none;
   align-items: center;
   gap: 6px;
-  height: 32px;
+  height: 34px;
   padding: 0 12px;
-  border: none;
-  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 10px;
   background: #0e7c5b;
   color: #ffffff;
   font-family: system-ui, -apple-system, Segoe UI, sans-serif;
   font-size: 12px;
   font-weight: 600;
-  cursor: pointer;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
+}
+
+.pakdm-video-pill:active {
+  cursor: grabbing;
 }
 
 .pakdm-video-pill:hover {

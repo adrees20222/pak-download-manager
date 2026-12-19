@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
+import 'package:pak_download_manager/services/vault_service.dart';
 import 'package:path_provider/path_provider.dart';
 
 enum StatusFilter {
@@ -263,7 +264,8 @@ class DownloadController extends ChangeNotifier {
     final dir = (saveDir != null && saveDir.trim().isNotEmpty)
         ? saveDir.trim()
         : defaultSaveDir;
-    final conns = maxConnections ?? defaultMaxConnections;
+    final isGoogleVideo = trimmedUrl.contains('googlevideo.com');
+    final conns = isGoogleVideo ? 1 : (maxConnections ?? defaultMaxConnections);
     final limitBps =
         ((speedLimitKbps ?? globalSpeedLimitKbps) * 1024).clamp(0, 1 << 30);
 
@@ -592,9 +594,51 @@ class DownloadController extends ChangeNotifier {
     if (item.status == DownloadItemStatus.running && item.engineId != null) {
       _ffi.cancelDownload(item.engineId!);
     }
+    if (item.isVaulted && item.finalPath != null) {
+      try {
+        File(item.finalPath!).deleteSync();
+      } catch (_) {}
+    }
     _items.removeWhere((e) => e.uiId == item.uiId);
     notifyListeners();
     _saveState();
+  }
+
+  Future<bool> moveToVault(DownloadItem item) async {
+    if (item.status != DownloadItemStatus.completed || item.isVaulted) {
+      return false;
+    }
+    final srcPath =
+        item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
+    try {
+      final vaultPath = await VaultService.moveFileToVault(srcPath);
+      item.finalPath = vaultPath;
+      item.isVaulted = true;
+      notifyListeners();
+      _saveState();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> restoreFromVault(DownloadItem item) async {
+    if (!item.isVaulted || item.finalPath == null) return false;
+    try {
+      final restoredPath = await VaultService.restoreFileFromVault(
+        item.finalPath!,
+        item.saveDir,
+        item.filename,
+      );
+      item.finalPath = restoredPath;
+      item.isVaulted = false;
+      _notifyAndroidGallery(restoredPath);
+      notifyListeners();
+      _saveState();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   void setCategory(DownloadCategory cat) {

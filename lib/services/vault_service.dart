@@ -76,4 +76,107 @@ class VaultService {
     }
     return out;
   }
+
+  static Future<Directory> vaultDirectory() async {
+    final support = await getApplicationSupportDirectory();
+    final dir = Directory('${support.path}${Platform.pathSeparator}.vault');
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+      if (Platform.isWindows) {
+        try {
+          await Process.run('attrib', ['+h', '+s', dir.path]);
+        } catch (_) {}
+      }
+    }
+    return dir;
+  }
+
+  static Future<List<int>> _fileCipherKey() async {
+    final file = await _vaultConfigFile();
+    if (await file.exists()) {
+      final raw = await file.readAsBytes();
+      final out = List<int>.filled(32, 0x5A);
+      for (var i = 0; i < raw.length; i++) {
+        out[i % 32] = (out[i % 32] ^ raw[i] ^ ((i * 31) & 0xFF)) & 0xFF;
+      }
+      return out;
+    }
+    return List<int>.generate(32, (i) => (0xA5 ^ (i * 17)) & 0xFF);
+  }
+
+  static Future<void> _transformStream(
+    File src,
+    File dst,
+    List<int> key,
+  ) async {
+    final sink = dst.openWrite();
+    var offset = 0;
+    try {
+      await for (final chunk in src.openRead()) {
+        final buf = Uint8List.fromList(chunk);
+        for (var i = 0; i < buf.length; i++) {
+          buf[i] ^= key[(offset + i) % key.length];
+        }
+        offset += buf.length;
+        sink.add(buf);
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+  }
+
+  /// Moves [sourcePath] into the hidden private vault directory and obfuscates
+  /// its bytes so it cannot be accessed or played from File Manager / Gallery.
+  static Future<String> moveFileToVault(String sourcePath) async {
+    final src = File(sourcePath);
+    if (!await src.exists()) {
+      throw FileSystemException('Source file not found', sourcePath);
+    }
+    final dir = await vaultDirectory();
+    final id =
+        '${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(99999)}';
+    final dst = File('${dir.path}${Platform.pathSeparator}$id.pakv');
+    final key = await _fileCipherKey();
+    await _transformStream(src, dst, key);
+    await src.delete();
+    return dst.path;
+  }
+
+  /// Restores an encrypted `.pakv` file back to [destDir]/[filename].
+  static Future<String> restoreFileFromVault(
+    String vaultPath,
+    String destDir,
+    String filename,
+  ) async {
+    final src = File(vaultPath);
+    if (!await src.exists()) {
+      throw FileSystemException('Vault file not found', vaultPath);
+    }
+    await Directory(destDir).create(recursive: true);
+    final dst = File('$destDir${Platform.pathSeparator}$filename');
+    final key = await _fileCipherKey();
+    await _transformStream(src, dst, key);
+    await src.delete();
+    return dst.path;
+  }
+
+  /// Decrypts a `.pakv` file into a temporary preview path for viewing while unlocked.
+  static Future<String> openPreviewFromVault(
+    String vaultPath,
+    String filename,
+  ) async {
+    final src = File(vaultPath);
+    if (!await src.exists()) {
+      throw FileSystemException('Vault file not found', vaultPath);
+    }
+    final tmp = await getTemporaryDirectory();
+    final previewDir =
+        Directory('${tmp.path}${Platform.pathSeparator}pak_vault_preview');
+    await previewDir.create(recursive: true);
+    final dst = File('${previewDir.path}${Platform.pathSeparator}$filename');
+    final key = await _fileCipherKey();
+    await _transformStream(src, dst, key);
+    return dst.path;
+  }
 }
