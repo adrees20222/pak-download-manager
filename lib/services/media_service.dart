@@ -30,6 +30,7 @@ class MediaFormatOption {
   final int? sizeBytes;
   final String directUrl;
   final String? audioUrl;
+  final String? formatSelector;
 
   const MediaFormatOption({
     required this.label,
@@ -37,6 +38,7 @@ class MediaFormatOption {
     this.sizeBytes,
     required this.directUrl,
     this.audioUrl,
+    this.formatSelector,
   });
 
   String get sizeLabel {
@@ -218,6 +220,7 @@ class MediaService {
             extension: audioExt,
             sizeBytes: size,
             directUrl: fUrl,
+            formatSelector: f['format_id']?.toString() ?? 'ba/b',
           );
         }
       } else if (vcodec != 'none' && acodec != 'none') {
@@ -228,11 +231,13 @@ class MediaService {
             extension: ext,
             sizeBytes: size,
             directUrl: fUrl,
+            formatSelector: f['format_id']?.toString(),
           );
         }
       } else if (vcodec != 'none' && acodec == 'none') {
         final h = (f['height'] as num?)?.toInt() ?? 0;
         if (h >= 360 && (ext == 'mp4' || !videoByHeight.containsKey(h))) {
+          final fid = f['format_id']?.toString();
           videoByHeight[h] = MediaFormatOption(
             label: '${h}p HD (${ext.toUpperCase()})',
             extension: ext,
@@ -241,6 +246,7 @@ class MediaService {
                 : size,
             directUrl: fUrl,
             audioUrl: bestM4a?.directUrl,
+            formatSelector: fid != null ? '$fid+ba/b' : 'bv*[height<=$h]+ba/b',
           );
         }
       }

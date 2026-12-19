@@ -99,10 +99,13 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     }
     final uri = Uri.tryParse(url);
     if (uri != null && uri.pathSegments.isNotEmpty) {
-      final last = uri.pathSegments.last;
-      if (last.isNotEmpty) return last;
+      final nonEmpty = uri.pathSegments.where((s) => s.trim().isNotEmpty).toList();
+      if (nonEmpty.isNotEmpty) {
+        final last = nonEmpty.last.trim();
+        if (last.isNotEmpty) return last;
+      }
     }
-    return 'download.bin';
+    return 'media_download';
   }
 
   Future<void> _inspectMedia() async {
@@ -181,6 +184,8 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           'url': targetUrl,
           'filename': filename.isNotEmpty ? filename : null,
           'audioUrl': _selectedFormat?.audioUrl,
+          'sourcePageUrl': _kind == 'media' ? _urlCtrl.text.trim() : null,
+          'ytDlpFormat': _selectedFormat?.formatSelector,
         }));
       }
       final resp = await req.close();

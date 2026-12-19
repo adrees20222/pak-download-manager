@@ -215,6 +215,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _handleBrowserCapture(Map<String, dynamic> payload) async {
     final url = payload['url']?.toString() ?? '';
     if (url.isEmpty || !mounted) return;
+    _lastClipboardUrl = url;
 
     // Confirmed downloads coming back from the separate popup window
     if (payload['confirmed'] == true) {
@@ -255,6 +256,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         url: url,
         filename: payload['filename']?.toString(),
         audioUrl: payload['audioUrl']?.toString(),
+        sourcePageUrl: payload['sourcePageUrl']?.toString(),
+        ytDlpFormat: payload['ytDlpFormat']?.toString(),
       );
       if (uiId > 0 && mounted) {
         await DownloadProgressDialog.show(
@@ -311,6 +314,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         url: url,
         filename: payload['filename']?.toString(),
         audioUrl: payload['audioUrl']?.toString(),
+        sourcePageUrl: payload['sourcePageUrl']?.toString(),
+        ytDlpFormat: payload['ytDlpFormat']?.toString(),
       );
       if (uiId > 0 && mounted) {
         await DownloadProgressDialog.show(

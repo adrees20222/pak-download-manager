@@ -36,6 +36,7 @@ class DownloadController extends ChangeNotifier {
   final PakEngineFfi _ffi;
   final List<DownloadItem> _items = [];
   final Map<int, bool> _dartCancelFlags = {};
+  final Map<int, Process> _ytDlpProcs = {};
   final Set<int> _muxingIds = {};
   Timer? _pollTimer;
   Timer? _schedulerTimer;
@@ -254,6 +255,8 @@ class DownloadController extends ChangeNotifier {
     int? speedLimitKbps,
     String? expectedSha256,
     String? audioUrl,
+    String? sourcePageUrl,
+    String? ytDlpFormat,
   }) {
     final trimmedUrl = _normalizeDownloadUrl(url.trim());
     if (trimmedUrl.isEmpty) return 0;
@@ -285,6 +288,22 @@ class DownloadController extends ChangeNotifier {
 
     final isTorrent = trimmedUrl.startsWith('magnet:') ||
         trimmedUrl.toLowerCase().endsWith('.torrent');
+
+    final useManagedYtDlp = (Platform.isWindows ||
+            Platform.isLinux ||
+            Platform.isMacOS) &&
+        sourcePageUrl != null &&
+        ytDlpFormat != null &&
+        (sourcePageUrl.contains('youtube.com') ||
+            sourcePageUrl.contains('youtu.be'));
+
+    if (useManagedYtDlp) {
+      _items.insert(0, item);
+      notifyListeners();
+      _saveState();
+      _startYtDlpDownload(item, sourcePageUrl, ytDlpFormat);
+      return item.uiId;
+    }
 
     if (!_ffi.isAvailable && !isTorrent) {
       _items.insert(0, item);
@@ -551,6 +570,7 @@ class DownloadController extends ChangeNotifier {
 
   void pauseOrCancel(DownloadItem item) {
     _dartCancelFlags[item.uiId] = true;
+    _ytDlpProcs.remove(item.uiId)?.kill();
     if (item.engineId != null) {
       _ffi.cancelDownload(item.engineId!);
     }
@@ -591,6 +611,7 @@ class DownloadController extends ChangeNotifier {
   }
 
   void removeItem(DownloadItem item) {
+    _ytDlpProcs.remove(item.uiId)?.kill();
     if (item.status == DownloadItemStatus.running && item.engineId != null) {
       _ffi.cancelDownload(item.engineId!);
     }
@@ -943,6 +964,134 @@ class DownloadController extends ChangeNotifier {
         } catch (_) {}
       }
       _muxingIds.remove(item.uiId);
+    }
+  }
+
+  Future<void> _startYtDlpDownload(
+    DownloadItem item,
+    String pageUrl,
+    String formatSelector,
+  ) async {
+    try {
+      var tools = await MediaService.detectTools();
+      if (!tools.hasYtDlp && Platform.isWindows) {
+        await MediaService.installOrUpdateYtDlp();
+        tools = await MediaService.detectTools();
+      }
+      if (!tools.hasFfmpeg && Platform.isWindows) {
+        await MediaService.installFfmpeg();
+        tools = await MediaService.detectTools();
+      }
+      final ytDlp = tools.ytDlpPath;
+      if (ytDlp == null) {
+        // Fall back to pure-Dart download if yt-dlp could not be provisioned.
+        await _startDartDownload(item);
+        return;
+      }
+
+      await Directory(item.saveDir).create(recursive: true);
+      final baseName = item.filename.replaceFirst(RegExp(r'\.[^.]+$'), '');
+      final outPath = '${item.saveDir}${Platform.pathSeparator}$baseName.mp4';
+      final isAudioOnly = item.filename.toLowerCase().endsWith('.m4a') ||
+          item.filename.toLowerCase().endsWith('.mp3');
+      final finalTarget = isAudioOnly
+          ? '${item.saveDir}${Platform.pathSeparator}${item.filename}'
+          : outPath;
+
+      final args = <String>[
+        '--ignore-config',
+        '--newline',
+        '--no-warnings',
+        '-f',
+        formatSelector,
+        if (!isAudioOnly) ...['--merge-output-format', 'mp4'],
+        if (tools.ffmpegPath != null) ...['--ffmpeg-location', tools.ffmpegPath!],
+        '-o',
+        finalTarget,
+        '--',
+        pageUrl,
+      ];
+
+      final proc = await Process.start(
+        ytDlp,
+        args,
+        environment: {'PYTHONIOENCODING': 'utf-8'},
+      );
+      _ytDlpProcs[item.uiId] = proc;
+      item.activeConnections = 1;
+
+      final progressRe = RegExp(
+        r'\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*(\d+(?:\.\d+)?)(KiB|MiB|GiB|B)',
+      );
+      final speedRe = RegExp(r'at\s+(\d+(?:\.\d+)?)(KiB|MiB|GiB|B)/s');
+
+      double toBytes(double v, String unit) => switch (unit) {
+            'GiB' => v * 1024 * 1024 * 1024,
+            'MiB' => v * 1024 * 1024,
+            'KiB' => v * 1024,
+            _ => v,
+          };
+
+      final stderrBuf = StringBuffer();
+      proc.stderr.transform(utf8.decoder).listen(stderrBuf.write);
+      proc.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen((line) {
+        final pm = progressRe.firstMatch(line);
+        if (pm != null) {
+          final pct = double.tryParse(pm.group(1)!) ?? 0;
+          final tot = toBytes(
+            double.tryParse(pm.group(2)!) ?? 0,
+            pm.group(3)!,
+          ).round();
+          if (tot > 0) {
+            item.totalBytes = tot;
+            item.downloadedBytes = ((pct / 100.0) * tot).round();
+          }
+          final sm = speedRe.firstMatch(line);
+          if (sm != null) {
+            item.speedBps = toBytes(
+              double.tryParse(sm.group(1)!) ?? 0,
+              sm.group(2)!,
+            ).round();
+          }
+          notifyListeners();
+        }
+      });
+
+      final code = await proc.exitCode;
+      _ytDlpProcs.remove(item.uiId);
+      if (item.status == DownloadItemStatus.paused) return;
+
+      if (code == 0 && await File(finalTarget).exists()) {
+        final len = await File(finalTarget).length();
+        item.finalPath = finalTarget;
+        item.filename = finalTarget.split(Platform.pathSeparator).last;
+        item.totalBytes = len;
+        item.downloadedBytes = len;
+        item.speedBps = 0;
+        item.activeConnections = 0;
+        item.status = DownloadItemStatus.completed;
+        notifyListeners();
+        _saveState();
+      } else {
+        item.status = DownloadItemStatus.failed;
+        item.speedBps = 0;
+        item.activeConnections = 0;
+        final err = stderrBuf.toString().trim();
+        item.error = err.isNotEmpty ? err.split('\n').last : 'yt-dlp exit $code';
+        notifyListeners();
+        _saveState();
+      }
+    } catch (e) {
+      _ytDlpProcs.remove(item.uiId);
+      item.status = DownloadItemStatus.failed;
+      item.speedBps = 0;
+      item.activeConnections = 0;
+      item.error = e.toString();
+      notifyListeners();
+      _saveState();
     }
   }
 

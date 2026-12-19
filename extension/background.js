@@ -31,12 +31,45 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const url = info.linkUrl || info.srcUrl || info.pageUrl;
   if (!url) return;
-  const isMedia = info.menuItemId === "pak-download-page-video";
+  if (info.menuItemId === "pak-download-page-video" && tab?.id) {
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          const magnet = document.querySelector('a[href^="magnet:"]');
+          if (magnet && magnet.href) return { kind: "torrent", url: magnet.href };
+          const v = document.querySelector("video[src]");
+          if (v && v.src && v.src.startsWith("http")) {
+            return { kind: "download", url: v.src };
+          }
+          return null;
+        }
+      });
+      const hit = results?.[0]?.result;
+      if (hit && hit.url) {
+        sendToPak({
+          kind: hit.kind,
+          url: hit.url,
+          referer: tab?.url || "",
+          ua: navigator.userAgent
+        });
+        return;
+      }
+    } catch (_) {}
+    sendToPak({
+      kind: "media",
+      url,
+      referer: tab?.url || "",
+      ua: navigator.userAgent
+    });
+    return;
+  }
+
   sendToPak({
-    kind: isMedia ? "media" : "download",
+    kind: "download",
     url,
     referer: tab?.url || "",
     ua: navigator.userAgent

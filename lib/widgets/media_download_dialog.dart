@@ -133,6 +133,8 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
       url: fmt.directUrl,
       filename: '$safeTitle.${fmt.extension}',
       audioUrl: fmt.audioUrl,
+      sourcePageUrl: _urlCtrl.text.trim(),
+      ytDlpFormat: fmt.formatSelector,
     );
     if (uiId > 0 && mounted) {
       DownloadProgressDialog.show(

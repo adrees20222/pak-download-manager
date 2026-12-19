@@ -9,13 +9,33 @@
   let isDragging = false;
   let wasDragged = false;
 
+  function hasRuntime() {
+    return typeof chrome !== "undefined" && !!chrome.runtime && !!chrome.runtime.id;
+  }
+
+  function safeSendMessage(msg) {
+    if (!hasRuntime()) {
+      if (pill) pill.textContent = "↻ Refresh tab to reconnect Pak";
+      return false;
+    }
+    try {
+      chrome.runtime.sendMessage(msg);
+      return true;
+    } catch (_) {
+      if (pill) pill.textContent = "↻ Refresh tab to reconnect Pak";
+      return false;
+    }
+  }
+
   try {
-    chrome.storage?.local?.get([POS_KEY], (res) => {
-      if (res && res[POS_KEY] && typeof res[POS_KEY].x === "number") {
-        savedPos = res[POS_KEY];
-        applySavedPosition();
-      }
-    });
+    if (hasRuntime()) {
+      chrome.storage?.local?.get([POS_KEY], (res) => {
+        if (res && res[POS_KEY] && typeof res[POS_KEY].x === "number") {
+          savedPos = res[POS_KEY];
+          applySavedPosition();
+        }
+      });
+    }
   } catch (_) {}
 
   function isTikTok() {
@@ -174,7 +194,9 @@
       pill.releasePointerCapture?.(e.pointerId);
       if (wasDragged && savedPos) {
         try {
-          chrome.storage?.local?.set({ [POS_KEY]: savedPos });
+          if (hasRuntime()) {
+            chrome.storage?.local?.set({ [POS_KEY]: savedPos });
+          }
         } catch (_) {}
       }
     });
@@ -188,7 +210,7 @@
       }
 
       if (isPixeldrain()) {
-        chrome.runtime.sendMessage({
+        safeSendMessage({
           action: "downloadDirect",
           url: extractPixeldrainBypassUrl(),
         });
@@ -200,14 +222,14 @@
         pill.textContent = "⏳ Detecting link...";
         const exactUrl = await getExactTikTokLinkViaShare();
         pill.textContent = prev;
-        chrome.runtime.sendMessage({
+        safeSendMessage({
           action: "downloadMedia",
           url: exactUrl,
         });
         return;
       }
 
-      chrome.runtime.sendMessage({
+      safeSendMessage({
         action: "downloadMedia",
         url: location.href,
       });
@@ -279,7 +301,7 @@
       if (href.startsWith("magnet:") || /\.torrent(\?|$)/i.test(href)) {
         e.preventDefault();
         e.stopPropagation();
-        chrome.runtime.sendMessage({ action: "downloadTorrent", url: href });
+        safeSendMessage({ action: "downloadTorrent", url: href });
       }
     },
     true
