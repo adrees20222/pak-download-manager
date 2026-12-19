@@ -329,10 +329,18 @@ class MediaService {
       }
 
       final video = await yt.videos.get(url);
-      final manifest = await yt.videos.streams.getManifest(
-        video.id,
-        ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios],
-      );
+      StreamManifest manifest;
+      try {
+        manifest = await yt.videos.streams.getManifest(
+          video.id,
+          ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios],
+        );
+      } catch (_) {
+        manifest = await yt.videos.streams.getManifest(
+          video.id,
+          ytClients: [YoutubeApiClient.tv, YoutubeApiClient.mweb],
+        );
+      }
 
       final byHeight = <int, MediaFormatOption>{};
 
@@ -459,48 +467,100 @@ class MediaService {
   }
 
   static Future<MediaInspectionResult> _inspectGenericSocial(String url) async {
-    final resp = await http.get(
-      Uri.parse(url),
-      headers: {
-        'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36',
-      },
-    ).timeout(const Duration(seconds: 15));
+    final headers = {
+      'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'Accept':
+          'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'none',
+    };
+
+    var targetUrl = url;
+    var resp = await http
+        .get(Uri.parse(targetUrl), headers: headers)
+        .timeout(const Duration(seconds: 15));
+
+    // Instagram Reels fallback: try /embed/captioned/ if main page blocks
+    if (targetUrl.contains('instagram.com/') &&
+        !targetUrl.contains('/embed') &&
+        (resp.statusCode != 200 || !resp.body.contains('video_url'))) {
+      final clean = targetUrl.split('?').first.replaceAll(RegExp(r'/$'), '');
+      final embedResp = await http
+          .get(Uri.parse('$clean/embed/captioned/'), headers: headers)
+          .timeout(const Duration(seconds: 15));
+      if (embedResp.statusCode == 200) {
+        resp = embedResp;
+      }
+    }
 
     if (resp.statusCode != 200) {
       throw HttpException('Page returned HTTP ${resp.statusCode}');
     }
 
-    final ogVideo = RegExp(
+    final body = resp.body;
+    String? extractedUrl;
+    String? hdUrl;
+
+    // 1. Facebook / Instagram JSON embedded stream URLs
+    for (final key in ['playable_url_quality_hd', 'browser_native_hd_url']) {
+      final m = RegExp('"$key"\\s*:\\s*"([^"]+)"').firstMatch(body);
+      if (m != null) {
+        hdUrl = m.group(1)!.replaceAll(r'\/', '/').replaceAll(r'\u0025', '%');
+        break;
+      }
+    }
+    for (final key in ['playable_url', 'browser_native_sd_url', 'video_url']) {
+      final m = RegExp('"$key"\\s*:\\s*"([^"]+)"').firstMatch(body);
+      if (m != null) {
+        extractedUrl = m.group(1)!.replaceAll(r'\/', '/').replaceAll(r'\u0025', '%');
+        break;
+      }
+    }
+
+    // 2. Fallback to og:video meta tag
+    extractedUrl ??= RegExp(
       r'''<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']''',
       caseSensitive: false,
-    ).firstMatch(resp.body)?.group(1);
+    ).firstMatch(body)?.group(1);
 
     final ogTitle = RegExp(
           r'''<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']''',
           caseSensitive: false,
-        ).firstMatch(resp.body)?.group(1) ??
+        ).firstMatch(body)?.group(1) ??
         'social_video';
 
-    if (ogVideo == null || !ogVideo.startsWith('http')) {
+    final bestUrl = hdUrl ?? extractedUrl;
+    if (bestUrl == null || !bestUrl.startsWith('http')) {
       throw Exception(
         'Could not extract direct stream (private video or login required).',
       );
     }
 
-    final cleanUrl = ogVideo.replaceAll('&amp;', '&');
-    final size = await _probeContentLength(cleanUrl);
-    return MediaInspectionResult(
-      title: ogTitle,
-      formats: [
-        MediaFormatOption(
-          label: 'Video (MP4)',
-          extension: 'mp4',
-          sizeBytes: size,
-          directUrl: cleanUrl,
-        ),
-      ],
-    );
+    final formats = <MediaFormatOption>[];
+    if (hdUrl != null && hdUrl.startsWith('http')) {
+      final cleanHd = hdUrl.replaceAll('&amp;', '&');
+      formats.add(MediaFormatOption(
+        label: 'HD Video (MP4)',
+        extension: 'mp4',
+        sizeBytes: await _probeContentLength(cleanHd),
+        directUrl: cleanHd,
+      ));
+    }
+    if (extractedUrl != null &&
+        extractedUrl.startsWith('http') &&
+        extractedUrl != hdUrl) {
+      final cleanSd = extractedUrl.replaceAll('&amp;', '&');
+      formats.add(MediaFormatOption(
+        label: hdUrl != null ? 'SD Video (MP4)' : 'Video (MP4)',
+        extension: 'mp4',
+        sizeBytes: await _probeContentLength(cleanSd),
+        directUrl: cleanSd,
+      ));
+    }
+
+    return MediaInspectionResult(title: ogTitle, formats: formats);
   }
 
   static Future<int?> _probeContentLength(String url) async {

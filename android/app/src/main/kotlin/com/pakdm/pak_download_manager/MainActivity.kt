@@ -1,6 +1,7 @@
 package com.pakdm.pak_download_manager
 
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -39,6 +40,20 @@ class MainActivity : FlutterActivity() {
                 }
                 "getDeviceAbi" -> {
                     result.success(Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
+                }
+                "scanMediaFile" -> {
+                    val path = call.arguments as? String
+                    if (!path.isNullOrBlank()) {
+                        MediaScannerConnection.scanFile(
+                            this,
+                            arrayOf(path),
+                            null,
+                            null
+                        )
+                        result.success(true)
+                    } else {
+                        result.success(false)
+                    }
                 }
                 "openUrl" -> {
                     val url = call.arguments as? String

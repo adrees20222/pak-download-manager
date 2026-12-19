@@ -1,0 +1,343 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:desktop_multi_window/desktop_multi_window.dart';
+import 'package:flutter/material.dart';
+
+import '../services/media_service.dart';
+
+class PopupWindowApp extends StatelessWidget {
+  const PopupWindowApp({
+    super.key,
+    required this.windowController,
+    required this.payload,
+  });
+
+  final WindowController windowController;
+  final Map<String, dynamic> payload;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Pak Download Manager - Capture',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: const Color(0xFF006A4E),
+        brightness: Brightness.light,
+      ),
+      darkTheme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: const Color(0xFF006A4E),
+        brightness: Brightness.dark,
+      ),
+      home: _PopupCapturePage(
+        windowController: windowController,
+        payload: payload,
+      ),
+    );
+  }
+}
+
+class _PopupCapturePage extends StatefulWidget {
+  const _PopupCapturePage({
+    required this.windowController,
+    required this.payload,
+  });
+
+  final WindowController windowController;
+  final Map<String, dynamic> payload;
+
+  @override
+  State<_PopupCapturePage> createState() => _PopupCapturePageState();
+}
+
+class _PopupCapturePageState extends State<_PopupCapturePage> {
+  late final TextEditingController _urlCtrl;
+  late final TextEditingController _nameCtrl;
+
+  String get _kind => (widget.payload['kind'] ?? 'download').toString();
+
+  bool _loading = false;
+  bool _submitting = false;
+  String? _error;
+  MediaInspectionResult? _inspect;
+  MediaFormatOption? _selectedFormat;
+
+  @override
+  void initState() {
+    super.initState();
+    final url = (widget.payload['url'] ?? '').toString();
+    final filename = (widget.payload['filename'] ?? '').toString();
+    _urlCtrl = TextEditingController(text: url);
+    _nameCtrl = TextEditingController(
+      text: filename.isNotEmpty ? filename : _deriveFallbackName(url),
+    );
+
+    if (_kind == 'media' && url.isNotEmpty) {
+      _inspectMedia();
+    }
+  }
+
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  String _deriveFallbackName(String url) {
+    if (url.startsWith('magnet:')) {
+      final dn = Uri.tryParse(url)?.queryParameters['dn'];
+      if (dn != null && dn.trim().isNotEmpty) return dn.trim();
+      return 'Torrent Magnet Download';
+    }
+    final uri = Uri.tryParse(url);
+    if (uri != null && uri.pathSegments.isNotEmpty) {
+      final last = uri.pathSegments.last;
+      if (last.isNotEmpty) return last;
+    }
+    return 'download.bin';
+  }
+
+  Future<void> _inspectMedia() async {
+    final url = _urlCtrl.text.trim();
+    if (url.isEmpty) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+      _inspect = null;
+      _selectedFormat = null;
+    });
+    try {
+      final res = await MediaService.inspectUrl(url);
+      if (!mounted) return;
+      setState(() {
+        _inspect = res;
+        if (res.formats.isNotEmpty) {
+          _selectedFormat = res.formats.first;
+        }
+        if (res.title.isNotEmpty && _nameCtrl.text.trim().isEmpty) {
+          _nameCtrl.text = res.title;
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _startDownload() async {
+    if (_submitting) return;
+    setState(() => _submitting = true);
+    try {
+      final targetUrl = _selectedFormat?.directUrl.isNotEmpty == true
+          ? _selectedFormat!.directUrl
+          : _urlCtrl.text.trim();
+
+      String filename = _nameCtrl.text.trim();
+      if (_kind == 'media' && _inspect != null && _selectedFormat != null) {
+        final safeTitle = MediaService.sanitizeTitle(_inspect!.title);
+        final ext = _selectedFormat!.extension.isNotEmpty
+            ? _selectedFormat!.extension
+            : 'mp4';
+        if (safeTitle.isNotEmpty) {
+          filename = '$safeTitle.$ext';
+        }
+      }
+
+      final client = HttpClient();
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:41788/capture'),
+      );
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'confirmed': true,
+        'kind': _kind == 'torrent' ? 'torrent' : 'download',
+        'url': targetUrl,
+        'filename': filename.isNotEmpty ? filename : null,
+      }));
+      final resp = await req.close();
+      await resp.drain<void>();
+      client.close(force: true);
+
+      await widget.windowController.hide();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = 'Failed to queue download: $e';
+          _submitting = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final title = switch (_kind) {
+      'media' => 'Media Download Capture',
+      'torrent' => 'Torrent / Magnet Capture',
+      _ => 'New Download Capture',
+    };
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Row(
+          children: [
+            Icon(
+              _kind == 'torrent'
+                  ? Icons.hub_outlined
+                  : _kind == 'media'
+                      ? Icons.video_library_outlined
+                      : Icons.download_rounded,
+              color: cs.primary,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                title,
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Close',
+            icon: const Icon(Icons.close),
+            onPressed: () => widget.windowController.hide(),
+          ),
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _urlCtrl,
+              readOnly: _kind != 'media',
+              decoration: InputDecoration(
+                labelText: _kind == 'torrent' ? 'Magnet / Torrent URL' : 'URL',
+                border: const OutlineInputBorder(),
+                isDense: true,
+                suffixIcon: _kind == 'media'
+                    ? IconButton(
+                        icon: const Icon(Icons.refresh),
+                        onPressed: _loading ? null : _inspectMedia,
+                      )
+                    : null,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _nameCtrl,
+              decoration: const InputDecoration(
+                labelText: 'File / Task Name',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 12),
+            if (_loading) ...[
+              const LinearProgressIndicator(),
+              const SizedBox(height: 8),
+              const Text('Fetching available resolutions & file sizes...'),
+            ] else if (_error != null) ...[
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: cs.errorContainer,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  _error!,
+                  style: TextStyle(color: cs.onErrorContainer, fontSize: 12),
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ] else if (_inspect != null) ...[
+              Text(
+                _inspect!.title,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 8),
+              if (_inspect!.isPlaylist)
+                Text(
+                  'Playlist detected: ${_inspect!.playlistEntries.length} items',
+                  style: TextStyle(color: cs.primary, fontSize: 13),
+                )
+              else if (_inspect!.formats.isNotEmpty)
+                Expanded(
+                  child: DropdownButtonFormField<MediaFormatOption>(
+                    initialValue: _selectedFormat,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Quality / Format / Size',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    items: _inspect!.formats
+                        .map(
+                          (f) => DropdownMenuItem(
+                            value: f,
+                            child: Text(
+                              '${f.label} (${f.sizeLabel})',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setState(() => _selectedFormat = v),
+                  ),
+                ),
+            ] else if (_kind == 'torrent') ...[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Text(
+                  'Ready to start torrent/magnet download via the Pak Download Manager engine.',
+                  style: TextStyle(fontSize: 13),
+                ),
+              ),
+            ],
+            const Spacer(),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed:
+                      _submitting ? null : () => widget.windowController.hide(),
+                  child: const Text('Cancel'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: _submitting ? null : _startDownload,
+                  icon: _submitting
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.download_rounded),
+                  label: Text(
+                    _kind == 'torrent' ? 'Start Torrent' : 'Start Download',
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

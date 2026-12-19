@@ -1,9 +1,12 @@
-name: Build & Publish Public Installers
+name: Build & Publish Installers
 
 on:
   push:
     tags:
       - 'v*'
+
+permissions:
+  contents: write
 
 jobs:
   build-android:
@@ -79,14 +82,49 @@ jobs:
           name: pakdm-linux-x64
           path: pakdm-linux-x64.tar.gz
 
-  publish-public-release:
-    needs: [build-android, build-windows, build-linux]
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Rust & macOS App
+        run: |
+          (cd rust && cargo build --release -p pak-ffi -p pak-nmhost)
+          flutter build macos --release
+          APP_DIR="build/macos/Build/Products/Release/pak_download_manager.app"
+          mkdir -p "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/MacOS"
+          cp rust/target/release/libpak_ffi.dylib "$APP_DIR/Contents/Frameworks/"
+          cp rust/target/release/pak-nmhost "$APP_DIR/Contents/MacOS/"
+          mkdir -p dmg_stage
+          cp -R "$APP_DIR" "dmg_stage/Pak Download Manager.app"
+          hdiutil create -volname "Pak Download Manager" -srcfolder dmg_stage -ov -format UDZO pakdm-macos-universal.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pakdm-macos
+          path: pakdm-macos-universal.dmg
+
+  publish-releases:
+    needs: [build-android, build-windows, build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Publish to adrees20222/pak-download-manager-releases
+      - name: Publish to private repo (${{ github.repository }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" artifacts/**/* \
+            --repo "${{ github.repository }}" \
+            --title "Pak Download Manager $TAG" \
+            --notes "Automated release $TAG" || \
+          gh release upload "$TAG" artifacts/**/* --clobber --repo "${{ github.repository }}"
+      - name: Publish to public repo (adrees20222/pak-download-manager-releases)
+        if: ${{ secrets.RELEASES_TOKEN != '' }}
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: |

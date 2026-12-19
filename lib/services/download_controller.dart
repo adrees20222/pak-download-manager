@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/media_service.dart';
@@ -153,6 +154,14 @@ class DownloadController extends ChangeNotifier {
 
   Future<void> _resolveDefaultSaveDir() async {
     if (defaultSaveDir.isNotEmpty) return;
+    if (Platform.isAndroid) {
+      try {
+        final pubDir = Directory('/storage/emulated/0/Download/PakDownloadManager');
+        await pubDir.create(recursive: true);
+        defaultSaveDir = pubDir.path;
+        return;
+      } catch (_) {}
+    }
     try {
       final dl = await getDownloadsDirectory();
       if (dl != null) {
@@ -166,6 +175,14 @@ class DownloadController extends ChangeNotifier {
     } catch (_) {
       defaultSaveDir = Directory.current.path;
     }
+  }
+
+  Future<void> _notifyAndroidGallery(String? filePath) async {
+    if (!Platform.isAndroid || filePath == null || filePath.isEmpty) return;
+    try {
+      const ch = MethodChannel('com.pakdm/share');
+      await ch.invokeMethod('scanMediaFile', filePath);
+    } catch (_) {}
   }
 
   Future<File> _stateFile() async {
@@ -427,6 +444,7 @@ class DownloadController extends ChangeNotifier {
       item.status = DownloadItemStatus.completed;
       item.speedBps = 0;
       item.activeConnections = 0;
+      _notifyAndroidGallery(outPath);
       notifyListeners();
     } catch (e) {
       item.status = DownloadItemStatus.failed;
@@ -502,6 +520,7 @@ class DownloadController extends ChangeNotifier {
       item.status = DownloadItemStatus.completed;
       item.speedBps = 0;
       item.activeConnections = 0;
+      _notifyAndroidGallery(outPath);
       notifyListeners();
       _saveState();
     } catch (e) {
@@ -740,6 +759,7 @@ class DownloadController extends ChangeNotifier {
           if (item.totalBytes != null) {
             item.downloadedBytes = item.totalBytes!;
           }
+          _notifyAndroidGallery(item.finalPath);
           changed = true;
           shouldSave = true;
           break;

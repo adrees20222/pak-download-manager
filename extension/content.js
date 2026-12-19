@@ -52,4 +52,20 @@
   setInterval(updatePosition, 600);
   window.addEventListener("scroll", updatePosition, { passive: true });
   window.addEventListener("resize", updatePosition, { passive: true });
+
+  // Intercept magnet: and .torrent link clicks
+  document.addEventListener(
+    "click",
+    (e) => {
+      const a = e.target?.closest?.("a[href]");
+      if (!a) return;
+      const href = a.href || "";
+      if (href.startsWith("magnet:") || /\.torrent(\?|$)/i.test(href)) {
+        e.preventDefault();
+        e.stopPropagation();
+        chrome.runtime.sendMessage({ action: "downloadTorrent", url: href });
+      }
+    },
+    true
+  );
 })();

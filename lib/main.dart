@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
@@ -18,13 +20,27 @@ import 'package:pak_download_manager/widgets/handoff_dialog.dart';
 import 'package:pak_download_manager/widgets/import_export_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
+import 'package:pak_download_manager/widgets/popup_window_app.dart';
 import 'package:pak_download_manager/widgets/remote_zip_dialog.dart';
 import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 import 'package:pak_download_manager/widgets/settings_dialog.dart';
 import 'package:pak_download_manager/widgets/update_dialog.dart';
 import 'package:pak_download_manager/widgets/vault_dialog.dart';
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    try {
+      final controller = await WindowController.fromCurrentEngine();
+      if (controller.arguments.trim().isNotEmpty) {
+        final decoded = jsonDecode(controller.arguments);
+        if (decoded is Map<String, dynamic> && decoded.containsKey('url')) {
+          runApp(PopupWindowApp(windowController: controller, payload: decoded));
+          return;
+        }
+      }
+    } catch (_) {}
+  }
   runApp(const PakDownloadManagerApp());
 }
 
@@ -88,13 +104,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _initClipboardWatcher() {
-    _checkClipboardNow();
+    _seedInitialClipboard();
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       _clipboardTimer = Timer.periodic(
         const Duration(milliseconds: 1500),
         (_) => _checkClipboardNow(),
       );
     }
+  }
+
+  Future<void> _seedInitialClipboard() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final raw = data?.text?.trim() ?? '';
+      if (raw.isNotEmpty) {
+        _lastClipboardUrl = raw;
+      }
+    } catch (_) {}
   }
 
   @override
@@ -182,17 +208,39 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final url = payload['url']?.toString() ?? '';
     if (url.isEmpty || !mounted) return;
 
-    if (Platform.isWindows) {
+    // Confirmed downloads coming back from the separate popup window
+    if (payload['confirmed'] == true) {
+      _controller.addDownload(
+        url: url,
+        filename: payload['filename']?.toString(),
+      );
+      return;
+    }
+
+    // On Desktop, open a true separate OS popup window so the main window stays full-size and usable
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       try {
-        final wasHidden =
-            await _windowChannel.invokeMethod<bool>('isHidden') ?? false;
-        if (wasHidden) {
-          if (mounted) setState(() => _compactPopupMode = true);
-          await _windowChannel.invokeMethod('showPopupBox');
-        } else {
-          await _windowChannel.invokeMethod('showAndFocus');
+        final normalized = Map<String, dynamic>.from(payload);
+        if (!normalized.containsKey('kind')) {
+          if (url.startsWith('magnet:') || url.toLowerCase().contains('.torrent')) {
+            normalized['kind'] = 'torrent';
+          } else if (MediaService.isMediaSiteUrl(url)) {
+            normalized['kind'] = 'media';
+          } else {
+            normalized['kind'] = 'download';
+          }
         }
-      } catch (_) {}
+        final popup = await WindowController.create(
+          WindowConfiguration(
+            arguments: jsonEncode(normalized),
+            hiddenAtLaunch: false,
+          ),
+        );
+        await popup.show();
+        return;
+      } catch (_) {
+        // Fall back to in-app dialog if multi-window creation fails
+      }
     }
 
     if (!mounted) return;

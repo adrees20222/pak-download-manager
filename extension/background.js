@@ -85,10 +85,21 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if ((msg?.action === "downloadMedia" || msg?.action === "downloadDirect") && msg.url) {
+  if (
+    (msg?.action === "downloadMedia" ||
+      msg?.action === "downloadDirect" ||
+      msg?.action === "downloadTorrent") &&
+    msg.url
+  ) {
+    const kind =
+      msg.action === "downloadMedia"
+        ? "media"
+        : msg.action === "downloadTorrent"
+          ? "torrent"
+          : "download";
     sendToPak(
       {
-        kind: msg.action === "downloadMedia" ? "media" : "download",
+        kind,
         url: msg.url,
         referer: sender.tab?.url || msg.url,
         ua: navigator.userAgent
