@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
@@ -413,6 +414,10 @@ class MediaService {
       }
 
       if (manifest == null) {
+        if (Platform.isAndroid) {
+          final wvRes = await _extractViaAndroidWebView(url, videoTitle);
+          if (wvRes != null) return wvRes;
+        }
         throw Exception('Could not fetch YouTube stream manifest.');
       }
 
@@ -442,23 +447,20 @@ class MediaService {
         });
       final bestAudio = audioStreams.isNotEmpty ? audioStreams.first : null;
 
-      // On Desktop, include HD video-only streams (auto-muxed with FFmpeg).
-      // On Android, only include video-only if no muxed Video+Audio stream exists.
-      if (!Platform.isAndroid || byHeight.isEmpty) {
+      // Include HD video-only streams (muxed with FFmpeg on Desktop, MediaMuxer on Android).
+      if (!Platform.isAndroid || byHeight.isEmpty || bestAudio != null) {
         for (final s in manifest.videoOnly) {
           final h = s.videoResolution.height;
           final isMp4 = s.container.name.toLowerCase() == 'mp4';
           if (h >= 360 && isMp4 && !byHeight.containsKey(h)) {
             byHeight[h] = MediaFormatOption(
-              label: Platform.isAndroid
-                  ? '${s.qualityLabel} (Video Only - No Audio)'
-                  : '${s.qualityLabel} (MP4)',
+              label: '${s.qualityLabel} (MP4)',
               extension: 'mp4',
-              sizeBytes: bestAudio != null && !Platform.isAndroid
+              sizeBytes: bestAudio != null
                   ? s.size.totalBytes + bestAudio.size.totalBytes
                   : s.size.totalBytes,
               directUrl: s.url.toString(),
-              audioUrl: Platform.isAndroid ? null : bestAudio?.url.toString(),
+              audioUrl: bestAudio?.url.toString(),
             );
           }
         }
@@ -901,6 +903,38 @@ class MediaService {
     return _inspectGenericSocial(url);
   }
 
+  static Future<MediaInspectionResult?> _extractViaAndroidWebView(
+    String url,
+    String fallbackTitle,
+  ) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      const ch = MethodChannel('com.pakdm/share');
+      final res = await ch.invokeMethod<Map<dynamic, dynamic>>(
+        'extractMediaViaWebView',
+        url,
+      );
+      final streamUrl = res?['url']?.toString() ?? '';
+      if (!streamUrl.startsWith('http')) return null;
+      final rawTitle = res?['title']?.toString().trim() ?? '';
+      final title = rawTitle.isNotEmpty ? rawTitle : fallbackTitle;
+      final size = await _probeContentLength(streamUrl);
+      return MediaInspectionResult(
+        title: title,
+        formats: [
+          MediaFormatOption(
+            label: 'Video (MP4)',
+            extension: 'mp4',
+            sizeBytes: size,
+            directUrl: streamUrl,
+          ),
+        ],
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<MediaInspectionResult> _inspectGenericSocial(String url) async {
     final headers = {
       'User-Agent':
@@ -969,6 +1003,10 @@ class MediaService {
 
     final bestUrl = hdUrl ?? extractedUrl;
     if (bestUrl == null || !bestUrl.startsWith('http')) {
+      if (Platform.isAndroid) {
+        final wvRes = await _extractViaAndroidWebView(url, 'social_video');
+        if (wvRes != null) return wvRes;
+      }
       throw Exception(
         'Could not extract direct stream (private video or login required).',
       );

@@ -913,7 +913,12 @@ class DownloadController extends ChangeNotifier {
         _muxingIds.contains(item.uiId)) {
       return;
     }
-    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) return;
+    if (!Platform.isWindows &&
+        !Platform.isLinux &&
+        !Platform.isMacOS &&
+        !Platform.isAndroid) {
+      return;
+    }
 
     _muxingIds.add(item.uiId);
     final audioFile = File('$videoPath.audio.m4a');
@@ -921,13 +926,16 @@ class DownloadController extends ChangeNotifier {
     final client = http.Client();
     IOSink? sink;
     try {
-      var tools = await MediaService.detectTools();
-      if (!tools.hasFfmpeg && Platform.isWindows) {
-        await MediaService.installFfmpeg();
-        tools = await MediaService.detectTools();
+      String? ffmpeg;
+      if (!Platform.isAndroid) {
+        var tools = await MediaService.detectTools();
+        if (!tools.hasFfmpeg && Platform.isWindows) {
+          await MediaService.installFfmpeg();
+          tools = await MediaService.detectTools();
+        }
+        ffmpeg = tools.ffmpegPath;
+        if (ffmpeg == null) return;
       }
-      final ffmpeg = tools.ffmpegPath;
-      if (ffmpeg == null) return;
 
       final req = http.Request('GET', Uri.parse(audioUrl));
       req.headers['User-Agent'] =
@@ -943,23 +951,36 @@ class DownloadController extends ChangeNotifier {
       await sink.close();
       sink = null;
 
-      final proc = await Process.run(ffmpeg, [
-        '-y',
-        '-i',
-        videoPath,
-        '-i',
-        audioFile.path,
-        '-c',
-        'copy',
-        '-map',
-        '0:v:0',
-        '-map',
-        '1:a:0',
-        '-movflags',
-        '+faststart',
-        muxedFile.path,
-      ]);
-      if (proc.exitCode == 0 && await muxedFile.exists()) {
+      bool muxOk = false;
+      if (Platform.isAndroid) {
+        const ch = MethodChannel('com.pakdm/share');
+        muxOk = await ch.invokeMethod<bool>('muxAudioVideo', {
+              'videoPath': videoPath,
+              'audioPath': audioFile.path,
+              'outPath': muxedFile.path,
+            }) ??
+            false;
+      } else {
+        final proc = await Process.run(ffmpeg!, [
+          '-y',
+          '-i',
+          videoPath,
+          '-i',
+          audioFile.path,
+          '-c',
+          'copy',
+          '-map',
+          '0:v:0',
+          '-map',
+          '1:a:0',
+          '-movflags',
+          '+faststart',
+          muxedFile.path,
+        ]);
+        muxOk = proc.exitCode == 0;
+      }
+
+      if (muxOk && await muxedFile.exists()) {
         final orig = File(videoPath);
         if (await orig.exists()) await orig.delete();
         await muxedFile.rename(videoPath);
@@ -967,6 +988,7 @@ class DownloadController extends ChangeNotifier {
         item.totalBytes = len;
         item.downloadedBytes = len;
         item.audioUrl = null;
+        _notifyAndroidGallery(videoPath);
         notifyListeners();
         _saveState();
       }
