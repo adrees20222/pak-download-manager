@@ -210,10 +210,50 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     // Confirmed downloads coming back from the separate popup window
     if (payload['confirmed'] == true) {
-      _controller.addDownload(
+      if (Platform.isWindows) {
+        try {
+          await _windowChannel.invokeMethod('showAndFocus');
+        } catch (_) {}
+      }
+      if (payload['kind'] == 'media_playlist' && payload['entries'] is List) {
+        final entries = payload['entries'] as List;
+        int firstId = 0;
+        for (final entry in entries) {
+          if (entry is Map) {
+            final entryUrl = entry['url']?.toString() ?? '';
+            final title = entry['title']?.toString() ?? '';
+            if (entryUrl.isNotEmpty) {
+              final id = _controller.addDownload(
+                url: entryUrl,
+                filename: title.isNotEmpty
+                    ? '${MediaService.sanitizeTitle(title)}.mp4'
+                    : null,
+              );
+              if (firstId == 0 && id > 0) firstId = id;
+            }
+          }
+        }
+        if (firstId > 0 && mounted) {
+          await DownloadProgressDialog.show(
+            context,
+            controller: _controller,
+            uiId: firstId,
+          );
+        }
+        return;
+      }
+
+      final uiId = _controller.addDownload(
         url: url,
         filename: payload['filename']?.toString(),
       );
+      if (uiId > 0 && mounted) {
+        await DownloadProgressDialog.show(
+          context,
+          controller: _controller,
+          uiId: uiId,
+        );
+      }
       return;
     }
 
@@ -237,6 +277,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ),
         );
         await popup.show();
+        if (Platform.isWindows) {
+          Future<void>.delayed(const Duration(milliseconds: 120), () async {
+            try {
+              await _windowChannel.invokeMethod('focusPopupWindow');
+            } catch (_) {}
+          });
+        }
         return;
       } catch (_) {
         // Fall back to in-app dialog if multi-window creation fails

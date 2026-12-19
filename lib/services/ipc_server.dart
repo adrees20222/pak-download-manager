@@ -26,7 +26,7 @@ class LocalIpcServer {
     }
   }
 
-  Future<File> _tokenFile() async {
+  static Future<File> tokenFile() async {
     final String base;
     if (Platform.isWindows) {
       base = Platform.environment['APPDATA'] ?? Directory.current.path;
@@ -38,8 +38,16 @@ class LocalIpcServer {
         '$base${Platform.pathSeparator}pak_download_manager${Platform.pathSeparator}ipc_token');
   }
 
+  static Future<String> readToken() async {
+    final file = await tokenFile();
+    if (await file.exists()) {
+      return (await file.readAsString()).trim();
+    }
+    return '';
+  }
+
   Future<String> _ensureToken() async {
-    final file = await _tokenFile();
+    final file = await tokenFile();
     await file.parent.create(recursive: true);
     if (await file.exists()) {
       final existing = (await file.readAsString()).trim();

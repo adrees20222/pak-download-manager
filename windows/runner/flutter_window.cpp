@@ -70,6 +70,43 @@ bool FlutterWindow::OnCreate() {
         } else if (call.method_name() == "hideToTray") {
           ShowWindow(hwnd, SW_HIDE);
           result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "focusPopupWindow") {
+          struct EnumCtx {
+            HWND mainHwnd;
+            DWORD pid;
+            HWND found;
+          } ctx{hwnd, GetCurrentProcessId(), nullptr};
+          EnumWindows(
+              [](HWND w, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<EnumCtx*>(lp);
+                if (w == c->mainHwnd) return TRUE;
+                DWORD pid = 0;
+                GetWindowThreadProcessId(w, &pid);
+                if (pid != c->pid) return TRUE;
+                wchar_t cls[128] = {};
+                GetClassNameW(w, cls, 128);
+                if (wcsstr(cls, L"FLUTTER") != nullptr) {
+                  c->found = w;
+                  return FALSE;
+                }
+                return TRUE;
+              },
+              reinterpret_cast<LPARAM>(&ctx));
+          if (ctx.found != nullptr) {
+            int sw = GetSystemMetrics(SM_CXSCREEN);
+            int sh = GetSystemMetrics(SM_CYSCREEN);
+            int w = 560;
+            int h = 520;
+            ShowWindow(ctx.found, SW_RESTORE);
+            SetWindowPos(ctx.found, HWND_TOPMOST, (sw - w) / 2, (sh - h) / 2, w,
+                         h, SWP_SHOWWINDOW);
+            SetWindowPos(ctx.found, HWND_NOTOPMOST, (sw - w) / 2, (sh - h) / 2,
+                         w, h, SWP_SHOWWINDOW);
+            SetForegroundWindow(ctx.found);
+            result->Success(flutter::EncodableValue(true));
+          } else {
+            result->Success(flutter::EncodableValue(false));
+          }
         } else {
           result->NotImplemented();
         }

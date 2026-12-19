@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 
+import '../services/ipc_server.dart';
 import '../services/media_service.dart';
 
 class PopupWindowApp extends StatelessWidget {
@@ -73,6 +74,10 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     _nameCtrl = TextEditingController(
       text: filename.isNotEmpty ? filename : _deriveFallbackName(url),
     );
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      widget.windowController.show();
+    });
 
     if (_kind == 'media' && url.isNotEmpty) {
       _inspectMedia();
@@ -148,20 +153,44 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
         }
       }
 
+      final token = await LocalIpcServer.readToken();
       final client = HttpClient();
       final req = await client.postUrl(
-        Uri.parse('http://127.0.0.1:41788/capture'),
+        Uri.parse('http://127.0.0.1:${LocalIpcServer.port}/capture'),
       );
       req.headers.contentType = ContentType.json;
-      req.write(jsonEncode({
-        'confirmed': true,
-        'kind': _kind == 'torrent' ? 'torrent' : 'download',
-        'url': targetUrl,
-        'filename': filename.isNotEmpty ? filename : null,
-      }));
+      if (token.isNotEmpty) {
+        req.headers.set('x-pak-token', token);
+      }
+      if (_kind == 'media' &&
+          _inspect != null &&
+          _inspect!.isPlaylist &&
+          _inspect!.playlistEntries.isNotEmpty) {
+        req.write(jsonEncode({
+          'confirmed': true,
+          'kind': 'media_playlist',
+          'url': _urlCtrl.text.trim(),
+          'entries': _inspect!.playlistEntries
+              .map((e) => {'title': e.title, 'url': e.url})
+              .toList(),
+        }));
+      } else {
+        req.write(jsonEncode({
+          'confirmed': true,
+          'kind': _kind == 'torrent' ? 'torrent' : 'download',
+          'url': targetUrl,
+          'filename': filename.isNotEmpty ? filename : null,
+        }));
+      }
       final resp = await req.close();
-      await resp.drain<void>();
+      final respBody = await utf8.decoder.bind(resp).join();
       client.close(force: true);
+
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        throw HttpException(
+          'Main window rejected capture (HTTP ${resp.statusCode}): $respBody',
+        );
+      }
 
       await widget.windowController.hide();
     } catch (e) {
