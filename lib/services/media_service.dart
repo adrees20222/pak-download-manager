@@ -379,17 +379,32 @@ class MediaService {
       }
 
       final video = await yt.videos.get(url);
-      StreamManifest manifest;
+      StreamManifest? manifest;
       try {
         manifest = await yt.videos.streams.getManifest(
           video.id,
           ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios],
         );
-      } catch (_) {
-        manifest = await yt.videos.streams.getManifest(
-          video.id,
-          ytClients: [YoutubeApiClient.tv, YoutubeApiClient.mweb],
-        );
+      } catch (_) {}
+
+      if (manifest == null || manifest.muxed.isEmpty) {
+        try {
+          final fallbackManifest = await yt.videos.streams.getManifest(
+            video.id,
+            ytClients: [
+              YoutubeApiClient.android,
+              YoutubeApiClient.tv,
+              YoutubeApiClient.mweb,
+            ],
+          );
+          if (manifest == null || fallbackManifest.muxed.isNotEmpty) {
+            manifest = fallbackManifest;
+          }
+        } catch (_) {}
+      }
+
+      if (manifest == null) {
+        throw Exception('Could not fetch YouTube stream manifest.');
       }
 
       final byHeight = <int, MediaFormatOption>{};
@@ -400,7 +415,7 @@ class MediaService {
         final isMp4 = s.container.name.toLowerCase() == 'mp4';
         if (isMp4 || !byHeight.containsKey(h)) {
           byHeight[h] = MediaFormatOption(
-            label: '${s.qualityLabel} (${s.container.name.toUpperCase()})',
+            label: '${s.qualityLabel} Video + Audio (${s.container.name.toUpperCase()})',
             extension: s.container.name,
             sizeBytes: s.size.totalBytes,
             directUrl: s.url.toString(),
@@ -418,20 +433,23 @@ class MediaService {
         });
       final bestAudio = audioStreams.isNotEmpty ? audioStreams.first : null;
 
-      // Also include MP4 video streams for 1080p/720p/480p on Desktop (auto-muxed with FFmpeg).
+      // On Desktop, include HD video-only streams (auto-muxed with FFmpeg).
+      // On Android, only include video-only if no muxed Video+Audio stream exists.
       if (!Platform.isAndroid || byHeight.isEmpty) {
         for (final s in manifest.videoOnly) {
           final h = s.videoResolution.height;
           final isMp4 = s.container.name.toLowerCase() == 'mp4';
           if (h >= 360 && isMp4 && !byHeight.containsKey(h)) {
             byHeight[h] = MediaFormatOption(
-              label: '${s.qualityLabel} (MP4)',
+              label: Platform.isAndroid
+                  ? '${s.qualityLabel} (Video Only - No Audio)'
+                  : '${s.qualityLabel} (MP4)',
               extension: 'mp4',
-              sizeBytes: bestAudio != null
+              sizeBytes: bestAudio != null && !Platform.isAndroid
                   ? s.size.totalBytes + bestAudio.size.totalBytes
                   : s.size.totalBytes,
               directUrl: s.url.toString(),
-              audioUrl: bestAudio?.url.toString(),
+              audioUrl: Platform.isAndroid ? null : bestAudio?.url.toString(),
             );
           }
         }
@@ -725,6 +743,36 @@ class MediaService {
           }
         }
       } catch (_) {}
+      // 3. Try ddinstagram.com public proxy fallback
+      try {
+        final ddResp = await http
+            .get(
+              Uri.parse('https://d.ddinstagram.com/reel/$code/'),
+              headers: {'User-Agent': 'TelegramBot (like TwitterBot)'},
+            )
+            .timeout(const Duration(seconds: 15));
+        if (ddResp.statusCode == 200) {
+          final ogVid = RegExp(
+            r'''<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']''',
+            caseSensitive: false,
+          ).firstMatch(ddResp.body)?.group(1);
+          if (ogVid != null && ogVid.startsWith('http')) {
+            final cleanVid = ogVid.replaceAll('&amp;', '&');
+            final size = await _probeContentLength(cleanVid);
+            return MediaInspectionResult(
+              title: 'instagram_$code',
+              formats: [
+                MediaFormatOption(
+                  label: 'HD Reel / Video (MP4)',
+                  extension: 'mp4',
+                  sizeBytes: size,
+                  directUrl: cleanVid,
+                ),
+              ],
+            );
+          }
+        }
+      } catch (_) {}
     }
 
     return _inspectGenericSocial(url);
@@ -747,16 +795,28 @@ class MediaService {
         ).firstMatch(resp.body)?.group(1);
 
         if (nextData != null) {
-          // Prefer raw unwatermarked cf-st.sc-cdn.net mediaUrl / boltMediaUrl
-          final cleanMatch = RegExp(
-            r'"(?:mediaUrl|boltMediaUrl)"\s*:\s*"(https:[^"]+sc-cdn\.net[^"]+)"',
-          ).firstMatch(nextData);
-          if (cleanMatch != null) {
-            final cleanUrl = cleanMatch
-                .group(1)!
+          // Prefer raw unwatermarked boltMediaUrl / cf-st.sc-cdn.net stream (avoid composite/share/watermark)
+          final boltMatches = RegExp(
+            r'"(boltMediaUrl|mediaUrl)"\s*:\s*"(https:[^"]+sc-cdn\.net[^"]+)"',
+          ).allMatches(nextData);
+          String? bestClean;
+          for (final m in boltMatches) {
+            final key = m.group(1) ?? '';
+            final candidate = m
+                .group(2)!
                 .replaceAll(r'\/', '/')
                 .replaceAll(r'\u0026', '&');
-            final size = await _probeContentLength(cleanUrl);
+            final lower = candidate.toLowerCase();
+            if (lower.contains('composite') || lower.contains('watermark')) {
+              continue;
+            }
+            if (key == 'boltMediaUrl' || bestClean == null) {
+              bestClean = candidate;
+              if (key == 'boltMediaUrl') break;
+            }
+          }
+          if (bestClean != null) {
+            final size = await _probeContentLength(bestClean);
             return MediaInspectionResult(
               title: 'snapchat_video',
               formats: [
@@ -764,7 +824,7 @@ class MediaService {
                   label: 'Clean Video (MP4)',
                   extension: 'mp4',
                   sizeBytes: size,
-                  directUrl: cleanUrl,
+                  directUrl: bestClean,
                 ),
               ],
             );

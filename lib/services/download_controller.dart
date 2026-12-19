@@ -38,6 +38,7 @@ class DownloadController extends ChangeNotifier {
   final Map<int, bool> _dartCancelFlags = {};
   final Map<int, Process> _ytDlpProcs = {};
   final Set<int> _muxingIds = {};
+  bool _androidBgActive = false;
   Timer? _pollTimer;
   Timer? _schedulerTimer;
   int _nextUiId = 1;
@@ -192,6 +193,27 @@ class DownloadController extends ChangeNotifier {
       const ch = MethodChannel('com.pakdm/share');
       await ch.invokeMethod('scanMediaFile', filePath);
     } catch (_) {}
+  }
+
+  void _syncAndroidBackgroundService() {
+    if (!Platform.isAndroid) return;
+    final active = activeCount;
+    const ch = MethodChannel('com.pakdm/share');
+    if (active > 0) {
+      if (!_androidBgActive) {
+        _androidBgActive = true;
+        ch.invokeMethod('startBackgroundService', active).catchError((_) {});
+      }
+    } else if (_androidBgActive) {
+      _androidBgActive = false;
+      ch.invokeMethod('stopBackgroundService').catchError((_) {});
+    }
+  }
+
+  @override
+  void notifyListeners() {
+    _syncAndroidBackgroundService();
+    super.notifyListeners();
   }
 
   Future<File> _stateFile() async {

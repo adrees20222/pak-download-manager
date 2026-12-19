@@ -64,6 +64,22 @@ class MainActivity : FlutterActivity() {
                         result.success(false)
                     }
                 }
+                "startBackgroundService" -> {
+                    val count = (call.arguments as? Number)?.toInt() ?: 1
+                    val svc = Intent(this, DownloadKeepAliveService::class.java).apply {
+                        putExtra("activeCount", count)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svc)
+                    } else {
+                        startService(svc)
+                    }
+                    result.success(true)
+                }
+                "stopBackgroundService" -> {
+                    stopService(Intent(this, DownloadKeepAliveService::class.java))
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
         }

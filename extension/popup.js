@@ -14,9 +14,33 @@ fetch("http://127.0.0.1:41788/capture", { method: "OPTIONS" })
     statusEl.classList.add("off");
   });
 
-chrome.storage.local.get({ captureEnabled: true }, (res) => {
-  toggle.checked = res.captureEnabled;
+chrome.storage.local.get(
+  { captureEnabled: true, ytButtonMode: "player", ytKeepVisible: true },
+  (res) => {
+    toggle.checked = res.captureEnabled;
+    const radio = document.querySelector(
+      `input[name="ytMode"][value="${res.ytButtonMode}"]`
+    );
+    if (radio) radio.checked = true;
+    const keepEl = document.getElementById("ytKeepVisible");
+    if (keepEl) keepEl.checked = res.ytKeepVisible;
+  }
+);
+
+document.querySelectorAll('input[name="ytMode"]').forEach((el) => {
+  el.addEventListener("change", () => {
+    if (el.checked) {
+      chrome.storage.local.set({ ytButtonMode: el.value });
+    }
+  });
 });
+
+const ytKeepEl = document.getElementById("ytKeepVisible");
+if (ytKeepEl) {
+  ytKeepEl.addEventListener("change", () => {
+    chrome.storage.local.set({ ytKeepVisible: ytKeepEl.checked });
+  });
+}
 
 toggle.addEventListener("change", () => {
   chrome.storage.local.set({ captureEnabled: toggle.checked });

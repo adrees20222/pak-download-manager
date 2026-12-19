@@ -8,6 +8,8 @@
   let savedPos = null; // { x, y } fixed viewport coordinates
   let isDragging = false;
   let wasDragged = false;
+  let ytButtonMode = "player"; // "player" | "bar" | "floating"
+  let ytKeepVisible = true;
 
   function hasRuntime() {
     return typeof chrome !== "undefined" && !!chrome.runtime && !!chrome.runtime.id;
@@ -29,10 +31,28 @@
 
   try {
     if (hasRuntime()) {
-      chrome.storage?.local?.get([POS_KEY], (res) => {
-        if (res && res[POS_KEY] && typeof res[POS_KEY].x === "number") {
-          savedPos = res[POS_KEY];
-          applySavedPosition();
+      chrome.storage?.local?.get(
+        [POS_KEY, "ytButtonMode", "ytKeepVisible"],
+        (res) => {
+          if (res && res[POS_KEY] && typeof res[POS_KEY].x === "number") {
+            savedPos = res[POS_KEY];
+            applySavedPosition();
+          }
+          if (res && res.ytButtonMode) ytButtonMode = res.ytButtonMode;
+          if (res && typeof res.ytKeepVisible === "boolean") {
+            ytKeepVisible = res.ytKeepVisible;
+          }
+          updatePosition();
+        }
+      );
+      chrome.storage?.onChanged?.addListener((changes) => {
+        if (changes.ytButtonMode) {
+          ytButtonMode = changes.ytButtonMode.newValue || "player";
+          updatePosition();
+        }
+        if (changes.ytKeepVisible) {
+          ytKeepVisible = !!changes.ytKeepVisible.newValue;
+          updatePosition();
         }
       });
     }
@@ -248,8 +268,95 @@
     return pill;
   }
 
+  function isYouTubeWatch() {
+    return (
+      location.hostname.includes("youtube.com") &&
+      location.pathname === "/watch"
+    );
+  }
+
+  function removeYouTubeInjected() {
+    document.getElementById("pakdm-ytp-btn")?.remove();
+    document.getElementById("pakdm-yt-bar")?.remove();
+    document.getElementById("pakdm-yt-keep-visible")?.remove();
+  }
+
+  function syncYouTubeKeepVisible(enable) {
+    let st = document.getElementById("pakdm-yt-keep-visible");
+    if (enable) {
+      if (!st) {
+        st = document.createElement("style");
+        st.id = "pakdm-yt-keep-visible";
+        st.textContent = `.html5-video-player.ytp-autohide .ytp-chrome-bottom { opacity: 1 !important; }`;
+        document.head.appendChild(st);
+      }
+    } else if (st) {
+      st.remove();
+    }
+  }
+
+  function ensureYouTubePlayerButton() {
+    const controls = document.querySelector(".ytp-right-controls");
+    if (!controls) return;
+    document.getElementById("pakdm-yt-bar")?.remove();
+    syncYouTubeKeepVisible(ytKeepVisible);
+
+    if (document.getElementById("pakdm-ytp-btn")) return;
+    const btn = document.createElement("button");
+    btn.id = "pakdm-ytp-btn";
+    btn.type = "button";
+    btn.className = "ytp-button pakdm-ytp-btn";
+    btn.title = "Download with Pak Download Manager";
+    btn.innerHTML = `<svg viewBox="0 0 24 24"><path d="M12 3a1 1 0 0 1 1 1v9.59l2.3-2.3a1 1 0 1 1 1.4 1.42l-4 4a1 1 0 0 1-1.4 0l-4-4a1 1 0 1 1 1.4-1.42L11 13.59V4a1 1 0 0 1 1-1zm-7 14a1 1 0 0 1 1 1v1h12v-1a1 1 0 1 1 2 0v2a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1z"/></svg>`;
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      safeSendMessage({ action: "downloadMedia", url: location.href });
+    });
+    controls.prepend(btn);
+  }
+
+  function ensureYouTubeControlBar() {
+    document.getElementById("pakdm-ytp-btn")?.remove();
+    syncYouTubeKeepVisible(false);
+    if (document.getElementById("pakdm-yt-bar")) return;
+
+    const anchor =
+      document.querySelector("#below #above-the-fold") ||
+      document.querySelector("#below") ||
+      document.querySelector("#player");
+    if (!anchor || !anchor.parentElement) return;
+
+    const bar = document.createElement("div");
+    bar.id = "pakdm-yt-bar";
+    bar.className = "pakdm-yt-bar";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pakdm-yt-bar-btn";
+    btn.textContent = "⬇ Download with Pak (Choose Quality / MP3)";
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      safeSendMessage({ action: "downloadMedia", url: location.href });
+    });
+    bar.appendChild(btn);
+    anchor.parentElement.insertBefore(bar, anchor);
+  }
+
   function updatePosition() {
     if (isDragging) return;
+
+    if (isYouTubeWatch() && ytButtonMode !== "floating") {
+      if (pill) pill.style.display = "none";
+      if (ytButtonMode === "player") {
+        ensureYouTubePlayerButton();
+      } else {
+        ensureYouTubeControlBar();
+      }
+      return;
+    } else {
+      removeYouTubeInjected();
+    }
 
     if (isPixeldrain() && /\/u\/[a-zA-Z0-9_-]+/i.test(location.pathname)) {
       const el = ensurePill();
