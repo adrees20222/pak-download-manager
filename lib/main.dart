@@ -14,6 +14,7 @@ import 'package:pak_download_manager/services/update_service.dart';
 import 'package:pak_download_manager/services/wifi_handoff_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/add_download_dialog.dart';
+import 'package:pak_download_manager/widgets/app_sidebar.dart';
 import 'package:pak_download_manager/widgets/converter_dialog.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/handoff_dialog.dart';
@@ -84,6 +85,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   String _lastClipboardUrl = '';
   bool _checkingUpdate = false;
   bool _compactPopupMode = false;
+  bool _sidebarCompact = false;
 
   @override
   void initState() {
@@ -453,9 +455,100 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         final limitLabel = _controller.globalSpeedLimitKbps == 0
             ? 'Speed: Max'
             : 'Limit: ${_controller.globalSpeedLimitKbps} KB/s';
+        final categoryCounts = {
+          for (final c in DownloadCategory.values)
+            c: _controller.countForCategory(c),
+        };
+
+        void openAbout() {
+          DeveloperAboutDialog.show(
+            context,
+            nativeEngineLoaded: _controller.engineReady,
+            onCheckUpdates: _checkUpdatesManually,
+          );
+        }
+
+        Future<void> toggleVault() async {
+          if (_controller.vaultUnlocked) {
+            _controller.toggleVaultLock(false);
+          } else {
+            final ok = await VaultDialog.prompt(context);
+            if (ok) _controller.toggleVaultLock(true);
+          }
+        }
 
         return Scaffold(
+          drawer: isWide
+              ? null
+              : Drawer(
+                  child: SafeArea(
+                    child: AppSidebar(
+                      selectedCategory: _controller.selectedCategory,
+                      onSelectCategory: (c) {
+                        _controller.setCategory(c);
+                        Navigator.of(context).pop();
+                      },
+                      categoryCounts: categoryCounts,
+                      proMode: _controller.proMode,
+                      vaultUnlocked: _controller.vaultUnlocked,
+                      onOpenMediaDownloader: () {
+                        Navigator.of(context).pop();
+                        MediaDownloadDialog.show(context, controller: _controller);
+                      },
+                      onOpenConverter: () {
+                        Navigator.of(context).pop();
+                        ConverterDialog.show(
+                          context,
+                          defaultSaveDir: _controller.defaultSaveDir,
+                        );
+                      },
+                      onOpenSniffer: () {
+                        Navigator.of(context).pop();
+                        MiniBrowserDialog.show(context, _controller);
+                      },
+                      onOpenRemoteZip: () {
+                        Navigator.of(context).pop();
+                        RemoteZipDialog.show(
+                          context,
+                          saveDir: _controller.defaultSaveDir,
+                        );
+                      },
+                      onOpenHandoff: () {
+                        Navigator.of(context).pop();
+                        HandoffDialog.show(context, _handoff);
+                      },
+                      onToggleVault: () {
+                        Navigator.of(context).pop();
+                        toggleVault();
+                      },
+                      onToggleProMode: () {
+                        Navigator.of(context).pop();
+                        _controller.toggleProMode();
+                      },
+                      onOpenSettings: () {
+                        Navigator.of(context).pop();
+                        SettingsDialog.show(context, _controller);
+                      },
+                      onOpenAbout: () {
+                        Navigator.of(context).pop();
+                        openAbout();
+                      },
+                    ),
+                  ),
+                ),
           appBar: AppBar(
+            leading: isWide
+                ? IconButton(
+                    tooltip: _sidebarCompact
+                        ? 'Expand Sidebar'
+                        : 'Collapse Sidebar',
+                    onPressed: () =>
+                        setState(() => _sidebarCompact = !_sidebarCompact),
+                    icon: Icon(
+                      _sidebarCompact ? Icons.menu_open : Icons.menu_rounded,
+                    ),
+                  )
+                : null,
             title: const Text('Pak Download Manager'),
             actions: [
               if (_controller.totalSpeedBps > 0)
@@ -469,65 +562,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ),
                 ),
               IconButton(
-                tooltip: 'Page Link Sniffer',
-                onPressed: () => MiniBrowserDialog.show(context, _controller),
-                icon: const Icon(Icons.travel_explore),
-              ),
-              IconButton(
-                tooltip: 'Remote ZIP Preview',
-                onPressed: () => RemoteZipDialog.show(
-                  context,
-                  saveDir: _controller.defaultSaveDir,
-                ),
-                icon: const Icon(Icons.folder_zip_outlined),
-              ),
-              IconButton(
                 tooltip: 'Social & Video Downloader',
                 onPressed: () => MediaDownloadDialog.show(
                   context,
                   controller: _controller,
                 ),
                 icon: const Icon(Icons.video_library_outlined),
-              ),
-              IconButton(
-                tooltip: 'Media Converter (FFmpeg)',
-                onPressed: () => ConverterDialog.show(
-                  context,
-                  defaultSaveDir: _controller.defaultSaveDir,
-                ),
-                icon: const Icon(Icons.transform_rounded),
-              ),
-              IconButton(
-                tooltip: 'Wi-Fi Handoff (PC ↔ Phone)',
-                onPressed: () => HandoffDialog.show(context, _handoff),
-                icon: const Icon(Icons.wifi_tethering),
-              ),
-              IconButton(
-                tooltip: _controller.vaultUnlocked
-                    ? 'Lock Privacy Vault'
-                    : 'Unlock Privacy Vault',
-                onPressed: () async {
-                  if (_controller.vaultUnlocked) {
-                    _controller.toggleVaultLock(false);
-                  } else {
-                    final ok = await VaultDialog.prompt(context);
-                    if (ok) _controller.toggleVaultLock(true);
-                  }
-                },
-                icon: Icon(
-                  _controller.vaultUnlocked
-                      ? Icons.lock_open_rounded
-                      : Icons.lock_outline_rounded,
-                ),
-              ),
-              IconButton(
-                tooltip: _controller.proMode
-                    ? 'Switch to Simple Mode'
-                    : 'Switch to Pro Mode',
-                onPressed: _controller.toggleProMode,
-                icon: Icon(
-                  _controller.proMode ? Icons.analytics : Icons.analytics_outlined,
-                ),
               ),
               IconButton(
                 tooltip: 'Check for updates',
@@ -540,15 +580,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       )
                     : const Icon(Icons.system_update_alt),
               ),
-              IconButton(
-                tooltip: 'Settings',
-                onPressed: () => SettingsDialog.show(context, _controller),
-                icon: const Icon(Icons.settings_outlined),
-              ),
-              IconButton(
-                tooltip: 'About & Developer Credits',
-                onPressed: () => DeveloperAboutDialog.show(context),
-                icon: const Icon(Icons.info_outline),
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: IconButton.filledTonal(
+                  tooltip: 'App Info & Developer Credits',
+                  onPressed: openAbout,
+                  icon: const Icon(Icons.info_outline_rounded),
+                ),
               ),
             ],
           ),
@@ -560,18 +598,33 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           body: Row(
             children: [
               if (isWide)
-                NavigationRail(
-                  selectedIndex: DownloadCategory.values
-                      .indexOf(_controller.selectedCategory),
-                  onDestinationSelected: (idx) =>
-                      _controller.setCategory(DownloadCategory.values[idx]),
-                  labelType: NavigationRailLabelType.all,
-                  destinations: DownloadCategory.values
-                      .map((c) => NavigationRailDestination(
-                            icon: Icon(_categoryIcon(c)),
-                            label: Text(c.label),
-                          ))
-                      .toList(),
+                AppSidebar(
+                  compact: _sidebarCompact,
+                  selectedCategory: _controller.selectedCategory,
+                  onSelectCategory: _controller.setCategory,
+                  categoryCounts: categoryCounts,
+                  proMode: _controller.proMode,
+                  vaultUnlocked: _controller.vaultUnlocked,
+                  onOpenMediaDownloader: () => MediaDownloadDialog.show(
+                    context,
+                    controller: _controller,
+                  ),
+                  onOpenConverter: () => ConverterDialog.show(
+                    context,
+                    defaultSaveDir: _controller.defaultSaveDir,
+                  ),
+                  onOpenSniffer: () =>
+                      MiniBrowserDialog.show(context, _controller),
+                  onOpenRemoteZip: () => RemoteZipDialog.show(
+                    context,
+                    saveDir: _controller.defaultSaveDir,
+                  ),
+                  onOpenHandoff: () => HandoffDialog.show(context, _handoff),
+                  onToggleVault: toggleVault,
+                  onToggleProMode: _controller.toggleProMode,
+                  onOpenSettings: () =>
+                      SettingsDialog.show(context, _controller),
+                  onOpenAbout: openAbout,
                 ),
               Expanded(
                 child: Column(
@@ -728,25 +781,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         );
       },
     );
-  }
-
-  IconData _categoryIcon(DownloadCategory c) {
-    switch (c) {
-      case DownloadCategory.all:
-        return Icons.folder_copy_outlined;
-      case DownloadCategory.video:
-        return Icons.movie_outlined;
-      case DownloadCategory.music:
-        return Icons.music_note_outlined;
-      case DownloadCategory.documents:
-        return Icons.description_outlined;
-      case DownloadCategory.compressed:
-        return Icons.archive_outlined;
-      case DownloadCategory.programs:
-        return Icons.apps_outlined;
-      case DownloadCategory.general:
-        return Icons.insert_drive_file_outlined;
-    }
   }
 }
 

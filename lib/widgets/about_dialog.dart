@@ -2,9 +2,17 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
-class DeveloperAboutDialog extends StatelessWidget {
-  const DeveloperAboutDialog({super.key});
+class DeveloperAboutDialog extends StatefulWidget {
+  const DeveloperAboutDialog({
+    super.key,
+    this.nativeEngineLoaded = false,
+    this.onCheckUpdates,
+  });
+
+  final bool nativeEngineLoaded;
+  final VoidCallback? onCheckUpdates;
 
   static const _platformChannel = MethodChannel('com.pakdm/share');
 
@@ -41,10 +49,17 @@ class DeveloperAboutDialog extends StatelessWidget {
     ),
   ];
 
-  static Future<void> show(BuildContext context) {
+  static Future<void> show(
+    BuildContext context, {
+    bool nativeEngineLoaded = false,
+    VoidCallback? onCheckUpdates,
+  }) {
     return showDialog<void>(
       context: context,
-      builder: (_) => const DeveloperAboutDialog(),
+      builder: (_) => DeveloperAboutDialog(
+        nativeEngineLoaded: nativeEngineLoaded,
+        onCheckUpdates: onCheckUpdates,
+      ),
     );
   }
 
@@ -70,72 +85,171 @@ class DeveloperAboutDialog extends StatelessWidget {
   }
 
   @override
+  State<DeveloperAboutDialog> createState() => _DeveloperAboutDialogState();
+}
+
+class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
+  String _version = '1.2.2';
+
+  @override
+  void initState() {
+    super.initState();
+    PackageInfo.fromPlatform().then((info) {
+      if (mounted && info.version.isNotEmpty) {
+        setState(() => _version = '${info.version}+${info.buildNumber}');
+      }
+    }).catchError((_) {});
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return AlertDialog(
-      title: const Text('Pak Download Manager'),
-      content: SizedBox(
-        width: 420,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Fast, lightweight, privacy-first download manager powered by Rust & Flutter.',
+      titlePadding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
+      title: Row(
+        children: [
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              color: cs.primaryContainer,
+              borderRadius: BorderRadius.circular(12),
             ),
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: Theme.of(context)
-                    .colorScheme
-                    .surfaceContainerHighest
-                    .withValues(alpha: 0.5),
-                borderRadius: BorderRadius.circular(10),
+            child: Icon(
+              Icons.downloading_rounded,
+              color: cs.onPrimaryContainer,
+              size: 26,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Pak Download Manager',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                ),
+                Text(
+                  'Version $_version • ${Platform.operatingSystem.toUpperCase()}',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Fast, lightweight, privacy-first download manager powered by Rust & Flutter.',
+                style: TextStyle(fontSize: 13),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: [
-                  const Text(
-                    'Developer: Muhammad Adrees',
-                    style: TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 4),
-                  InkWell(
-                    onTap: () =>
-                        openUrl(context, 'mailto:adrees.saleem20222@gmail.com'),
-                    child: const Text(
-                      'Email: adrees.saleem20222@gmail.com',
-                      style: TextStyle(decoration: TextDecoration.underline),
+                  Chip(
+                    avatar: Icon(
+                      widget.nativeEngineLoaded
+                          ? Icons.bolt_rounded
+                          : Icons.sync_alt_rounded,
+                      size: 16,
+                      color: widget.nativeEngineLoaded
+                          ? cs.primary
+                          : cs.onSurfaceVariant,
+                    ),
+                    label: Text(
+                      widget.nativeEngineLoaded
+                          ? 'Native Engine (pak_ffi): Active'
+                          : 'Engine: Pure-Dart Fallback',
+                      style: const TextStyle(fontSize: 12),
                     ),
                   ),
+                  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS)
+                    const Chip(
+                      avatar: Icon(Icons.extension_outlined, size: 16),
+                      label: Text(
+                        'Browser IPC: 127.0.0.1:41788',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
                 ],
               ),
-            ),
-            const SizedBox(height: 12),
-            const Text(
-              'Developer Credits & Links',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 6),
-            ..._links.map(
-              (item) => ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Text(item.emoji, style: const TextStyle(fontSize: 18)),
-                title: Text(item.label),
-                subtitle: Text(
-                  item.url,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(12),
                 ),
-                trailing: const Icon(Icons.open_in_new, size: 16),
-                onTap: () => openUrl(context, item.url),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Developer: Muhammad Adrees',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 4),
+                    InkWell(
+                      onTap: () => DeveloperAboutDialog.openUrl(
+                        context,
+                        'mailto:adrees.saleem20222@gmail.com',
+                      ),
+                      child: Text(
+                        'adrees.saleem20222@gmail.com',
+                        style: TextStyle(
+                          color: cs.primary,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+              const SizedBox(height: 14),
+              const Text(
+                'Developer Credits & Links',
+                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+              ),
+              const SizedBox(height: 4),
+              ...DeveloperAboutDialog._links.map(
+                (item) => ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Text(item.emoji, style: const TextStyle(fontSize: 18)),
+                  title: Text(item.label),
+                  subtitle: Text(
+                    item.url,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  trailing: const Icon(Icons.open_in_new, size: 16),
+                  onTap: () => DeveloperAboutDialog.openUrl(context, item.url),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
       actions: [
+        if (widget.onCheckUpdates != null)
+          FilledButton.tonalIcon(
+            onPressed: () {
+              Navigator.of(context).pop();
+              widget.onCheckUpdates!();
+            },
+            icon: const Icon(Icons.system_update_alt, size: 18),
+            label: const Text('Check for Updates'),
+          ),
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Close'),

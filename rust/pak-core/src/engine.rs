@@ -70,8 +70,11 @@ pub struct ProgressSnapshot {
 pub fn build_http_client(timeout_secs: u64) -> Result<Client, PakError> {
     Ok(Client::builder()
         .http1_only()
-        .connect_timeout(Duration::from_secs(timeout_secs.max(5)))
-        .timeout(Duration::from_secs(timeout_secs.max(30)))
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .connect_timeout(Duration::from_secs(timeout_secs.max(10)))
+        .read_timeout(Duration::from_secs(timeout_secs.max(45)))
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()?)
 }
@@ -375,6 +378,55 @@ async fn fetch_segment(
     start_pos: u64,
     end_pos: u64,
 ) -> Result<(), PakError> {
+    let mut cursor = start_pos;
+    let mut attempt = 0u8;
+
+    loop {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            return Err(PakError::Cancelled);
+        }
+
+        let current_end = {
+            let p = ctx.planner.lock().await;
+            p.segments[idx].end
+        };
+        if current_end != u64::MAX && cursor >= current_end {
+            return Ok(());
+        }
+
+        match fetch_segment_once(ctx, idx, cursor, current_end).await {
+            Ok(()) => return Ok(()),
+            Err(PakError::Cancelled) | Err(PakError::FileChanged) => {
+                return Err(PakError::Cancelled);
+            }
+            Err(e) => {
+                cursor = {
+                    let p = ctx.planner.lock().await;
+                    p.segments[idx].pos
+                };
+                let latest_end = {
+                    let p = ctx.planner.lock().await;
+                    p.segments[idx].end
+                };
+                if latest_end != u64::MAX && cursor >= latest_end {
+                    return Ok(());
+                }
+                attempt += 1;
+                if attempt >= 3 || !ctx.resumable {
+                    return Err(e);
+                }
+                tokio::time::sleep(Duration::from_millis(350 * u64::from(attempt))).await;
+            }
+        }
+    }
+}
+
+async fn fetch_segment_once(
+    ctx: &Arc<WorkerCtx>,
+    idx: usize,
+    start_pos: u64,
+    end_pos: u64,
+) -> Result<(), PakError> {
     let mut headers = common_headers(&ctx.cfg);
     if ctx.resumable && end_pos != u64::MAX {
         let range_val = format!("bytes={start_pos}-{}", end_pos - 1);
@@ -414,10 +466,20 @@ async fn fetch_segment(
             return Err(PakError::Cancelled);
         }
 
-        let chunk = chunk_res?;
         let current_end = {
             let p = ctx.planner.lock().await;
             p.segments[idx].end
+        };
+
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                if current_end != u64::MAX && cursor >= current_end {
+                    break;
+                }
+                file.flush().await?;
+                return Err(e.into());
+            }
         };
 
         let allowed = if current_end == u64::MAX {

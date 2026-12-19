@@ -70,6 +70,12 @@ class DownloadController extends ChangeNotifier {
 
   bool get engineReady => _ffi.isAvailable;
 
+  int countForCategory(DownloadCategory c) {
+    final visible = _items.where((i) => !i.isVaulted || vaultUnlocked);
+    if (c == DownloadCategory.all) return visible.length;
+    return visible.where((i) => i.category == c).length;
+  }
+
   DownloadItem? findByUiId(int uiId) {
     for (final item in _items) {
       if (item.uiId == uiId) return item;

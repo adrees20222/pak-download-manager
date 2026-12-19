@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pak Download Manager Companion",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Catch browser downloads, videos, playlists, and links with Pak Download Manager.",
   "icons": {
     "16": "icon16.png",
