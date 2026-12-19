@@ -378,28 +378,37 @@ class MediaService {
         );
       }
 
-      final video = await yt.videos.get(url);
-      StreamManifest? manifest;
+      final videoId = VideoId(url);
+      var videoTitle = 'youtube_${videoId.value}';
       try {
-        manifest = await yt.videos.streams.getManifest(
-          video.id,
-          ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios],
-        );
+        final oe = await http
+            .get(Uri.parse(
+                'https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId.value}&format=json'))
+            .timeout(const Duration(seconds: 5));
+        if (oe.statusCode == 200) {
+          final oeJson = jsonDecode(oe.body);
+          if (oeJson is Map && oeJson['title'] != null) {
+            final t = oeJson['title'].toString().trim();
+            if (t.isNotEmpty) videoTitle = t;
+          }
+        }
       } catch (_) {}
 
-      if (manifest == null || manifest.muxed.isEmpty) {
+      StreamManifest? manifest;
+      for (final clients in [
+        [YoutubeApiClient.ios, YoutubeApiClient.android],
+        [YoutubeApiClient.androidVr, YoutubeApiClient.tv],
+        [YoutubeApiClient.mweb],
+      ]) {
         try {
-          final fallbackManifest = await yt.videos.streams.getManifest(
-            video.id,
-            ytClients: [
-              YoutubeApiClient.android,
-              YoutubeApiClient.tv,
-              YoutubeApiClient.mweb,
-            ],
-          );
-          if (manifest == null || fallbackManifest.muxed.isNotEmpty) {
-            manifest = fallbackManifest;
+          final candidate = await yt.videos.streams
+              .getManifest(videoId, ytClients: clients)
+              .timeout(const Duration(seconds: 12));
+          if (manifest == null ||
+              (manifest.muxed.isEmpty && candidate.muxed.isNotEmpty)) {
+            manifest = candidate;
           }
+          if (manifest.muxed.isNotEmpty) break;
         } catch (_) {}
       }
 
@@ -474,7 +483,7 @@ class MediaService {
         throw Exception('No downloadable streams found for this YouTube video.');
       }
 
-      return MediaInspectionResult(title: video.title, formats: formats);
+      return MediaInspectionResult(title: videoTitle, formats: formats);
     } finally {
       yt.close();
     }
@@ -743,39 +752,96 @@ class MediaService {
           }
         }
       } catch (_) {}
-      // 3. Try ddinstagram.com public proxy fallback
+      // 3. Try Instagram mobile media info API using deterministic shortcode -> mediaId
       try {
-        final ddResp = await http
-            .get(
-              Uri.parse('https://d.ddinstagram.com/reel/$code/'),
-              headers: {'User-Agent': 'TelegramBot (like TwitterBot)'},
-            )
-            .timeout(const Duration(seconds: 15));
-        if (ddResp.statusCode == 200) {
-          final ogVid = RegExp(
-            r'''<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']''',
-            caseSensitive: false,
-          ).firstMatch(ddResp.body)?.group(1);
-          if (ogVid != null && ogVid.startsWith('http')) {
-            final cleanVid = ogVid.replaceAll('&amp;', '&');
-            final size = await _probeContentLength(cleanVid);
-            return MediaInspectionResult(
-              title: 'instagram_$code',
-              formats: [
-                MediaFormatOption(
-                  label: 'HD Reel / Video (MP4)',
-                  extension: 'mp4',
-                  sizeBytes: size,
-                  directUrl: cleanVid,
-                ),
-              ],
-            );
+        final mediaId = _instagramShortcodeToMediaId(code);
+        if (mediaId != null) {
+          final infoResp = await http
+              .get(
+                Uri.parse('https://i.instagram.com/api/v1/media/$mediaId/info/'),
+                headers: {
+                  'User-Agent':
+                      'Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-S918B)',
+                  'X-IG-App-ID': '936619743392459',
+                },
+              )
+              .timeout(const Duration(seconds: 12));
+          if (infoResp.statusCode == 200) {
+            final vMatch = RegExp(
+              r'"url"\s*:\s*"(https:[^"]+\.mp4[^"]*)"',
+            ).firstMatch(infoResp.body);
+            if (vMatch != null) {
+              final vUrl = vMatch
+                  .group(1)!
+                  .replaceAll(r'\/', '/')
+                  .replaceAll(r'\u0026', '&');
+              final size = await _probeContentLength(vUrl);
+              return MediaInspectionResult(
+                title: 'instagram_$code',
+                formats: [
+                  MediaFormatOption(
+                    label: 'HD Reel / Video (MP4)',
+                    extension: 'mp4',
+                    sizeBytes: size,
+                    directUrl: vUrl,
+                  ),
+                ],
+              );
+            }
           }
         }
       } catch (_) {}
+
+      // 4. Try ddinstagram.com & kkinstagram.com public proxy fallbacks
+      for (final proxyUrl in [
+        'https://d.ddinstagram.com/reel/$code/',
+        'https://www.kkinstagram.com/reel/$code/',
+      ]) {
+        try {
+          final ddResp = await http
+              .get(
+                Uri.parse(proxyUrl),
+                headers: {'User-Agent': 'TelegramBot (like TwitterBot)'},
+              )
+              .timeout(const Duration(seconds: 12));
+          if (ddResp.statusCode == 200) {
+            final ogVid = RegExp(
+              r'''<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']''',
+              caseSensitive: false,
+            ).firstMatch(ddResp.body)?.group(1);
+            if (ogVid != null && ogVid.startsWith('http')) {
+              final cleanVid = ogVid.replaceAll('&amp;', '&');
+              final size = await _probeContentLength(cleanVid);
+              return MediaInspectionResult(
+                title: 'instagram_$code',
+                formats: [
+                  MediaFormatOption(
+                    label: 'HD Reel / Video (MP4)',
+                    extension: 'mp4',
+                    sizeBytes: size,
+                    directUrl: cleanVid,
+                  ),
+                ],
+              );
+            }
+          }
+        } catch (_) {}
+      }
     }
 
     return _inspectGenericSocial(url);
+  }
+
+  static String? _instagramShortcodeToMediaId(String shortcode) {
+    const alphabet =
+        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    var id = BigInt.zero;
+    for (var i = 0; i < shortcode.length; i++) {
+      final idx = alphabet.indexOf(shortcode[i]);
+      if (idx < 0) return null;
+      id = id * BigInt.from(64) + BigInt.from(idx);
+    }
+    return id.toString();
   }
 
   static Future<MediaInspectionResult> _inspectSnapchat(String url) async {
