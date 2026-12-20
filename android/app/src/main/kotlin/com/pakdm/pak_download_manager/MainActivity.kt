@@ -11,13 +11,6 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -126,14 +119,6 @@ class MainActivity : FlutterActivity() {
                         }.start()
                     }
                 }
-                "extractMediaViaWebView" -> {
-                    val targetUrl = call.arguments as? String
-                    if (targetUrl.isNullOrBlank()) {
-                        result.success(null)
-                    } else {
-                        extractWithHiddenWebView(targetUrl, result)
-                    }
-                }
                 else -> result.notImplemented()
             }
         }
@@ -198,118 +183,6 @@ class MainActivity : FlutterActivity() {
             try { vExt.release() } catch (_: Exception) {}
             try { aExt.release() } catch (_: Exception) {}
         }
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun extractWithHiddenWebView(url: String, result: MethodChannel.Result) {
-        val handler = Handler(Looper.getMainLooper())
-        var finished = false
-        var webView: WebView? = null
-
-        fun finish(foundUrl: String?, title: String?) {
-            if (finished) return
-            finished = true
-            handler.removeCallbacksAndMessages(null)
-            try {
-                webView?.stopLoading()
-                webView?.destroy()
-            } catch (_: Exception) {}
-            webView = null
-            if (foundUrl != null) {
-                val cm = android.webkit.CookieManager.getInstance()
-                val ck = cm.getCookie(foundUrl) ?: cm.getCookie(url) ?: ""
-                result.success(
-                    mapOf(
-                        "url" to foundUrl,
-                        "title" to (title ?: ""),
-                        "cookies" to ck,
-                        "referer" to url
-                    )
-                )
-            } else {
-                result.success(null)
-            }
-        }
-
-        fun isStreamUrl(u: String): Boolean {
-            val l = u.lowercase()
-            if (l.contains("byteoversea") ||
-                l.contains("ad_") ||
-                l.contains("doubleclick") ||
-                l.contains(".js") ||
-                l.contains(".css")
-            ) {
-                return false
-            }
-            if (l.contains("videoplayback")) {
-                // Reject YouTube tiny range/init preconnect probes (e.g., 31-byte range=0-30).
-                if (l.contains("range=") || l.contains("mime=audio")) return false
-                return l.contains("mime=video") || l.contains("clen=")
-            }
-            return l.contains(".mp4") || l.contains(".m3u8") || l.contains(".mpd")
-        }
-
-        val wv = WebView(this)
-        webView = wv
-        wv.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            mediaPlaybackRequiresUserGesture = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            userAgentString =
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-        }
-
-        wv.webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(
-                view: WebView?,
-                request: WebResourceRequest?
-            ): WebResourceResponse? {
-                val reqUrl = request?.url?.toString() ?: return null
-                if (!finished && isStreamUrl(reqUrl)) {
-                    handler.post { finish(reqUrl, view?.title) }
-                }
-                return null
-            }
-
-            override fun onPageFinished(view: WebView?, pageUrl: String?) {
-                if (finished) return
-                val probeJs = """
-                    (function() {
-                      var v = document.querySelector('video');
-                      if (v && v.currentSrc && v.currentSrc.indexOf('http') === 0) return v.currentSrc;
-                      if (v && v.src && v.src.indexOf('http') === 0) return v.src;
-                      var s = document.querySelector('video source');
-                      if (s && s.src && s.src.indexOf('http') === 0) return s.src;
-                      var m = document.querySelector('meta[property="og:video"]');
-                      if (m && m.content && m.content.indexOf('http') === 0) return m.content;
-                      var btn = document.querySelector('a[role="button"], button, .EmbeddedMediaImage');
-                      if (btn && !window.__pakClicked) { window.__pakClicked = true; try { btn.click(); } catch(e) {} }
-                      return '';
-                    })();
-                """.trimIndent()
-                fun pollDom(attempt: Int) {
-                    if (finished || attempt > 14) return
-                    wv.evaluateJavascript(probeJs) { raw ->
-                        val cleaned = raw?.trim('"')?.replace("\\/", "/") ?: ""
-                        if (!finished && cleaned.startsWith("http")) {
-                            finish(cleaned, wv.title)
-                        } else if (!finished) {
-                            handler.postDelayed({ pollDom(attempt + 1) }, 600L)
-                        }
-                    }
-                }
-                pollDom(0)
-            }
-        }
-
-        handler.postDelayed({ finish(null, null) }, 11000L)
-        var loadTarget = url
-        if (url.contains("instagram.com/") && !url.contains("/embed")) {
-            val clean = url.split("?").first().trimEnd('/')
-            loadTarget = "$clean/embed/captioned/"
-        }
-        wv.loadUrl(loadTarget)
     }
 
     private fun extractSharedText(intent: Intent?) {

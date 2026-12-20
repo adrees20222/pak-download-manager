@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
@@ -439,6 +438,10 @@ class MediaService {
       }
 
       final videoId = VideoId(url);
+      final fastIos = await _inspectYouTubeInnertubeIos(videoId.value);
+      if (fastIos != null) {
+        return fastIos;
+      }
       var videoTitle = 'youtube_${videoId.value}';
       final titleFuture = http
           .get(Uri.parse(
@@ -489,10 +492,6 @@ class MediaService {
       await titleFuture;
 
       if (manifest == null) {
-        if (Platform.isAndroid) {
-          final wvRes = await _extractViaAndroidWebView(url, videoTitle);
-          if (wvRes != null) return wvRes;
-        }
         throw Exception('Could not fetch YouTube stream manifest.');
       }
 
@@ -983,39 +982,126 @@ class MediaService {
     return _inspectGenericSocial(url);
   }
 
-  static Future<MediaInspectionResult?> _extractViaAndroidWebView(
-    String url,
-    String fallbackTitle,
+  static Future<MediaInspectionResult?> _inspectYouTubeInnertubeIos(
+    String videoId,
   ) async {
-    if (!Platform.isAndroid) return null;
+    const iosUa =
+        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
     try {
-      const ch = MethodChannel('com.pakdm/share');
-      final res = await ch.invokeMethod<Map<dynamic, dynamic>>(
-        'extractMediaViaWebView',
-        url,
-      );
-      final streamUrl = res?['url']?.toString() ?? '';
-      if (!streamUrl.startsWith('http')) return null;
-      final rawTitle = res?['title']?.toString().trim() ?? '';
-      final title = rawTitle.isNotEmpty ? rawTitle : fallbackTitle;
-      final cookies = res?['cookies']?.toString();
-      final referer = res?['referer']?.toString();
-      final size = await _probeContentLength(streamUrl);
-      if (size != null && size < 4096) return null;
-      final lower = streamUrl.toLowerCase();
-      final isM3u8 = lower.contains('.m3u8');
-      return MediaInspectionResult(
-        title: title,
-        formats: [
-          MediaFormatOption(
-            label: isM3u8 ? 'Stream (HLS)' : 'Video (MP4)',
-            extension: isM3u8 ? 'mp4' : 'mp4',
+      final resp = await http
+          .post(
+            Uri.parse(
+                'https://www.youtube.com/youtubei/v1/player?prettyPrint=false'),
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': iosUa,
+            },
+            body: jsonEncode({
+              'videoId': videoId,
+              'context': {
+                'client': {
+                  'clientName': 'IOS',
+                  'clientVersion': '20.10.4',
+                  'deviceMake': 'Apple',
+                  'deviceModel': 'iPhone16,2',
+                  'osName': 'iPhone',
+                  'osVersion': '18.3.2.22D82',
+                  'hl': 'en',
+                  'gl': 'US',
+                }
+              },
+              'playbackContext': {
+                'contentPlaybackContext': {'html5Preference': 'HTML5_PREF_WANTS'}
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 6));
+      if (resp.statusCode != 200) return null;
+      final j = jsonDecode(resp.body);
+      if (j is! Map<String, dynamic>) return null;
+      if (j['playabilityStatus']?['status'] != 'OK') return null;
+
+      final title =
+          (j['videoDetails']?['title'] ?? 'youtube_$videoId').toString().trim();
+      final sd = j['streamingData'] as Map<String, dynamic>?;
+      if (sd == null) return null;
+
+      final afmts = (sd['adaptiveFormats'] as List?) ?? const [];
+      final mfmts = (sd['formats'] as List?) ?? const [];
+
+      MediaFormatOption? bestAudio;
+      int? bestAudioSize;
+      for (final f in afmts.whereType<Map<String, dynamic>>()) {
+        final mime = (f['mimeType'] ?? '').toString().toLowerCase();
+        final u = (f['url'] ?? '').toString();
+        if (!u.startsWith('http') || !mime.startsWith('audio/')) continue;
+        final isM4a = mime.contains('mp4');
+        final size = int.tryParse((f['contentLength'] ?? '').toString());
+        if (bestAudio == null || isM4a) {
+          bestAudioSize = size;
+          final ext = isM4a ? 'm4a' : 'webm';
+          bestAudio = MediaFormatOption(
+            label: 'Audio Only (${ext.toUpperCase()})',
+            extension: ext,
             sizeBytes: size,
-            directUrl: streamUrl,
-            cookies: cookies?.isNotEmpty == true ? cookies : null,
-            referer: referer?.isNotEmpty == true ? referer : null,
-          ),
-        ],
+            directUrl: u,
+            formatSelector: 'ba/b',
+            userAgent: iosUa,
+          );
+          if (isM4a) break;
+        }
+      }
+
+      final byHeight = <int, MediaFormatOption>{};
+      for (final f in mfmts.whereType<Map<String, dynamic>>()) {
+        final u = (f['url'] ?? '').toString();
+        final h = (f['height'] as num?)?.toInt() ?? 0;
+        if (!u.startsWith('http') || h <= 0) continue;
+        final size = int.tryParse((f['contentLength'] ?? '').toString());
+        byHeight[h] = MediaFormatOption(
+          label: '${h}p Video + Audio (MP4)',
+          extension: 'mp4',
+          sizeBytes: size,
+          directUrl: u,
+          formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
+          userAgent: iosUa,
+        );
+      }
+
+      for (final f in afmts.whereType<Map<String, dynamic>>()) {
+        final mime = (f['mimeType'] ?? '').toString().toLowerCase();
+        final u = (f['url'] ?? '').toString();
+        final h = (f['height'] as num?)?.toInt() ?? 0;
+        if (!u.startsWith('http') || !mime.startsWith('video/') || h < 360) {
+          continue;
+        }
+        final isMp4 = mime.contains('mp4');
+        if (!isMp4 && byHeight.containsKey(h)) continue;
+        if (!byHeight.containsKey(h) || (isMp4 && !mime.contains('av01'))) {
+          final size = int.tryParse((f['contentLength'] ?? '').toString());
+          byHeight[h] = MediaFormatOption(
+            label: '${h}p (MP4)',
+            extension: 'mp4',
+            sizeBytes: size != null && bestAudioSize != null
+                ? size + bestAudioSize
+                : size,
+            directUrl: u,
+            audioUrl: bestAudio?.directUrl,
+            formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
+            userAgent: iosUa,
+          );
+        }
+      }
+
+      final heights = byHeight.keys.toList()..sort((a, b) => b.compareTo(a));
+      final formats = <MediaFormatOption>[
+        for (final h in heights) byHeight[h]!,
+        ?bestAudio,
+      ];
+      if (formats.isEmpty) return null;
+      return MediaInspectionResult(
+        title: title.isNotEmpty ? title : 'youtube_$videoId',
+        formats: formats,
       );
     } catch (_) {
       return null;
@@ -1090,10 +1176,6 @@ class MediaService {
 
     final bestUrl = hdUrl ?? extractedUrl;
     if (bestUrl == null || !bestUrl.startsWith('http')) {
-      if (Platform.isAndroid) {
-        final wvRes = await _extractViaAndroidWebView(url, 'social_video');
-        if (wvRes != null) return wvRes;
-      }
       throw Exception(
         'Could not extract direct stream (private video or login required).',
       );

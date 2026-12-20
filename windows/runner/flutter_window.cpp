@@ -114,6 +114,17 @@ bool FlutterWindow::OnCreate() {
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
+    if (is_popup_) {
+      HWND h = GetHandle();
+      int sw = GetSystemMetrics(SM_CXSCREEN);
+      int sh = GetSystemMetrics(SM_CYSCREEN);
+      ShowWindow(h, SW_RESTORE);
+      SetWindowPos(h, HWND_TOPMOST, (sw - 560) / 2, (sh - 520) / 2, 560, 520,
+                   SWP_SHOWWINDOW);
+      SetWindowPos(h, HWND_NOTOPMOST, (sw - 560) / 2, (sh - 520) / 2, 560, 520,
+                   SWP_SHOWWINDOW);
+      SetForegroundWindow(h);
+    }
   });
 
   // Add System Tray icon so closing (X) minimizes to tray (main window only).

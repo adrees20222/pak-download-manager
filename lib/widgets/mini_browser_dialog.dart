@@ -7,14 +7,23 @@ import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 /// video, audio, archive, and document links without a heavy WebView.
 class MiniBrowserDialog extends StatefulWidget {
   final DownloadController controller;
+  final String? initialUrl;
 
-  const MiniBrowserDialog({super.key, required this.controller});
+  const MiniBrowserDialog({
+    super.key,
+    required this.controller,
+    this.initialUrl,
+  });
 
   static Future<void> show(
-      BuildContext context, DownloadController controller) {
+    BuildContext context,
+    DownloadController controller, {
+    String? initialUrl,
+  }) {
     return showDialog<void>(
       context: context,
-      builder: (_) => MiniBrowserDialog(controller: controller),
+      builder: (_) =>
+          MiniBrowserDialog(controller: controller, initialUrl: initialUrl),
     );
   }
 
@@ -23,7 +32,7 @@ class MiniBrowserDialog extends StatefulWidget {
 }
 
 class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
-  final _urlCtrl = TextEditingController();
+  late final _urlCtrl = TextEditingController(text: widget.initialUrl ?? '');
   List<String> _links = const [];
   bool _loading = false;
   String _status = '';

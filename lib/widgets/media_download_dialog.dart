@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
+import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
 
 class MediaDownloadDialog extends StatefulWidget {
   final DownloadController controller;
@@ -201,6 +202,20 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
                 Text(
                   _error!,
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    final u = _urlCtrl.text.trim();
+                    Navigator.of(context).pop();
+                    MiniBrowserDialog.show(
+                      context,
+                      widget.controller,
+                      initialUrl: u.isNotEmpty ? u : null,
+                    );
+                  },
+                  icon: const Icon(Icons.public),
+                  label: const Text('Open in Built-in Browser'),
                 ),
               ],
               if (res != null) ...[
