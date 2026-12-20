@@ -119,6 +119,19 @@ class MainActivity : FlutterActivity() {
                         }.start()
                     }
                 }
+                "muxAudioOnly" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val audioPath = args?.get("audioPath") as? String
+                    val outPath = args?.get("outPath") as? String
+                    if (audioPath.isNullOrBlank() || outPath.isNullOrBlank()) {
+                        result.success(false)
+                    } else {
+                        Thread {
+                            val ok = muxAudioTrack(audioPath, outPath)
+                            runOnUiThread { result.success(ok) }
+                        }.start()
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -160,13 +173,22 @@ class MainActivity : FlutterActivity() {
             val info = MediaCodec.BufferInfo()
 
             fun copyTrack(ext: MediaExtractor, outTrack: Int) {
+                var lastPts = -1L
                 while (true) {
                     val size = ext.readSampleData(buf, 0)
                     if (size < 0) break
+                    var pts = ext.sampleTime
+                    if (pts < 0L) pts = if (lastPts < 0L) 0L else lastPts + 1L
+                    if (pts <= lastPts) pts = lastPts + 1L
+                    lastPts = pts
                     info.offset = 0
                     info.size = size
-                    info.presentationTimeUs = ext.sampleTime
-                    info.flags = ext.sampleFlags
+                    info.presentationTimeUs = pts
+                    info.flags = if ((ext.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                        0
+                    }
                     muxer.writeSampleData(outTrack, buf, info)
                     ext.advance()
                 }
@@ -181,6 +203,54 @@ class MainActivity : FlutterActivity() {
         } finally {
             try { muxer?.release() } catch (_: Exception) {}
             try { vExt.release() } catch (_: Exception) {}
+            try { aExt.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun muxAudioTrack(audioPath: String, outPath: String): Boolean {
+        val aExt = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        return try {
+            aExt.setDataSource(audioPath)
+            muxer = MediaMuxer(outPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var aTrack = -1
+            for (i in 0 until aExt.trackCount) {
+                val fmt = aExt.getTrackFormat(i)
+                if ((fmt.getString(android.media.MediaFormat.KEY_MIME) ?: "").startsWith("audio/")) {
+                    aExt.selectTrack(i)
+                    aTrack = muxer.addTrack(fmt)
+                    break
+                }
+            }
+            if (aTrack < 0) return false
+            muxer.start()
+            val buf = ByteBuffer.allocate(512 * 1024)
+            val info = MediaCodec.BufferInfo()
+            var lastPts = -1L
+            while (true) {
+                val size = aExt.readSampleData(buf, 0)
+                if (size < 0) break
+                var pts = aExt.sampleTime
+                if (pts < 0L) pts = if (lastPts < 0L) 0L else lastPts + 1L
+                if (pts <= lastPts) pts = lastPts + 1L
+                lastPts = pts
+                info.offset = 0
+                info.size = size
+                info.presentationTimeUs = pts
+                info.flags = if ((aExt.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else {
+                    0
+                }
+                muxer.writeSampleData(aTrack, buf, info)
+                aExt.advance()
+            }
+            muxer.stop()
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { muxer?.release() } catch (_: Exception) {}
             try { aExt.release() } catch (_: Exception) {}
         }
     }

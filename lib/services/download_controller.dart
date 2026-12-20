@@ -644,11 +644,284 @@ class DownloadController extends ChangeNotifier {
     _saveState();
   }
 
+  /// Strips a leading ID3v2 tag (if present) from an HLS AAC audio segment
+  /// so concatenated segments form a pure, contiguous ADTS `.aac` stream.
+  static Uint8List stripId3v2Prefix(Uint8List bytes) {
+    if (bytes.length >= 10 &&
+        bytes[0] == 0x49 && // 'I'
+        bytes[1] == 0x44 && // 'D'
+        bytes[2] == 0x33) { // '3'
+      final tagSize = ((bytes[6] & 0x7F) << 21) |
+          ((bytes[7] & 0x7F) << 14) |
+          ((bytes[8] & 0x7F) << 7) |
+          (bytes[9] & 0x7F);
+      final hasFooter = (bytes[5] & 0x10) != 0;
+      final totalHeader = 10 + tagSize + (hasFooter ? 10 : 0);
+      if (totalHeader > 0 && totalHeader < bytes.length) {
+        return Uint8List.sublistView(bytes, totalHeader);
+      }
+    }
+    return bytes;
+  }
+
+  /// Downloads a URL to [outFile] using HTTP `Range` requests so YouTube
+  /// `googlevideo.com` CDN endpoints never return HTTP 403 on plain GETs.
+  Future<int> _downloadRangeToFile(
+    String url,
+    File outFile,
+    Map<String, String> baseHeaders,
+  ) async {
+    final client = http.Client();
+    IOSink? sink;
+    try {
+      int? total;
+      try {
+        final probeReq = http.Request('GET', Uri.parse(url))
+          ..headers.addAll(baseHeaders)
+          ..headers['Range'] = 'bytes=0-0';
+        final probeRes =
+            await client.send(probeReq).timeout(const Duration(seconds: 10));
+        await probeRes.stream.drain<void>();
+        if (probeRes.statusCode == 206) {
+          final cr = probeRes.headers['content-range'] ?? '';
+          final slash = cr.lastIndexOf('/');
+          if (slash >= 0) {
+            total = int.tryParse(cr.substring(slash + 1).trim());
+          }
+        }
+      } catch (_) {}
+
+      sink = outFile.openWrite();
+      var written = 0;
+
+      if (total != null && total > 0) {
+        const chunkSize = 512 * 1024;
+        var offset = 0;
+        while (offset < total) {
+          final end = (offset + chunkSize - 1).clamp(offset, total - 1);
+          final req = http.Request('GET', Uri.parse(url))
+            ..headers.addAll(baseHeaders)
+            ..headers['Range'] = 'bytes=$offset-$end';
+          final res =
+              await client.send(req).timeout(const Duration(seconds: 20));
+          if (res.statusCode != 206 && res.statusCode != 200) {
+            throw HttpException('Audio HTTP ${res.statusCode}');
+          }
+          await for (final chunk in res.stream) {
+            sink.add(chunk);
+            written += chunk.length;
+          }
+          offset = end + 1;
+        }
+      } else {
+        final req = http.Request('GET', Uri.parse(url))
+          ..headers.addAll(baseHeaders)
+          ..headers['Range'] = 'bytes=0-';
+        var res = await client.send(req).timeout(const Duration(seconds: 20));
+        if (res.statusCode == 416 ||
+            (res.statusCode >= 400 && !url.contains('googlevideo.com'))) {
+          await res.stream.drain<void>();
+          final plain = http.Request('GET', Uri.parse(url))
+            ..headers.addAll(baseHeaders);
+          res = await client.send(plain).timeout(const Duration(seconds: 20));
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          throw HttpException('Audio HTTP ${res.statusCode}');
+        }
+        await for (final chunk in res.stream) {
+          sink.add(chunk);
+          written += chunk.length;
+        }
+      }
+
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      return written;
+    } finally {
+      await sink?.close();
+      client.close();
+    }
+  }
+
+  /// Downloads an HLS `.m3u8` VOD segment playlist in 4-way parallel batches.
+  Future<int> _downloadHlsStreamToFile(
+    DownloadItem item,
+    String playlistUrl,
+    File outFile,
+    Map<String, String> baseHeaders, {
+    bool stripId3 = false,
+    bool reportProgress = true,
+  }) async {
+    final baseUri = Uri.parse(playlistUrl);
+    final plResp = await http
+        .get(baseUri, headers: baseHeaders)
+        .timeout(const Duration(seconds: 15));
+    if (plResp.statusCode != 200) {
+      throw HttpException('HLS playlist HTTP ${plResp.statusCode}');
+    }
+
+    final segUrls = <Uri>[];
+    for (final raw in utf8.decode(plResp.bodyBytes, allowMalformed: true)
+        .split(RegExp(r'\r?\n'))) {
+      final line = raw.trim();
+      if (line.isEmpty || line.startsWith('#')) continue;
+      segUrls.add(baseUri.resolve(line));
+    }
+    if (segUrls.isEmpty) {
+      throw Exception('HLS playlist contained no media segments.');
+    }
+
+    final sink = outFile.openWrite();
+    var written = 0;
+    var lastBytes = item.downloadedBytes;
+    var lastTick = DateTime.now();
+    try {
+      const batchSize = 4;
+      if (reportProgress) {
+        item.activeConnections = segUrls.length >= batchSize ? batchSize : 1;
+      }
+      for (var i = 0; i < segUrls.length; i += batchSize) {
+        if (_dartCancelFlags[item.uiId] == true) break;
+        final end = (i + batchSize).clamp(0, segUrls.length);
+        final slice = segUrls.sublist(i, end);
+        final results = await Future.wait(slice.map((segUri) async {
+          final r = await http
+              .get(segUri, headers: baseHeaders)
+              .timeout(const Duration(seconds: 25));
+          if (r.statusCode < 200 || r.statusCode >= 300) {
+            throw HttpException('HLS segment HTTP ${r.statusCode}');
+          }
+          return stripId3 ? stripId3v2Prefix(r.bodyBytes) : r.bodyBytes;
+        }));
+        for (final bytes in results) {
+          sink.add(bytes);
+          written += bytes.length;
+          if (reportProgress) {
+            item.downloadedBytes += bytes.length;
+          }
+        }
+        if (reportProgress) {
+          final doneSegs = end;
+          final estTotal =
+              ((item.downloadedBytes * segUrls.length) / doneSegs).round();
+          if (item.totalBytes == null || estTotal > item.totalBytes!) {
+            item.totalBytes = estTotal;
+          }
+          final now = DateTime.now();
+          final ms = now.difference(lastTick).inMilliseconds;
+          if (ms >= 250 || doneSegs == segUrls.length) {
+            if (ms > 0) {
+              item.speedBps =
+                  (((item.downloadedBytes - lastBytes) * 1000) / ms).round();
+            }
+            lastBytes = item.downloadedBytes;
+            lastTick = now;
+            final perBar = (segUrls.length / batchSize).ceil().clamp(1, 999999);
+            item.segments = List.generate(batchSize, (b) {
+              final s = b * perBar;
+              final e = ((b + 1) * perBar).clamp(s, segUrls.length);
+              final p = doneSegs.clamp(s, e);
+              return SegmentInfo(id: b, start: s, pos: p, end: e);
+            });
+            notifyListeners();
+          }
+        }
+      }
+      await sink.flush();
+      await sink.close();
+      return written;
+    } catch (_) {
+      await sink.close();
+      rethrow;
+    }
+  }
+
+  Future<bool> _muxVideoAndAudioFiles(
+    String videoPath,
+    String audioPath,
+    String muxedPath,
+  ) async {
+    if (Platform.isAndroid) {
+      const ch = MethodChannel('com.pakdm/share');
+      return await ch.invokeMethod<bool>('muxAudioVideo', {
+            'videoPath': videoPath,
+            'audioPath': audioPath,
+            'outPath': muxedPath,
+          }) ??
+          false;
+    }
+    var tools = await MediaService.detectTools();
+    if (!tools.hasFfmpeg && Platform.isWindows) {
+      await MediaService.installFfmpeg();
+      tools = await MediaService.detectTools();
+    }
+    final ffmpeg = tools.ffmpegPath;
+    if (ffmpeg == null) return false;
+    final proc = await Process.run(ffmpeg, [
+      '-y',
+      '-i',
+      videoPath,
+      '-i',
+      audioPath,
+      '-c',
+      'copy',
+      '-map',
+      '0:v:0',
+      '-map',
+      '1:a:0',
+      '-movflags',
+      '+faststart',
+      muxedPath,
+    ]);
+    return proc.exitCode == 0;
+  }
+
+  Future<String> _moveFileToDestination(
+    File sourceFile,
+    Directory dir,
+    String preferredName,
+  ) async {
+    var finalName = preferredName;
+    var finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
+    final target = File(finalOutPath);
+    if (await target.exists()) {
+      if (duplicateRule == 'overwrite' && !Platform.isAndroid) {
+        try {
+          await target.delete();
+        } catch (_) {
+          finalName = resolveUniqueFilename(dir.path, finalName);
+          finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
+        }
+      } else {
+        finalName = resolveUniqueFilename(dir.path, finalName);
+        finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
+      }
+    }
+    try {
+      await sourceFile.rename(finalOutPath);
+    } catch (_) {
+      try {
+        await sourceFile.copy(finalOutPath);
+        if (await sourceFile.exists()) await sourceFile.delete();
+      } catch (_) {
+        finalName = resolveUniqueFilename(dir.path, finalName);
+        finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
+        await sourceFile.copy(finalOutPath);
+        try {
+          if (await sourceFile.exists()) await sourceFile.delete();
+        } catch (_) {}
+      }
+    }
+    return finalOutPath;
+  }
+
   Future<void> _startDartDownloadUrl(DownloadItem item, String directUrl) async {
     _dartCancelFlags[item.uiId] = false;
     final client = http.Client();
     IOSink? sink;
     RandomAccessFile? raf;
+    final tempCleanup = <File>[];
     try {
       final ua = item.userAgent ??
           'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36';
@@ -662,9 +935,108 @@ class DownloadController extends ChangeNotifier {
 
       final dir = Directory(item.saveDir);
       await dir.create(recursive: true);
-      final partFile = File(
-        '${dir.path}${Platform.pathSeparator}${item.filename}.pak.${item.uiId}.part',
-      );
+      final tmpDir = await getTemporaryDirectory();
+
+      // --- Path 1: Pure-Dart 4-connection HLS (.m3u8) downloader (Android YouTube 403-proof!) ---
+      if (directUrl.toLowerCase().contains('.m3u8')) {
+        final hasAudio = item.audioUrl != null && item.audioUrl!.isNotEmpty;
+        final isAudioOnly =
+            !hasAudio && item.category == DownloadCategory.music;
+        final primaryTmp = File(
+          '${tmpDir.path}${Platform.pathSeparator}pak_hls_${item.uiId}.${isAudioOnly ? 'aac' : 'ts'}',
+        );
+        tempCleanup.add(primaryTmp);
+
+        await _downloadHlsStreamToFile(
+          item,
+          directUrl,
+          primaryTmp,
+          baseHeaders,
+          stripId3: isAudioOnly,
+          reportProgress: true,
+        );
+        if (_dartCancelFlags[item.uiId] == true) {
+          item.status = DownloadItemStatus.paused;
+          item.speedBps = 0;
+          item.activeConnections = 0;
+          notifyListeners();
+          _saveState();
+          return;
+        }
+
+        File readyFile = primaryTmp;
+        if (hasAudio) {
+          final audioTmp = File(
+            '${tmpDir.path}${Platform.pathSeparator}pak_hls_aud_${item.uiId}.aac',
+          );
+          final muxedTmp = File(
+            '${tmpDir.path}${Platform.pathSeparator}pak_hls_mux_${item.uiId}.mp4',
+          );
+          tempCleanup.addAll([audioTmp, muxedTmp]);
+          if (item.audioUrl!.toLowerCase().contains('.m3u8')) {
+            await _downloadHlsStreamToFile(
+              item,
+              item.audioUrl!,
+              audioTmp,
+              baseHeaders,
+              stripId3: true,
+              reportProgress: false,
+            );
+          } else {
+            await _downloadRangeToFile(item.audioUrl!, audioTmp, baseHeaders);
+          }
+          final muxOk = await _muxVideoAndAudioFiles(
+            primaryTmp.path,
+            audioTmp.path,
+            muxedTmp.path,
+          );
+          if (!muxOk || !await muxedTmp.exists()) {
+            throw Exception('Failed to merge video and audio tracks.');
+          }
+          readyFile = muxedTmp;
+        } else if (isAudioOnly && Platform.isAndroid) {
+          final m4aTmp = File(
+            '${tmpDir.path}${Platform.pathSeparator}pak_hls_aud_${item.uiId}.m4a',
+          );
+          tempCleanup.add(m4aTmp);
+          const ch = MethodChannel('com.pakdm/share');
+          final remuxOk = await ch.invokeMethod<bool>('muxAudioOnly', {
+                'audioPath': primaryTmp.path,
+                'outPath': m4aTmp.path,
+              }) ??
+              false;
+          if (remuxOk && await m4aTmp.exists()) {
+            readyFile = m4aTmp;
+          }
+        }
+
+        final finalOutPath =
+            await _moveFileToDestination(readyFile, dir, item.filename);
+        final finalLen = await File(finalOutPath).length();
+        item.filename = finalOutPath.split(Platform.pathSeparator).last;
+        item.finalPath = finalOutPath;
+        item.totalBytes = finalLen;
+        item.downloadedBytes = finalLen;
+        item.audioUrl = null;
+        item.status = DownloadItemStatus.completed;
+        item.speedBps = 0;
+        item.activeConnections = 0;
+        _notifyAndroidGallery(finalOutPath);
+        notifyListeners();
+        _saveState();
+        return;
+      }
+
+      // --- Path 2: Direct HTTP / 4-connection parallel Range downloader ---
+      final needsMux = item.audioUrl != null && item.audioUrl!.isNotEmpty;
+      final partFile = needsMux
+          ? File(
+              '${tmpDir.path}${Platform.pathSeparator}pak_vid_${item.uiId}.mp4',
+            )
+          : File(
+              '${dir.path}${Platform.pathSeparator}${item.filename}.pak.${item.uiId}.part',
+            );
+      if (needsMux) tempCleanup.add(partFile);
 
       // Probe Range support with a 1-byte request to enable 4-connection acceleration on Android.
       int? probedTotal;
@@ -785,8 +1157,15 @@ class DownloadController extends ChangeNotifier {
           return;
         }
       } else {
+        // Always include Range header when supported or targeting googlevideo.com
+        // (YouTube VISIONOS CDN returns HTTP 403 on plain GETs without Range!).
         final req = http.Request('GET', Uri.parse(directUrl))
           ..headers.addAll(baseHeaders);
+        if (supportsRange && probedTotal != null) {
+          req.headers['Range'] = 'bytes=0-${probedTotal - 1}';
+        } else if (directUrl.contains('googlevideo.com')) {
+          req.headers['Range'] = 'bytes=0-';
+        }
         final streamed = await client.send(req);
         if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
           throw HttpException('HTTP ${streamed.statusCode}');
@@ -831,46 +1210,44 @@ class DownloadController extends ChangeNotifier {
           'Downloaded media was empty (${item.downloadedBytes} B). Stream may be protected or expired.',
         );
       }
-      var finalName = item.filename;
-      var finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
-      final target = File(finalOutPath);
-      if (await target.exists()) {
-        if (duplicateRule == 'overwrite' && !Platform.isAndroid) {
-          try {
-            await target.delete();
-          } catch (_) {
-            finalName = resolveUniqueFilename(dir.path, finalName);
-            finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
-          }
-        } else {
-          finalName = resolveUniqueFilename(dir.path, finalName);
-          finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
+
+      File readyFile = partFile;
+      if (needsMux) {
+        final audioTmp = File(
+          '${tmpDir.path}${Platform.pathSeparator}pak_aud_${item.uiId}.m4a',
+        );
+        final muxedTmp = File(
+          '${tmpDir.path}${Platform.pathSeparator}pak_mux_${item.uiId}.mp4',
+        );
+        tempCleanup.addAll([audioTmp, muxedTmp]);
+        await _downloadRangeToFile(item.audioUrl!, audioTmp, baseHeaders);
+        final muxOk = await _muxVideoAndAudioFiles(
+          partFile.path,
+          audioTmp.path,
+          muxedTmp.path,
+        );
+        if (!muxOk || !await muxedTmp.exists()) {
+          throw Exception(
+            'Downloaded video but failed to merge audio track.',
+          );
         }
+        readyFile = muxedTmp;
       }
-      try {
-        await partFile.rename(finalOutPath);
-      } catch (_) {
-        // Fallback if another file appeared concurrently or Android FUSE rejected rename.
-        finalName = resolveUniqueFilename(dir.path, finalName);
-        finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
-        try {
-          await partFile.rename(finalOutPath);
-        } catch (_) {
-          await partFile.copy(finalOutPath);
-          try {
-            if (await partFile.exists()) await partFile.delete();
-          } catch (_) {}
-        }
-      }
-      item.filename = finalName;
+
+      final finalOutPath =
+          await _moveFileToDestination(readyFile, dir, item.filename);
+      final finalLen = await File(finalOutPath).length();
+      item.filename = finalOutPath.split(Platform.pathSeparator).last;
       item.finalPath = finalOutPath;
+      item.totalBytes = finalLen;
+      item.downloadedBytes = finalLen;
+      item.audioUrl = null;
       item.status = DownloadItemStatus.completed;
       item.speedBps = 0;
       item.activeConnections = 0;
       _notifyAndroidGallery(finalOutPath);
       notifyListeners();
       _saveState();
-      await _muxAudioIfNeeded(item);
     } catch (e) {
       item.status = DownloadItemStatus.failed;
       item.speedBps = 0;
@@ -882,6 +1259,11 @@ class DownloadController extends ChangeNotifier {
       await sink?.close();
       await raf?.close();
       client.close();
+      for (final f in tempCleanup) {
+        try {
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
       _dartCancelFlags.remove(item.uiId);
     }
   }
@@ -1265,8 +1647,6 @@ class DownloadController extends ChangeNotifier {
     _muxingIds.add(item.uiId);
     final audioFile = File('$videoPath.audio.m4a');
     final muxedFile = File('$videoPath.muxed.mp4');
-    final client = http.Client();
-    IOSink? sink;
     try {
       String? ffmpeg;
       if (!Platform.isAndroid) {
@@ -1279,25 +1659,15 @@ class DownloadController extends ChangeNotifier {
         if (ffmpeg == null) return;
       }
 
-      final req = http.Request('GET', Uri.parse(audioUrl));
-      req.headers['User-Agent'] = item.userAgent ??
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36';
-      if (item.referer != null && item.referer!.isNotEmpty) {
-        req.headers['Referer'] = item.referer!;
-      }
-      if (item.cookies != null && item.cookies!.isNotEmpty) {
-        req.headers['Cookie'] = item.cookies!;
-      }
-      final resp = await client.send(req);
-      if (resp.statusCode < 200 || resp.statusCode >= 300) return;
-
-      sink = audioFile.openWrite();
-      await for (final chunk in resp.stream) {
-        sink.add(chunk);
-      }
-      await sink.flush();
-      await sink.close();
-      sink = null;
+      final headers = <String, String>{
+        'User-Agent': item.userAgent ??
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36',
+        if (item.referer != null && item.referer!.isNotEmpty)
+          'Referer': item.referer!,
+        if (item.cookies != null && item.cookies!.isNotEmpty)
+          'Cookie': item.cookies!,
+      };
+      await _downloadRangeToFile(audioUrl, audioFile, headers);
 
       bool muxOk = false;
       if (Platform.isAndroid) {
@@ -1343,8 +1713,6 @@ class DownloadController extends ChangeNotifier {
     } catch (_) {
       // Keep downloaded file if muxing fails
     } finally {
-      await sink?.close();
-      client.close();
       if (await audioFile.exists()) {
         try {
           await audioFile.delete();

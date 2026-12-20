@@ -12,18 +12,18 @@ class WelcomeSetupDialog extends StatefulWidget {
     super.key,
     required this.defaultSaveDir,
     this.extensionConnected,
-    this.onFinished,
+    this.onDontShowAgain,
   });
 
   final String defaultSaveDir;
   final ValueListenable<bool>? extensionConnected;
-  final VoidCallback? onFinished;
+  final VoidCallback? onDontShowAgain;
 
   static Future<void> show(
     BuildContext context, {
     required String defaultSaveDir,
     ValueListenable<bool>? extensionConnected,
-    VoidCallback? onFinished,
+    VoidCallback? onDontShowAgain,
   }) {
     return showDialog<void>(
       context: context,
@@ -31,7 +31,7 @@ class WelcomeSetupDialog extends StatefulWidget {
       builder: (_) => WelcomeSetupDialog(
         defaultSaveDir: defaultSaveDir,
         extensionConnected: extensionConnected,
-        onFinished: onFinished,
+        onDontShowAgain: onDontShowAgain,
       ),
     );
   }
@@ -88,8 +88,12 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
     setState(() => _statusMsg = 'Copied extension folder path: $extDir');
   }
 
-  void _close() {
-    widget.onFinished?.call();
+  void _dismissForNow() {
+    Navigator.of(context).pop();
+  }
+
+  void _dontShowAgain() {
+    widget.onDontShowAgain?.call();
     Navigator.of(context).pop();
   }
 
@@ -342,9 +346,13 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
         ),
       ),
       actions: [
+        TextButton(
+          onPressed: _dismissForNow,
+          child: const Text('Dismiss'),
+        ),
         FilledButton(
-          onPressed: _close,
-          child: const Text('Get Started'),
+          onPressed: _dontShowAgain,
+          child: const Text("Don't Show Again"),
         ),
       ],
     );

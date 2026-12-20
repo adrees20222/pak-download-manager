@@ -1404,21 +1404,37 @@ class MediaService {
 
       final title =
           (j['videoDetails']?['title'] ?? 'youtube_$videoId').toString().trim();
+      final durationSec =
+          int.tryParse((j['videoDetails']?['lengthSeconds'] ?? '').toString()) ??
+              0;
       final sd = j['streamingData'] as Map<String, dynamic>?;
       if (sd == null) return null;
 
       final afmts = (sd['adaptiveFormats'] as List?) ?? const [];
       final mfmts = (sd['formats'] as List?) ?? const [];
+      final hlsManifestUrl = (sd['hlsManifestUrl'] ?? '').toString().trim();
 
+      // Prefer itag=140 (128kbps AAC-LC mp4a.40.2) and default/original audio track.
       MediaFormatOption? bestAudio;
       int? bestAudioSize;
+      int bestAudioScore = -1;
       for (final f in afmts.whereType<Map<String, dynamic>>()) {
         final mime = (f['mimeType'] ?? '').toString().toLowerCase();
         final u = (f['url'] ?? '').toString();
         if (!u.startsWith('http') || !mime.startsWith('audio/')) continue;
+        final itag = (f['itag'] as num?)?.toInt() ?? 0;
         final isM4a = mime.contains('mp4');
-        final size = int.tryParse((f['contentLength'] ?? '').toString());
-        if (bestAudio == null || isM4a) {
+        final isAacLc = mime.contains('mp4a.40.2') || itag == 140;
+        final track = f['audioTrack'];
+        final isDefault = track == null ||
+            (track is Map && track['audioIsDefault'] == true);
+        final bitrate = (f['bitrate'] as num?)?.toInt() ?? 0;
+        final score = (isAacLc ? 1000 : (isM4a ? 500 : 100)) +
+            (isDefault ? 200 : 0) +
+            (bitrate ~/ 1000).clamp(0, 199);
+        if (score > bestAudioScore) {
+          bestAudioScore = score;
+          final size = int.tryParse((f['contentLength'] ?? '').toString());
           bestAudioSize = size;
           final ext = isM4a ? 'm4a' : 'webm';
           final codec = _codecLabel(mime);
@@ -1431,7 +1447,6 @@ class MediaService {
             formatSelector: 'ba/b',
             userAgent: visionUa,
           );
-          if (isM4a) break;
         }
       }
 
@@ -1439,7 +1454,9 @@ class MediaService {
       final codecRankByHeight = <int, int>{}; // 3 = muxed, 2 = avc1 H.264, 1 = other mp4, 0 = webm
       for (final f in mfmts.whereType<Map<String, dynamic>>()) {
         final u = (f['url'] ?? '').toString();
-        final h = (f['height'] as num?)?.toInt() ?? 0;
+        final w = (f['width'] as num?)?.toInt() ?? 0;
+        final rawH = (f['height'] as num?)?.toInt() ?? 0;
+        final h = (w > 0 && rawH > 0 && rawH > w) ? w : rawH;
         if (!u.startsWith('http') || h <= 0) continue;
         final mime = (f['mimeType'] ?? '').toString();
         final codec = _codecLabel(mime);
@@ -1459,12 +1476,16 @@ class MediaService {
       for (final f in afmts.whereType<Map<String, dynamic>>()) {
         final mime = (f['mimeType'] ?? '').toString().toLowerCase();
         final u = (f['url'] ?? '').toString();
-        final h = (f['height'] as num?)?.toInt() ?? 0;
+        final w = (f['width'] as num?)?.toInt() ?? 0;
+        final rawH = (f['height'] as num?)?.toInt() ?? 0;
+        final h = (w > 0 && rawH > 0 && rawH > w) ? w : rawH;
         if (!u.startsWith('http') || !mime.startsWith('video/') || h < 360) {
           continue;
         }
         final isMp4 = mime.contains('mp4');
         final isAvc1 = mime.contains('avc1');
+        // On Android, MediaMuxer requires H.264 (avc1) for MP4 container muxing.
+        if (Platform.isAndroid && !isAvc1) continue;
         final rank = isAvc1 ? 2 : (isMp4 ? 1 : 0);
         final prevRank = codecRankByHeight[h] ?? -1;
         if (rank <= prevRank) continue;
@@ -1490,11 +1511,168 @@ class MediaService {
         for (final h in heights) byHeight[h]!,
         ?bestAudio,
       ];
+
+      // Probe the top direct stream with a 1-byte Range request (~80ms).
+      // Music/VEVO/PO-Token-gated videos return HTTP 403 on adaptiveFormats
+      // but return HTTP 200 on VISIONOS hlsManifestUrl with H.264 + AAC!
+      if (formats.isNotEmpty && hlsManifestUrl.startsWith('http')) {
+        bool directWorks = true;
+        final probeClient = http.Client();
+        try {
+          final probeReq = http.Request('GET', Uri.parse(formats.first.directUrl))
+            ..headers['User-Agent'] = visionUa
+            ..headers['Range'] = 'bytes=0-0';
+          final probeRes = await probeClient
+              .send(probeReq)
+              .timeout(const Duration(seconds: 4));
+          await probeRes.stream.drain<void>();
+          if (probeRes.statusCode == 403 || probeRes.statusCode >= 400) {
+            directWorks = false;
+          }
+        } catch (_) {
+          directWorks = false;
+        } finally {
+          probeClient.close();
+        }
+
+        if (!directWorks) {
+          final hlsRes = await _parseVisionOsHlsManifest(
+            hlsManifestUrl,
+            title: title.isNotEmpty ? title : 'youtube_$videoId',
+            durationSec: durationSec,
+            ua: visionUa,
+          );
+          if (hlsRes != null && hlsRes.formats.isNotEmpty) {
+            return hlsRes;
+          }
+        }
+      }
+
+      if (formats.isEmpty && hlsManifestUrl.startsWith('http')) {
+        return _parseVisionOsHlsManifest(
+          hlsManifestUrl,
+          title: title.isNotEmpty ? title : 'youtube_$videoId',
+          durationSec: durationSec,
+          ua: visionUa,
+        );
+      }
+
       if (formats.isEmpty) return null;
       return MediaInspectionResult(
         title: title.isNotEmpty ? title : 'youtube_$videoId',
         formats: formats,
       );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<MediaInspectionResult?> _parseVisionOsHlsManifest(
+    String manifestUrl, {
+    required String title,
+    required int durationSec,
+    required String ua,
+  }) async {
+    try {
+      final resp = await http
+          .get(Uri.parse(manifestUrl), headers: {'User-Agent': ua})
+          .timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200) return null;
+      final lines = _decodeUtf8(resp)
+          .split(RegExp(r'\r?\n'))
+          .map((l) => l.trim())
+          .where((l) => l.isNotEmpty)
+          .toList();
+
+      final audioByGroup = <String, String>{};
+      final audioSizeByGroup = <String, int?>{};
+      for (final line in lines) {
+        if (!line.startsWith('#EXT-X-MEDIA:') || !line.contains('TYPE=AUDIO')) {
+          continue;
+        }
+        final gid = RegExp(r'GROUP-ID="([^"]+)"').firstMatch(line)?.group(1);
+        final uri = RegExp(r'URI="([^"]+)"').firstMatch(line)?.group(1);
+        if (gid == null || uri == null || !uri.startsWith('http')) continue;
+        final isDefault = line.contains('DEFAULT=YES');
+        if (!audioByGroup.containsKey(gid) || isDefault) {
+          audioByGroup[gid] = uri;
+          final clen = RegExp(r'clen(?:%3D|=)(\d+)')
+              .firstMatch(uri)
+              ?.group(1);
+          audioSizeByGroup[gid] = clen != null ? int.tryParse(clen) : null;
+        }
+      }
+
+      final preferredAudioGroup = audioByGroup.containsKey('234')
+          ? '234'
+          : (audioByGroup.isNotEmpty ? audioByGroup.keys.first : null);
+      final preferredAudioUrl =
+          preferredAudioGroup != null ? audioByGroup[preferredAudioGroup] : null;
+      final preferredAudioSize = preferredAudioGroup != null
+          ? audioSizeByGroup[preferredAudioGroup]
+          : null;
+
+      final byHeight = <int, MediaFormatOption>{};
+      final scoreByHeight = <int, int>{};
+      for (var i = 0; i < lines.length - 1; i++) {
+        final line = lines[i];
+        if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+        final streamUrl = lines[i + 1];
+        if (!streamUrl.startsWith('http')) continue;
+
+        final codecs =
+            RegExp(r'CODECS="([^"]+)"').firstMatch(line)?.group(1) ?? '';
+        final isAvc1 = codecs.toLowerCase().contains('avc1');
+        if (!isAvc1) continue; // H.264 MPEG-TS works cleanly on Android MediaMuxer
+
+        final resM = RegExp(r'RESOLUTION=(\d+)x(\d+)').firstMatch(line);
+        if (resM == null) continue;
+        final w = int.tryParse(resM.group(1)!) ?? 0;
+        final rawH = int.tryParse(resM.group(2)!) ?? 0;
+        final h = (w > 0 && rawH > 0 && rawH > w) ? w : rawH;
+        if (h < 240) continue;
+
+        final audioGid =
+            RegExp(r'AUDIO="([^"]+)"').firstMatch(line)?.group(1);
+        final bw = int.tryParse(
+                RegExp(r'BANDWIDTH=(\d+)').firstMatch(line)?.group(1) ?? '') ??
+            0;
+        final isHighAudio = audioGid == '234';
+        final score = (isHighAudio ? 100 : 10) + (bw > 0 ? 1 : 0);
+        if (score <= (scoreByHeight[h] ?? -1)) continue;
+
+        final matchedAudio = (audioGid != null ? audioByGroup[audioGid] : null) ??
+            preferredAudioUrl;
+        final estBytes = (bw > 0 && durationSec > 0)
+            ? ((bw / 8) * durationSec).round()
+            : null;
+        byHeight[h] = MediaFormatOption(
+          label: '${h}p H.264 (MP4)',
+          extension: 'mp4',
+          sizeBytes: estBytes,
+          directUrl: streamUrl,
+          audioUrl: matchedAudio,
+          formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
+          userAgent: ua,
+        );
+        scoreByHeight[h] = score;
+      }
+
+      final heights = byHeight.keys.toList()..sort((a, b) => b.compareTo(a));
+      final formats = <MediaFormatOption>[
+        for (final h in heights) byHeight[h]!,
+        if (preferredAudioUrl != null)
+          MediaFormatOption(
+            label: 'Audio Only AAC (M4A)',
+            extension: 'm4a',
+            sizeBytes: preferredAudioSize,
+            directUrl: preferredAudioUrl,
+            formatSelector: 'ba/b',
+            userAgent: ua,
+          ),
+      ];
+      if (formats.isEmpty) return null;
+      return MediaInspectionResult(title: title, formats: formats);
     } catch (_) {
       return null;
     }

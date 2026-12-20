@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pak_download_manager/models/download_item.dart';
@@ -65,5 +66,19 @@ void main() {
       DownloadController.buildPakDmDir('C:${sep}Users${sep}Test${sep}Downloads${sep}PakDM'),
       'C:${sep}Users${sep}Test${sep}Downloads${sep}PakDM',
     );
+  });
+
+  test('DownloadController.stripId3v2Prefix removes ID3 header from HLS AAC', () {
+    // ID3v2 header (10 bytes) + 4 bytes payload tag + 4 bytes ADTS frame
+    final raw = Uint8List.fromList([
+      0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+      0x50, 0x52, 0x49, 0x56, // 4-byte ID3 body
+      0xFF, 0xF1, 0x50, 0x80, // ADTS AAC sync word
+    ]);
+    final stripped = DownloadController.stripId3v2Prefix(raw);
+    expect(stripped, Uint8List.fromList([0xFF, 0xF1, 0x50, 0x80]));
+
+    final plain = Uint8List.fromList([0xFF, 0xF1, 0x50, 0x80]);
+    expect(DownloadController.stripId3v2Prefix(plain), plain);
   });
 }

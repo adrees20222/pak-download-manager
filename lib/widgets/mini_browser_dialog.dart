@@ -1,16 +1,12 @@
-import 'dart:convert';
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/services/download_controller.dart';
-import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
-import 'package:webview_flutter/webview_flutter.dart';
 
-/// Lightweight VidMate-style Page Link Sniffer: scans any webpage for
-/// video, audio, archive, and document links without a heavy WebView.
+/// Lightweight pure-HTTP Page Link Sniffer: scans any webpage for direct
+/// video, audio, archive, and document links without bundling an embedded WebView.
 class MiniBrowserDialog extends StatefulWidget {
   final DownloadController controller;
   final String? initialUrl;
@@ -42,175 +38,6 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
   List<String> _links = const [];
   bool _loading = false;
   String _status = '';
-  WebViewController? _webCtrl;
-
-  @override
-  void initState() {
-    super.initState();
-    if (Platform.isAndroid) {
-      final ctrl = WebViewController()
-        ..setJavaScriptMode(JavaScriptMode.unrestricted)
-        ..setNavigationDelegate(
-          NavigationDelegate(
-            onPageStarted: (u) {
-              if (mounted) {
-                setState(() {
-                  _loading = true;
-                  _urlCtrl.text = u;
-                  _status = 'Loading page...';
-                });
-              }
-            },
-            onPageFinished: (u) {
-              _webCtrl?.runJavaScript('''
-                (function() {
-                  if (window.__pakHooked) return;
-                  window.__pakHooked = true;
-                  window.__pakBestVideoUrl = '';
-                  window.__pakSniffedUrl = '';
-                  function cleanRangeParams(u) {
-                    try {
-                      var parsed = new URL(u);
-                      parsed.searchParams.delete('bytestart');
-                      parsed.searchParams.delete('byteend');
-                      return parsed.toString();
-                    } catch(e) {
-                      return u;
-                    }
-                  }
-                  function checkUrl(u) {
-                    if (typeof u !== 'string' || u.indexOf('http') !== 0) return;
-                    var l = u.toLowerCase();
-                    if ((l.indexOf('.mp4') !== -1 || l.indexOf('fbcdn.net') !== -1 || l.indexOf('cdninstagram.com') !== -1) &&
-                        l.indexOf('.js') === -1 && l.indexOf('.css') === -1 && l.indexOf('.jpg') === -1 && l.indexOf('.webp') === -1 && l.indexOf('.png') === -1) {
-                      var cleaned = cleanRangeParams(u);
-                      if (l.indexOf('audio') === -1) {
-                        window.__pakSniffedUrl = cleaned;
-                      } else if (!window.__pakSniffedUrl) {
-                        window.__pakSniffedUrl = cleaned;
-                      }
-                    }
-                  }
-                  function scanJsonText(txt) {
-                    if (typeof txt !== 'string' || txt.indexOf('video_versions') === -1) return;
-                    var m = txt.match(/"video_versions"\\s*:\\s*\\[\\s*\\{[^\\}]*"url"\\s*:\\s*"(https:[^"]+)"/);
-                    if (m && m[1]) {
-                      window.__pakBestVideoUrl = m[1].replace(/\\\\\\//g, '/').replace(/\\\\u0026/g, '&');
-                    }
-                  }
-                  var origFetch = window.fetch;
-                  if (origFetch) {
-                    window.fetch = function(input) {
-                      try { checkUrl(typeof input === 'string' ? input : (input && input.url)); } catch(e) {}
-                      var p = origFetch.apply(this, arguments);
-                      try {
-                        p.then(function(res) {
-                          if (!res || !res.clone) return;
-                          var ct = (res.headers && res.headers.get('content-type')) || '';
-                          if (ct.indexOf('json') !== -1 || ct.indexOf('javascript') !== -1 || ct.indexOf('text') !== -1) {
-                            res.clone().text().then(scanJsonText).catch(function(){});
-                          }
-                        }).catch(function(){});
-                      } catch(e) {}
-                      return p;
-                    };
-                  }
-                  var origOpen = XMLHttpRequest.prototype.open;
-                  XMLHttpRequest.prototype.open = function(m, url) {
-                    try { checkUrl(url); } catch(e) {}
-                    try {
-                      this.addEventListener('load', function() {
-                        try {
-                          if (typeof this.responseText === 'string') {
-                            scanJsonText(this.responseText);
-                          }
-                        } catch(e) {}
-                      });
-                    } catch(e) {}
-                    return origOpen.apply(this, arguments);
-                  };
-                })();
-              ''').catchError((_) {});
-              if (mounted) {
-                setState(() {
-                  _loading = false;
-                  _status = 'Sign in if needed, play the video, then tap Capture Video.';
-                });
-              }
-            },
-          ),
-        );
-      final initial = widget.initialUrl?.trim() ?? '';
-      if (initial.startsWith('http')) {
-        ctrl.loadRequest(Uri.parse(initial));
-      }
-      _webCtrl = ctrl;
-    }
-  }
-
-  Future<void> _captureFromWebView() async {
-    final ctrl = _webCtrl;
-    if (ctrl == null) return;
-    try {
-      final raw = await ctrl.runJavaScriptReturningResult('''
-        (function() {
-          var src = window.__pakBestVideoUrl || '';
-          if (!src) {
-            var v = document.querySelector('video');
-            src = (v && (v.currentSrc || v.src)) || '';
-            if (src.indexOf('http') !== 0) src = '';
-          }
-          if (!src) {
-            var s = document.querySelector('video source');
-            if (s && s.src && s.src.indexOf('http') === 0) src = s.src;
-          }
-          if (!src && window.__pakSniffedUrl) {
-            src = window.__pakSniffedUrl;
-          }
-          if (!src) {
-            var m = document.querySelector('meta[property="og:video"]');
-            if (m && m.content) src = m.content;
-          }
-          return JSON.stringify({url: src, title: document.title || 'video'});
-        })();
-      ''');
-      var text = raw.toString();
-      if (text.startsWith('"') && text.endsWith('"')) {
-        text = jsonDecode(text).toString();
-      }
-      final parsed = jsonDecode(text);
-      final vidUrl = (parsed is Map ? parsed['url'] : '')?.toString() ?? '';
-      final rawTitle = (parsed is Map ? parsed['title'] : '')?.toString().trim() ?? '';
-      if (!vidUrl.startsWith('http')) {
-        if (mounted) {
-          setState(() => _status = 'No playing video found yet. Tap Play on the video first.');
-        }
-        return;
-      }
-      final cleanTitle = MediaService.sanitizeTitle(rawTitle);
-      final baseName = (cleanTitle.isEmpty ||
-              cleanTitle.toLowerCase() == 'video' ||
-              cleanTitle.toLowerCase() == 'instagram')
-          ? 'video_${DateTime.now().millisecondsSinceEpoch}'
-          : cleanTitle;
-      final safeName = '$baseName.mp4';
-      final uiId = widget.controller.addDownload(
-        url: vidUrl,
-        filename: safeName,
-        referer: _urlCtrl.text.trim(),
-      );
-      if (mounted && uiId > 0) {
-        Navigator.of(context).pop();
-        DownloadProgressDialog.show(
-          context,
-          controller: widget.controller,
-          uiId: uiId,
-        );
-      }
-    } catch (e) {
-      if (mounted) setState(() => _status = 'Capture failed: $e');
-    }
-  }
 
   static final _attrRegex = RegExp(
     r'''(?:href|src|data-src)\s*=\s*["']([^"']+)["']''',
@@ -220,6 +47,15 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
     'mp4', 'mkv', 'webm', 'm3u8', 'mp3', 'm4a', 'flac',
     'zip', 'rar', '7z', 'pdf', 'apk', 'exe', 'msi',
   };
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.initialUrl?.trim() ?? '';
+    if (initial.startsWith('http')) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _sniff());
+    }
+  }
 
   Future<void> _sniff() async {
     final raw = _urlCtrl.text.trim();
@@ -263,7 +99,7 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
         _loading = false;
         _links = found.toList();
         _status = found.isEmpty
-            ? 'No direct file links found. Try "Open in Media Downloader".'
+            ? 'No direct file links found. Try "Open in Media Downloader" or open the page in your browser.'
             : 'Found ${found.length} downloadable links.';
       });
     } catch (e) {
@@ -287,7 +123,7 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
       title: const Text('Page Link Sniffer'),
       content: SizedBox(
         width: 500,
-        height: 420,
+        height: 400,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -301,85 +137,104 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
                       isDense: true,
                       border: OutlineInputBorder(),
                     ),
+                    onSubmitted: (_) => _sniff(),
                   ),
                 ),
                 const SizedBox(width: 8),
                 FilledButton(
-                  onPressed: _loading
-                      ? null
-                      : () {
-                          if (_webCtrl != null) {
-                            var raw = _urlCtrl.text.trim();
-                            if (!raw.startsWith('http')) raw = 'https://$raw';
-                            _webCtrl!.loadRequest(Uri.parse(raw));
-                          } else {
-                            _sniff();
-                          }
-                        },
-                  child: Text(_webCtrl != null ? 'Go' : 'Scan'),
+                  onPressed: _loading ? null : _sniff,
+                  child: const Text('Scan'),
                 ),
               ],
             ),
             const SizedBox(height: 8),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
               children: [
-                Expanded(
-                  child: Text(
-                    _status,
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    final u = _urlCtrl.text.trim();
+                    Navigator.of(context).pop();
+                    MediaDownloadDialog.show(
+                      context,
+                      controller: widget.controller,
+                      initialUrl: u.isNotEmpty ? u : null,
+                    );
+                  },
+                  icon: const Icon(Icons.video_library_outlined, size: 16),
+                  label: const Text('Media Downloader'),
                 ),
-                if (_webCtrl != null)
-                  FilledButton.icon(
-                    onPressed: _captureFromWebView,
-                    icon: const Icon(Icons.download_rounded, size: 18),
-                    label: const Text('Capture Video'),
-                  )
-                else
-                  TextButton.icon(
-                    onPressed: _urlCtrl.text.trim().isEmpty
-                        ? null
-                        : () {
-                            final u = _urlCtrl.text.trim();
-                            Navigator.of(context).pop();
-                            MediaDownloadDialog.show(
-                              context,
-                              controller: widget.controller,
-                              initialUrl: u,
-                            );
-                          },
-                    icon: const Icon(Icons.video_library_outlined, size: 18),
-                    label: const Text('Media Extractor'),
-                  ),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    final u = _urlCtrl.text.trim();
+                    if (u.startsWith('http')) {
+                      DeveloperAboutDialog.openUrl(context, u);
+                    }
+                  },
+                  icon: const Icon(Icons.open_in_browser_rounded, size: 16),
+                  label: const Text('Open in Browser'),
+                ),
               ],
             ),
-            const SizedBox(height: 6),
+            if (_loading) ...[
+              const SizedBox(height: 10),
+              const LinearProgressIndicator(),
+            ],
+            if (_status.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                _status,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+            const SizedBox(height: 8),
             Expanded(
-              child: _webCtrl != null
-                  ? ClipRRect(
-                      borderRadius: BorderRadius.circular(8),
-                      child: WebViewWidget(controller: _webCtrl!),
+              child: _links.isEmpty
+                  ? const Center(
+                      child: Text(
+                        'Paste any webpage URL and tap Scan to list downloadable media & files.',
+                        textAlign: TextAlign.center,
+                      ),
                     )
-                  : ListView.builder(
-                itemCount: _links.length,
-                itemBuilder: (_, i) {
-                  final link = _links[i];
-                  return ListTile(
-                    dense: true,
-                    title: Text(link, maxLines: 1, overflow: TextOverflow.ellipsis),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.download_rounded),
-                      onPressed: () {
-                        widget.controller.addDownload(url: link);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Added to download queue.')),
+                  : ListView.separated(
+                      itemCount: _links.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      itemBuilder: (_, idx) {
+                        final link = _links[idx];
+                        return ListTile(
+                          dense: true,
+                          title: Text(
+                            link.split('/').last.split('?').first,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            link,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: IconButton(
+                            icon: const Icon(Icons.download_rounded),
+                            tooltip: 'Download',
+                            onPressed: () {
+                              final uiId = widget.controller.addDownload(
+                                url: link,
+                                referer: _urlCtrl.text.trim(),
+                              );
+                              if (uiId > 0 && mounted) {
+                                Navigator.of(context).pop();
+                                DownloadProgressDialog.show(
+                                  context,
+                                  controller: widget.controller,
+                                  uiId: uiId,
+                                );
+                              }
+                            },
+                          ),
                         );
                       },
                     ),
-                  );
-                },
-              ),
             ),
           ],
         ),

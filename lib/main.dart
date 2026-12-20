@@ -55,11 +55,14 @@ Future<void> main(List<String> args) async {
       }
     } catch (_) {}
   }
-  runApp(const PakDownloadManagerApp());
+  final startMinimized = args.contains('--minimized');
+  runApp(PakDownloadManagerApp(startMinimized: startMinimized));
 }
 
 class PakDownloadManagerApp extends StatelessWidget {
-  const PakDownloadManagerApp({super.key});
+  const PakDownloadManagerApp({super.key, this.startMinimized = false});
+
+  final bool startMinimized;
 
   @override
   Widget build(BuildContext context) {
@@ -76,13 +79,15 @@ class PakDownloadManagerApp extends StatelessWidget {
         useMaterial3: true,
         brightness: Brightness.dark,
       ),
-      home: const HomeScreen(),
+      home: HomeScreen(startMinimized: startMinimized),
     );
   }
 }
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({super.key, this.startMinimized = false});
+
+  final bool startMinimized;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -142,16 +147,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _initControllerAndWelcome() async {
     await _controller.init();
     if (!mounted ||
+        widget.startMinimized ||
         _controller.welcomeShown ||
         Platform.environment.containsKey('FLUTTER_TEST')) {
       return;
-    }
-    if (Platform.isWindows) {
-      try {
-        final hidden =
-            await _windowChannel.invokeMethod<bool>('isHidden') ?? false;
-        if (hidden) return;
-      } catch (_) {}
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _controller.welcomeShown) return;
@@ -164,7 +163,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       context,
       defaultSaveDir: _controller.defaultSaveDir,
       extensionConnected: _extensionConnected,
-      onFinished: _controller.markWelcomeShown,
+      onDontShowAgain: _controller.markWelcomeShown,
     );
   }
 
