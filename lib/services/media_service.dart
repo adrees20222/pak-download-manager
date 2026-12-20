@@ -1414,6 +1414,21 @@ class MediaService {
       final mfmts = (sd['formats'] as List?) ?? const [];
       final hlsManifestUrl = (sd['hlsManifestUrl'] ?? '').toString().trim();
 
+      // On Android, YouTube GVS allows Range bytes=0-0 (HTTP 206) on adaptiveFormats
+      // but blocks bytes past ~4 MB with HTTP 403. VISIONOS HLS (H.264 MPEG-TS +
+      // 128kbps AAC) returns HTTP 200 on every segment (first, mid, last) with zero 403!
+      if (Platform.isAndroid && hlsManifestUrl.startsWith('http')) {
+        final hlsRes = await _parseVisionOsHlsManifest(
+          hlsManifestUrl,
+          title: title.isNotEmpty ? title : 'youtube_$videoId',
+          durationSec: durationSec,
+          ua: visionUa,
+        );
+        if (hlsRes != null && hlsRes.formats.isNotEmpty) {
+          return hlsRes;
+        }
+      }
+
       // Prefer itag=140 (128kbps AAC-LC mp4a.40.2) and default/original audio track.
       MediaFormatOption? bestAudio;
       int? bestAudioSize;

@@ -746,6 +746,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 icon: const Icon(Icons.video_library_outlined),
               ),
               IconButton(
+                tooltip: Platform.isAndroid
+                    ? 'Quick Start Guide'
+                    : 'Start Guide & Browser Extension Setup',
+                onPressed: _openWelcomeGuide,
+                icon: Icon(
+                  Platform.isAndroid
+                      ? Icons.help_outline_rounded
+                      : Icons.extension_rounded,
+                ),
+              ),
+              IconButton(
                 tooltip: 'Check for updates',
                 onPressed: _checkingUpdate ? null : _checkUpdatesManually,
                 icon: _checkingUpdate

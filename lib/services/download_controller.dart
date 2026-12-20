@@ -323,7 +323,7 @@ class DownloadController extends ChangeNotifier {
           }
         }
         proMode = raw['proMode'] as bool? ?? true;
-        welcomeShown = raw['welcomeShown'] as bool? ?? false;
+        welcomeShown = raw['welcomeDismissedV2'] as bool? ?? false;
         customSaveDirSet = raw['customSaveDirSet'] as bool? ?? false;
         defaultMaxConnections =
             (raw['defaultMaxConnections'] as num?)?.toInt() ?? 8;
@@ -378,7 +378,7 @@ class DownloadController extends ChangeNotifier {
       final tmp = File('${file.path}.tmp');
       final payload = jsonEncode({
         'proMode': proMode,
-        'welcomeShown': welcomeShown,
+        'welcomeDismissedV2': welcomeShown,
         'customSaveDirSet': customSaveDirSet,
         'duplicateRule': duplicateRule,
         'defaultMaxConnections': defaultMaxConnections,
