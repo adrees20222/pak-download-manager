@@ -62,6 +62,33 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
               }
             },
             onPageFinished: (u) {
+              _webCtrl?.runJavaScript('''
+                (function() {
+                  if (window.__pakHooked) return;
+                  window.__pakHooked = true;
+                  window.__pakSniffedUrl = '';
+                  function checkUrl(u) {
+                    if (typeof u !== 'string' || u.indexOf('http') !== 0) return;
+                    var l = u.toLowerCase();
+                    if ((l.indexOf('.mp4') !== -1 || l.indexOf('fbcdn.net') !== -1 || l.indexOf('cdninstagram.com') !== -1) &&
+                        l.indexOf('.js') === -1 && l.indexOf('.css') === -1 && l.indexOf('.jpg') === -1 && l.indexOf('.webp') === -1) {
+                      window.__pakSniffedUrl = u;
+                    }
+                  }
+                  var origFetch = window.fetch;
+                  if (origFetch) {
+                    window.fetch = function(input) {
+                      try { checkUrl(typeof input === 'string' ? input : (input && input.url)); } catch(e) {}
+                      return origFetch.apply(this, arguments);
+                    };
+                  }
+                  var origOpen = XMLHttpRequest.prototype.open;
+                  XMLHttpRequest.prototype.open = function(m, url) {
+                    try { checkUrl(url); } catch(e) {}
+                    return origOpen.apply(this, arguments);
+                  };
+                })();
+              ''').catchError((_) {});
               if (mounted) {
                 setState(() {
                   _loading = false;
@@ -87,9 +114,13 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
         (function() {
           var v = document.querySelector('video');
           var src = (v && (v.currentSrc || v.src)) || '';
+          if (src.indexOf('http') !== 0) src = '';
           if (!src) {
             var s = document.querySelector('video source');
-            if (s && s.src) src = s.src;
+            if (s && s.src && s.src.indexOf('http') === 0) src = s.src;
+          }
+          if (!src && window.__pakSniffedUrl) {
+            src = window.__pakSniffedUrl;
           }
           if (!src) {
             var m = document.querySelector('meta[property="og:video"]');

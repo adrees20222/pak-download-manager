@@ -180,6 +180,8 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
               .toList(),
         }));
       } else {
+        final fmtUa = _selectedFormat?.userAgent;
+        final useFmtHeaders = fmtUa != null && fmtUa.isNotEmpty;
         req.write(jsonEncode({
           'confirmed': true,
           'kind': _kind == 'torrent' ? 'torrent' : 'download',
@@ -188,9 +190,16 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           'audioUrl': _selectedFormat?.audioUrl,
           'sourcePageUrl': _kind == 'media' ? _urlCtrl.text.trim() : null,
           'ytDlpFormat': _selectedFormat?.formatSelector,
-          'userAgent': (widget.payload['ua'] ?? widget.payload['userAgent'])?.toString(),
-          'referer': widget.payload['referer']?.toString(),
-          'cookies': widget.payload['cookies']?.toString(),
+          'userAgent': useFmtHeaders
+              ? fmtUa
+              : (widget.payload['ua'] ?? widget.payload['userAgent'])
+                  ?.toString(),
+          'referer': useFmtHeaders
+              ? _selectedFormat?.referer
+              : widget.payload['referer']?.toString(),
+          'cookies': useFmtHeaders
+              ? _selectedFormat?.cookies
+              : widget.payload['cookies']?.toString(),
         }));
       }
       final resp = await req.close();

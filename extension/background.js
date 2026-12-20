@@ -1,11 +1,50 @@
 const HOST_NAME = "com.pakdm.host";
 
-const CAPTURE_EXTS = new Set([
+const DEFAULT_CAPTURE_EXTS = [
   "zip", "rar", "7z", "tar", "gz", "xz", "bz2",
   "exe", "msi", "apk", "dmg", "deb", "appimage", "iso",
   "mp4", "mkv", "webm", "avi", "mov", "mp3", "flac", "aac", "m4a",
   "pdf", "docx", "xlsx", "pptx", "epub"
-]);
+];
+let CAPTURE_EXTS = new Set(DEFAULT_CAPTURE_EXTS);
+let EXCLUDE_PATTERNS = [
+  "*gstatic.com/*/sounds/*",
+  "*doubleclick.net/*",
+  "*google-analytics.com/*"
+];
+
+function wildcardToRegex(pat) {
+  const esc = pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp("^" + esc + "$", "i");
+}
+
+function isExcludedUrl(url) {
+  if (!url) return false;
+  for (const pat of EXCLUDE_PATTERNS) {
+    if (!pat) continue;
+    try {
+      if (wildcardToRegex(pat).test(url)) return true;
+    } catch (_) {}
+  }
+  return false;
+}
+
+function syncAppConfig() {
+  fetch("http://127.0.0.1:41788/config")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((cfg) => {
+      if (!cfg) return;
+      if (Array.isArray(cfg.captureExts) && cfg.captureExts.length > 0) {
+        CAPTURE_EXTS = new Set(cfg.captureExts.map((x) => String(x).toLowerCase()));
+      }
+      if (Array.isArray(cfg.excludePatterns)) {
+        EXCLUDE_PATTERNS = cfg.excludePatterns.map((x) => String(x));
+      }
+    })
+    .catch(() => {});
+}
+syncAppConfig();
+setInterval(syncAppConfig, 60000);
 
 let captureEnabled = true;
 chrome.storage.local.get({ captureEnabled: true }, (res) => {
@@ -202,6 +241,7 @@ chrome.downloads.onCreated.addListener((item) => {
   if (!captureEnabled) return;
   const targetUrl = item.finalUrl || item.url;
   if (!targetUrl || !targetUrl.startsWith("http")) return;
+  if (isExcludedUrl(targetUrl)) return;
 
   const cleanPath = targetUrl.split("?")[0].split("#")[0];
   const ext = cleanPath.includes(".")
@@ -241,11 +281,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg?.action === "downloadSniffed" && msg.item) {
     const it = msg.item;
+    const refUrl = it.referer || msg.tabUrl || "";
+    const isYtStream =
+      (it.url || "").includes("googlevideo.com") &&
+      (refUrl.includes("youtube.com/watch") ||
+        refUrl.includes("youtube.com/shorts/") ||
+        refUrl.includes("youtu.be/"));
+    if (isYtStream) {
+      sendToPak(
+        {
+          kind: "media",
+          url: refUrl,
+          referer: refUrl,
+          ua: it.ua || navigator.userAgent
+        },
+        (ok) => sendResponse({ ok })
+      );
+      return true;
+    }
     sendToPak(
       {
         kind: "download",
         url: it.url,
-        referer: it.referer || msg.tabUrl || "",
+        referer: refUrl,
         ua: it.ua || navigator.userAgent
       },
       (ok) => sendResponse({ ok })

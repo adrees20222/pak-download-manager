@@ -148,6 +148,14 @@ class MediaService {
       } catch (_) {
         // Fall through to yt-dlp on desktop if pure-Dart Innertube fails.
       }
+    } else if (host.contains('instagram.com')) {
+      try {
+        res = await _inspectInstagram(url);
+        _cache[url] = (at: DateTime.now(), result: res);
+        return res;
+      } catch (_) {
+        // Fall through to yt-dlp on desktop if Polaris fails.
+      }
     }
 
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
@@ -245,8 +253,10 @@ class MediaService {
         final audioExt = ext == 'webm' ? 'm4a' : ext;
         if (bestM4a == null || ext == 'm4a' || ext == 'mp3') {
           bestAudioSize = size;
+          final acTag = _codecLabel(acodec);
           bestM4a = MediaFormatOption(
-            label: 'Audio Only (${audioExt.toUpperCase()})',
+            label:
+                'Audio Only ${acTag.isNotEmpty ? "$acTag " : ""}(${audioExt.toUpperCase()})',
             extension: audioExt,
             sizeBytes: size,
             directUrl: fUrl,
@@ -259,8 +269,10 @@ class MediaService {
         final h = (f['height'] as num?)?.toInt() ?? 0;
         if (h > 0 && (ext == 'mp4' || !muxedByHeight.containsKey(h))) {
           final fid = f['format_id']?.toString();
+          final vcTag = _codecLabel(vcodec);
           muxedByHeight[h] = MediaFormatOption(
-            label: '${h}p Video + Audio (${ext.toUpperCase()})',
+            label:
+                '${h}p ${vcTag.isNotEmpty ? "$vcTag " : ""}Video + Audio (${ext.toUpperCase()})',
             extension: ext,
             sizeBytes: size,
             directUrl: fUrl,
@@ -273,8 +285,10 @@ class MediaService {
         final h = (f['height'] as num?)?.toInt() ?? 0;
         if (h >= 360 && (ext == 'mp4' || !videoByHeight.containsKey(h))) {
           final fid = f['format_id']?.toString();
+          final vcTag = _codecLabel(vcodec);
           videoByHeight[h] = MediaFormatOption(
-            label: '${h}p HD (${ext.toUpperCase()})',
+            label:
+                '${h}p ${vcTag.isNotEmpty ? "$vcTag " : ""}HD (${ext.toUpperCase()})',
             extension: ext,
             sizeBytes: size != null && bestAudioSize != null
                 ? size + bestAudioSize
@@ -438,9 +452,9 @@ class MediaService {
       }
 
       final videoId = VideoId(url);
-      final fastIos = await _inspectYouTubeInnertubeIos(videoId.value);
-      if (fastIos != null) {
-        return fastIos;
+      final fastVision = await _inspectYouTubeInnertubeVisionOs(videoId.value);
+      if (fastVision != null) {
+        return fastVision;
       }
       var videoTitle = 'youtube_${videoId.value}';
       final titleFuture = http
@@ -449,7 +463,7 @@ class MediaService {
           .timeout(const Duration(seconds: 4))
           .then((oe) {
         if (oe.statusCode == 200) {
-          final oeJson = jsonDecode(oe.body);
+          final oeJson = jsonDecode(_decodeUtf8(oe));
           if (oeJson is Map && oeJson['title'] != null) {
             final t = oeJson['title'].toString().trim();
             if (t.isNotEmpty) videoTitle = t;
@@ -596,7 +610,7 @@ class MediaService {
     if (resp.statusCode != 200) {
       throw HttpException('TikTok resolver returned HTTP ${resp.statusCode}');
     }
-    final decoded = jsonDecode(resp.body);
+    final decoded = jsonDecode(_decodeUtf8(resp));
     if (decoded is! Map<String, dynamic> || decoded['data'] is! Map) {
       throw Exception('Could not extract TikTok video.');
     }
@@ -673,7 +687,7 @@ class MediaService {
           )
           .timeout(const Duration(seconds: 15));
       if (resp.statusCode == 200) {
-        final json = jsonDecode(resp.body);
+        final json = jsonDecode(_decodeUtf8(resp));
         if (json is Map && json['tweet'] is Map) {
           final tweet = json['tweet'] as Map;
           final text = (tweet['text'] ?? '').toString().trim();
@@ -712,7 +726,7 @@ class MediaService {
             )
             .timeout(const Duration(seconds: 15));
         if (resp.statusCode == 200) {
-          final json = jsonDecode(resp.body);
+          final json = jsonDecode(_decodeUtf8(resp));
           if (json is Map) {
             final text = (json['text'] ?? '').toString().trim();
             if (text.isNotEmpty) {
@@ -750,49 +764,10 @@ class MediaService {
     ).firstMatch(url)?.group(1);
 
     if (code != null) {
-      // 1. Try Instagram Web GraphQL endpoint (public reel/post metadata)
+      // 1. Live-proven 3-step Instagram Polaris GraphQL session flow (no login needed)
       try {
-        final gqlResp = await http
-            .post(
-              Uri.parse('https://www.instagram.com/graphql/query'),
-              headers: {
-                'User-Agent':
-                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                'X-IG-App-ID': '936619743392459',
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'Referer': 'https://www.instagram.com/reel/$code/',
-              },
-              body: {
-                'variables': jsonEncode({'shortcode': code}),
-                'doc_id': '10015901848480474',
-              },
-            )
-            .timeout(const Duration(seconds: 15));
-
-        if (gqlResp.statusCode == 200 && gqlResp.body.contains('video_url')) {
-          final raw = gqlResp.body;
-          final vMatch = RegExp(r'"video_url"\s*:\s*"([^"]+)"').firstMatch(raw);
-          if (vMatch != null) {
-            final vUrl = vMatch
-                .group(1)!
-                .replaceAll(r'\/', '/')
-                .replaceAll(r'\u0026', '&');
-            if (vUrl.startsWith('http')) {
-              final size = await _probeContentLength(vUrl);
-              return MediaInspectionResult(
-                title: 'instagram_$code',
-                formats: [
-                  MediaFormatOption(
-                    label: 'HD Reel / Video (MP4)',
-                    extension: 'mp4',
-                    sizeBytes: size,
-                    directUrl: vUrl,
-                  ),
-                ],
-              );
-            }
-          }
-        }
+        final polaris = await _inspectInstagramPolaris(code);
+        if (polaris != null) return polaris;
       } catch (_) {}
 
       // 2. Try mobile ?__a=1&__d=dis endpoint
@@ -806,11 +781,11 @@ class MediaService {
                 'X-IG-App-ID': '936619743392459',
               },
             )
-            .timeout(const Duration(seconds: 15));
+            .timeout(const Duration(seconds: 8));
         if (a1Resp.statusCode == 200) {
           final vMatch = RegExp(
             r'"url"\s*:\s*"(https:[^"]+\.mp4[^"]*)"',
-          ).firstMatch(a1Resp.body);
+          ).firstMatch(_decodeUtf8(a1Resp));
           if (vMatch != null) {
             final vUrl = vMatch
                 .group(1)!
@@ -848,7 +823,7 @@ class MediaService {
           if (infoResp.statusCode == 200) {
             final vMatch = RegExp(
               r'"url"\s*:\s*"(https:[^"]+\.mp4[^"]*)"',
-            ).firstMatch(infoResp.body);
+            ).firstMatch(_decodeUtf8(infoResp));
             if (vMatch != null) {
               final vUrl = vMatch
                   .group(1)!
@@ -887,7 +862,7 @@ class MediaService {
             final ogVid = RegExp(
               r'''<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']''',
               caseSensitive: false,
-            ).firstMatch(ddResp.body)?.group(1);
+            ).firstMatch(_decodeUtf8(ddResp))?.group(1);
             if (ogVid != null && ogVid.startsWith('http')) {
               final cleanVid = ogVid.replaceAll('&amp;', '&');
               final size = await _probeContentLength(cleanVid);
@@ -937,7 +912,7 @@ class MediaService {
         final nextData = RegExp(
           r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>',
           dotAll: true,
-        ).firstMatch(resp.body)?.group(1);
+        ).firstMatch(_decodeUtf8(resp))?.group(1);
 
         if (nextData != null) {
           // Prefer raw unwatermarked boltMediaUrl / cf-st.sc-cdn.net stream (avoid composite/share/watermark)
@@ -980,42 +955,229 @@ class MediaService {
     return _inspectGenericSocial(url);
   }
 
-  static Future<MediaInspectionResult?> _inspectYouTubeInnertubeIos(
+  static String _decodeUtf8(http.Response r) =>
+      utf8.decode(r.bodyBytes, allowMalformed: true);
+
+  static String _codecLabel(String mimeOrCodec) {
+    final l = mimeOrCodec.toLowerCase();
+    if (l.contains('avc1') || l.contains('h264')) return 'H.264';
+    if (l.contains('vp09') || l.contains('vp9')) return 'VP9';
+    if (l.contains('av01') || l.contains('av1')) return 'AV1';
+    if (l.contains('mp4a') || l.contains('aac')) return 'AAC';
+    if (l.contains('opus')) return 'Opus';
+    return '';
+  }
+
+  static Future<MediaInspectionResult?> _inspectInstagramPolaris(
+    String code,
+  ) async {
+    final mediaId = _instagramShortcodeToMediaId(code);
+    if (mediaId == null) return null;
+
+    const ua =
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    const appId = '936619743392459';
+    final cookies = <String, String>{};
+    final client = HttpClient()
+      ..userAgent = ua
+      ..connectionTimeout = const Duration(seconds: 10);
+
+    void absorb(HttpClientResponse r) {
+      for (final c in r.cookies) {
+        cookies[c.name] = c.value;
+      }
+    }
+
+    String cookieHeader() =>
+        cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
+
+    try {
+      // Step 0: Establish anonymous session + real LSD token
+      final req0 = await client
+          .getUrl(Uri.parse('https://www.instagram.com/'))
+          .timeout(const Duration(seconds: 10));
+      req0.headers.set(
+        'Accept',
+        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      );
+      req0.headers.set('Accept-Language', 'en-US,en;q=0.9');
+      final res0 = await req0.close().timeout(const Duration(seconds: 10));
+      absorb(res0);
+      final html0 = await utf8.decoder.bind(res0).join();
+      final lsd = (RegExp(r'\["LSD",\[\],\{"token":"([^"]+)"')
+                  .firstMatch(html0) ??
+              RegExp(r'"l":"([^"]+)"').firstMatch(html0))
+          ?.group(1);
+      if (lsd == null || lsd.isEmpty) return null;
+
+      // Step 1: Accessibility check & fresh csrftoken
+      final req1 = await client
+          .getUrl(Uri.parse(
+              'https://www.instagram.com/api/v1/web/get_ruling_for_content/?content_type=MEDIA&target_id=$mediaId'))
+          .timeout(const Duration(seconds: 10));
+      req1.headers.set('X-IG-App-ID', appId);
+      req1.headers.set('X-ASBD-ID', '359341');
+      req1.headers.set('X-IG-WWW-Claim', '0');
+      req1.headers.set('Origin', 'https://www.instagram.com');
+      req1.headers.set('Referer', 'https://www.instagram.com/');
+      req1.headers.set('Cookie', cookieHeader());
+      final res1 = await req1.close().timeout(const Duration(seconds: 10));
+      absorb(res1);
+      await res1.drain<void>();
+
+      // Step 2: PolarisLoggedOutDesktopWWWPostRootContentQuery
+      final req2 = await client
+          .postUrl(Uri.parse('https://www.instagram.com/api/graphql'))
+          .timeout(const Duration(seconds: 10));
+      req2.headers.set('Content-Type', 'application/x-www-form-urlencoded');
+      req2.headers.set('X-IG-App-ID', appId);
+      req2.headers.set('X-ASBD-ID', '359341');
+      req2.headers.set('X-IG-WWW-Claim', '0');
+      req2.headers.set('Origin', 'https://www.instagram.com');
+      req2.headers.set('Referer', 'https://www.instagram.com/reels/$code/');
+      req2.headers.set(
+        'X-FB-Friendly-Name',
+        'PolarisLoggedOutDesktopWWWPostRootContentQuery',
+      );
+      req2.headers.set('X-FB-LSD', lsd);
+      req2.headers.set('X-Requested-With', 'XMLHttpRequest');
+      req2.headers.set('Sec-Fetch-Site', 'same-origin');
+      req2.headers.set('Sec-Fetch-Mode', 'cors');
+      req2.headers.set('Sec-Fetch-Dest', 'empty');
+      if (cookies['csrftoken'] != null) {
+        req2.headers.set('X-CSRFToken', cookies['csrftoken']!);
+      }
+      req2.headers.set('Cookie', cookieHeader());
+      req2.write(Uri(queryParameters: {
+        'lsd': lsd,
+        'fb_api_caller_class': 'RelayModern',
+        'fb_api_req_friendly_name':
+            'PolarisLoggedOutDesktopWWWPostRootContentQuery',
+        'server_timestamps': 'true',
+        'variables': jsonEncode({'media_id': mediaId}),
+        'doc_id': '27130156389949648',
+      }).query);
+      final res2 = await req2.close().timeout(const Duration(seconds: 12));
+      if (res2.statusCode != 200) return null;
+      final body2 = await utf8.decoder.bind(res2).join();
+      if (!body2.trimLeft().startsWith('{')) return null;
+
+      final j2 = jsonDecode(body2);
+      if (j2 is! Map<String, dynamic>) return null;
+      final prod = j2['data']?['xig_polaris_media']?['if_not_gated_logged_out'];
+      if (prod is! Map<String, dynamic>) return null;
+
+      final vvs = (prod['video_versions'] as List?) ?? const [];
+      if (vvs.isEmpty) return null;
+
+      final owner = (prod['user']?['username'] ??
+              prod['owner']?['username'] ??
+              '')
+          .toString()
+          .trim();
+      final title = owner.isNotEmpty ? 'Video by $owner' : 'instagram_$code';
+
+      final seenUrls = <String>{};
+      final rawOpts = <({String label, String url})>[];
+      for (final v in vvs.whereType<Map<String, dynamic>>()) {
+        final u = (v['url'] ?? '').toString().trim();
+        if (!u.startsWith('http') || !seenUrls.add(u)) continue;
+        final w = (v['width'] as num?)?.toInt() ?? 0;
+        final h = (v['height'] as num?)?.toInt() ?? 0;
+        final label = (w > 0 && h > 0)
+            ? '${h}p Video + Audio (${w}x$h MP4)'
+            : 'HD Reel Video + Audio (MP4)';
+        rawOpts.add((label: label, url: u));
+        if (rawOpts.length >= 3) break;
+      }
+      if (rawOpts.isEmpty) return null;
+
+      final sizes = await Future.wait(
+        rawOpts.map((o) => _probeContentLength(o.url)),
+      );
+      final formats = <MediaFormatOption>[
+        for (var i = 0; i < rawOpts.length; i++)
+          MediaFormatOption(
+            label: rawOpts[i].label,
+            extension: 'mp4',
+            sizeBytes: sizes[i],
+            directUrl: rawOpts[i].url,
+            userAgent: ua,
+          ),
+      ];
+      return MediaInspectionResult(title: title, formats: formats);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static String? _ytVisitorData;
+  static DateTime? _ytVisitorDataAt;
+
+  static Future<String?> _getYouTubeVisitorData(String ua) async {
+    if (_ytVisitorData != null &&
+        _ytVisitorDataAt != null &&
+        DateTime.now().difference(_ytVisitorDataAt!) <
+            const Duration(minutes: 30)) {
+      return _ytVisitorData;
+    }
+    try {
+      final sw = await http
+          .get(
+            Uri.parse('https://www.youtube.com/sw.js_data'),
+            headers: {'User-Agent': ua},
+          )
+          .timeout(const Duration(seconds: 5));
+      final m = RegExp(r'"(Cg[a-zA-Z0-9_%-]{10,})"')
+          .firstMatch(_decodeUtf8(sw));
+      if (m != null) {
+        _ytVisitorData = m.group(1);
+        _ytVisitorDataAt = DateTime.now();
+      }
+    } catch (_) {}
+    return _ytVisitorData;
+  }
+
+  static Future<MediaInspectionResult?> _inspectYouTubeInnertubeVisionOs(
     String videoId,
   ) async {
-    const iosUa =
-        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+    const visionUa =
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
     try {
+      final visitorData = await _getYouTubeVisitorData(visionUa);
       final resp = await http
           .post(
             Uri.parse(
                 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false'),
             headers: {
               'Content-Type': 'application/json',
-              'User-Agent': iosUa,
+              'User-Agent': visionUa,
+              'X-YouTube-Client-Name': '101',
+              'X-YouTube-Client-Version': '1.02',
+              'X-Goog-Visitor-Id': ?visitorData,
             },
             body: jsonEncode({
               'videoId': videoId,
               'context': {
                 'client': {
-                  'clientName': 'IOS',
-                  'clientVersion': '20.10.4',
+                  'clientName': 'VISIONOS',
+                  'clientVersion': '1.02',
                   'deviceMake': 'Apple',
-                  'deviceModel': 'iPhone16,2',
-                  'osName': 'iPhone',
-                  'osVersion': '18.3.2.22D82',
+                  'deviceModel': 'RealityDevice17,1',
+                  'osName': 'visionOS',
+                  'osVersion': '26.5.23O471',
                   'hl': 'en',
                   'gl': 'US',
+                  'visitorData': ?visitorData,
                 }
               },
-              'playbackContext': {
-                'contentPlaybackContext': {'html5Preference': 'HTML5_PREF_WANTS'}
-              },
+              'contentCheckOk': true,
+              'racyCheckOk': true,
             }),
           )
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 7));
       if (resp.statusCode != 200) return null;
-      final j = jsonDecode(resp.body);
+      final j = jsonDecode(_decodeUtf8(resp));
       if (j is! Map<String, dynamic>) return null;
       if (j['playabilityStatus']?['status'] != 'OK') return null;
 
@@ -1038,32 +1200,39 @@ class MediaService {
         if (bestAudio == null || isM4a) {
           bestAudioSize = size;
           final ext = isM4a ? 'm4a' : 'webm';
+          final codec = _codecLabel(mime);
           bestAudio = MediaFormatOption(
-            label: 'Audio Only (${ext.toUpperCase()})',
+            label:
+                'Audio Only ${codec.isNotEmpty ? "$codec " : ""}(${ext.toUpperCase()})',
             extension: ext,
             sizeBytes: size,
             directUrl: u,
             formatSelector: 'ba/b',
-            userAgent: iosUa,
+            userAgent: visionUa,
           );
           if (isM4a) break;
         }
       }
 
       final byHeight = <int, MediaFormatOption>{};
+      final codecRankByHeight = <int, int>{}; // 3 = muxed, 2 = avc1 H.264, 1 = other mp4, 0 = webm
       for (final f in mfmts.whereType<Map<String, dynamic>>()) {
         final u = (f['url'] ?? '').toString();
         final h = (f['height'] as num?)?.toInt() ?? 0;
         if (!u.startsWith('http') || h <= 0) continue;
+        final mime = (f['mimeType'] ?? '').toString();
+        final codec = _codecLabel(mime);
         final size = int.tryParse((f['contentLength'] ?? '').toString());
         byHeight[h] = MediaFormatOption(
-          label: '${h}p Video + Audio (MP4)',
+          label:
+              '${h}p ${codec.isNotEmpty ? "$codec " : ""}Video + Audio (MP4)',
           extension: 'mp4',
           sizeBytes: size,
           directUrl: u,
           formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
-          userAgent: iosUa,
+          userAgent: visionUa,
         );
+        codecRankByHeight[h] = 3;
       }
 
       for (final f in afmts.whereType<Map<String, dynamic>>()) {
@@ -1074,21 +1243,25 @@ class MediaService {
           continue;
         }
         final isMp4 = mime.contains('mp4');
-        if (!isMp4 && byHeight.containsKey(h)) continue;
-        if (!byHeight.containsKey(h) || (isMp4 && !mime.contains('av01'))) {
-          final size = int.tryParse((f['contentLength'] ?? '').toString());
-          byHeight[h] = MediaFormatOption(
-            label: '${h}p (MP4)',
-            extension: 'mp4',
-            sizeBytes: size != null && bestAudioSize != null
-                ? size + bestAudioSize
-                : size,
-            directUrl: u,
-            audioUrl: bestAudio?.directUrl,
-            formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
-            userAgent: iosUa,
-          );
-        }
+        final isAvc1 = mime.contains('avc1');
+        final rank = isAvc1 ? 2 : (isMp4 ? 1 : 0);
+        final prevRank = codecRankByHeight[h] ?? -1;
+        if (rank <= prevRank) continue;
+
+        final size = int.tryParse((f['contentLength'] ?? '').toString());
+        final codec = _codecLabel(mime);
+        byHeight[h] = MediaFormatOption(
+          label: '${h}p ${codec.isNotEmpty ? "$codec " : ""}(MP4)',
+          extension: 'mp4',
+          sizeBytes: size != null && bestAudioSize != null
+              ? size + bestAudioSize
+              : size,
+          directUrl: u,
+          audioUrl: bestAudio?.directUrl,
+          formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
+          userAgent: visionUa,
+        );
+        codecRankByHeight[h] = rank;
       }
 
       final heights = byHeight.keys.toList()..sort((a, b) => b.compareTo(a));
@@ -1125,7 +1298,7 @@ class MediaService {
     // Instagram Reels fallback: try /embed/captioned/ if main page blocks
     if (targetUrl.contains('instagram.com/') &&
         !targetUrl.contains('/embed') &&
-        (resp.statusCode != 200 || !resp.body.contains('video_url'))) {
+        (resp.statusCode != 200 || !_decodeUtf8(resp).contains('video_url'))) {
       final clean = targetUrl.split('?').first.replaceAll(RegExp(r'/$'), '');
       final embedResp = await http
           .get(Uri.parse('$clean/embed/captioned/'), headers: headers)
@@ -1139,7 +1312,7 @@ class MediaService {
       throw HttpException('Page returned HTTP ${resp.statusCode}');
     }
 
-    final body = resp.body;
+    final body = _decodeUtf8(resp);
     String? extractedUrl;
     String? hdUrl;
 

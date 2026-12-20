@@ -30,6 +30,8 @@ class _SettingsDialogState extends State<SettingsDialog>
   late TextEditingController _dirCtrl;
   late TextEditingController _proxyHostCtrl;
   late TextEditingController _proxyPortCtrl;
+  late TextEditingController _captureExtsCtrl;
+  late TextEditingController _excludePatternsCtrl;
 
   bool _autostart = false;
   late bool _wifiOnly;
@@ -59,6 +61,8 @@ class _SettingsDialogState extends State<SettingsDialog>
     _dirCtrl = TextEditingController(text: c.defaultSaveDir);
     _proxyHostCtrl = TextEditingController(text: c.proxyHost);
     _proxyPortCtrl = TextEditingController(text: c.proxyPort.toString());
+    _captureExtsCtrl = TextEditingController(text: c.browserCaptureExts);
+    _excludePatternsCtrl = TextEditingController(text: c.browserExcludePatterns);
     _loadAutostart();
   }
 
@@ -74,6 +78,8 @@ class _SettingsDialogState extends State<SettingsDialog>
     _dirCtrl.dispose();
     _proxyHostCtrl.dispose();
     _proxyPortCtrl.dispose();
+    _captureExtsCtrl.dispose();
+    _excludePatternsCtrl.dispose();
     super.dispose();
   }
 
@@ -92,6 +98,8 @@ class _SettingsDialogState extends State<SettingsDialog>
       pMode: _proxyMode,
       pHost: _proxyHostCtrl.text.trim(),
       pPort: int.tryParse(_proxyPortCtrl.text.trim()) ?? 8080,
+      captureExts: _captureExtsCtrl.text.trim(),
+      excludePatterns: _excludePatternsCtrl.text.trim(),
     );
     if (Platform.isWindows) {
       await AutostartService.setEnabled(_autostart);
@@ -257,6 +265,26 @@ class _SettingsDialogState extends State<SettingsDialog>
                         onChanged: (v) {
                           if (v != null) setState(() => _duplicateRule = v);
                         },
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _captureExtsCtrl,
+                        maxLines: 2,
+                        decoration: const InputDecoration(
+                          labelText: 'Browser Auto-Capture File Extensions (IDM-style)',
+                          helperText: 'Comma-separated (e.g. mp4, mkv, zip, rar, apk, pdf)',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _excludePatternsCtrl,
+                        maxLines: 2,
+                        decoration: const InputDecoration(
+                          labelText: 'Excluded URLs / Sites (Never Intercept)',
+                          helperText: 'Wildcard patterns (e.g. *gstatic.com/*/sounds/*)',
+                          border: OutlineInputBorder(),
+                        ),
                       ),
                       if (Platform.isWindows) ...[
                         const SizedBox(height: 14),

@@ -55,6 +55,10 @@ class DownloadController extends ChangeNotifier {
   String proxyMode = 'system'; // system, manual, none
   String proxyHost = '';
   int proxyPort = 8080;
+  String browserCaptureExts =
+      'zip,rar,7z,tar,gz,xz,bz2,exe,msi,apk,dmg,deb,appimage,iso,mp4,mkv,webm,avi,mov,mp3,flac,aac,m4a,pdf,docx,xlsx,pptx,epub';
+  String browserExcludePatterns =
+      '*gstatic.com/*/sounds/*, *doubleclick.net/*, *google-analytics.com/*';
 
   bool schedulerEnabled = false;
   int scheduleStartHour = 1;
@@ -295,6 +299,14 @@ class DownloadController extends ChangeNotifier {
             (raw['globalSpeedLimitKbps'] as num?)?.toInt() ?? 0;
         final savedDir = raw['defaultSaveDir']?.toString() ?? '';
         if (savedDir.isNotEmpty) defaultSaveDir = savedDir;
+        final exts = raw['browserCaptureExts']?.toString();
+        if (exts != null && exts.trim().isNotEmpty) {
+          browserCaptureExts = exts.trim();
+        }
+        final excl = raw['browserExcludePatterns']?.toString();
+        if (excl != null) {
+          browserExcludePatterns = excl.trim();
+        }
         notifyListeners();
       }
     } catch (_) {
@@ -312,6 +324,8 @@ class DownloadController extends ChangeNotifier {
         'defaultMaxConnections': defaultMaxConnections,
         'globalSpeedLimitKbps': globalSpeedLimitKbps,
         'defaultSaveDir': defaultSaveDir,
+        'browserCaptureExts': browserCaptureExts,
+        'browserExcludePatterns': browserExcludePatterns,
         'items': _items.map((e) => e.toJson()).toList(),
       });
       await tmp.writeAsString(payload, flush: true);
@@ -358,6 +372,11 @@ class DownloadController extends ChangeNotifier {
       expectedSha256:
           expectedSha256?.trim().isEmpty == true ? null : expectedSha256?.trim(),
       audioUrl: audioUrl?.trim().isEmpty == true ? null : audioUrl?.trim(),
+      sourcePageUrl: sourcePageUrl?.trim().isEmpty == true
+          ? null
+          : sourcePageUrl?.trim(),
+      ytDlpFormat:
+          ytDlpFormat?.trim().isEmpty == true ? null : ytDlpFormat?.trim(),
       userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
       referer: referer?.trim().isEmpty == true ? null : referer?.trim(),
       cookies: cookies?.trim().isEmpty == true ? null : cookies?.trim(),
@@ -512,54 +531,179 @@ class DownloadController extends ChangeNotifier {
     _dartCancelFlags[item.uiId] = false;
     final client = http.Client();
     IOSink? sink;
+    RandomAccessFile? raf;
     try {
-      final req = http.Request('GET', Uri.parse(directUrl));
-      req.headers['User-Agent'] = item.userAgent ??
+      final ua = item.userAgent ??
           'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36';
-      if (item.referer != null && item.referer!.isNotEmpty) {
-        req.headers['Referer'] = item.referer!;
-      }
-      if (item.cookies != null && item.cookies!.isNotEmpty) {
-        req.headers['Cookie'] = item.cookies!;
-      }
-      final streamed = await client.send(req);
-      if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
-        throw HttpException('HTTP ${streamed.statusCode}');
-      }
-      item.totalBytes = streamed.contentLength ?? item.totalBytes;
-      item.activeConnections = 1;
+      final baseHeaders = <String, String>{
+        'User-Agent': ua,
+        if (item.referer != null && item.referer!.isNotEmpty)
+          'Referer': item.referer!,
+        if (item.cookies != null && item.cookies!.isNotEmpty)
+          'Cookie': item.cookies!,
+      };
 
       final dir = Directory(item.saveDir);
       await dir.create(recursive: true);
       final outPath = '${dir.path}${Platform.pathSeparator}${item.filename}';
       final partFile = File('$outPath.pak.part');
-      sink = partFile.openWrite();
 
-      var lastBytes = 0;
-      var lastTick = DateTime.now();
-      await for (final chunk in streamed.stream) {
+      // Probe Range support with a 1-byte request to enable 4-connection acceleration on Android.
+      int? probedTotal;
+      bool supportsRange = false;
+      try {
+        final probeReq = http.Request('GET', Uri.parse(directUrl))
+          ..headers.addAll(baseHeaders)
+          ..headers['Range'] = 'bytes=0-0';
+        final probeRes =
+            await client.send(probeReq).timeout(const Duration(seconds: 10));
+        await probeRes.stream.drain<void>();
+        if (probeRes.statusCode == 206) {
+          final cr = probeRes.headers['content-range'] ?? '';
+          final slash = cr.lastIndexOf('/');
+          if (slash >= 0) {
+            probedTotal = int.tryParse(cr.substring(slash + 1).trim());
+            if (probedTotal != null && probedTotal > 0) {
+              supportsRange = true;
+            }
+          }
+        }
+      } catch (_) {}
+
+      final conns =
+          (supportsRange && probedTotal != null && probedTotal >= 1024 * 1024)
+              ? 4
+              : 1;
+
+      if (conns > 1 && probedTotal != null) {
+        final total = probedTotal;
+        item.totalBytes = total;
+        item.downloadedBytes = 0;
+        item.activeConnections = conns;
+        raf = await partFile.open(mode: FileMode.write);
+        await raf.truncate(total);
+
+        final partSize = (total / conns).ceil();
+        final segStarts = List<int>.generate(conns, (i) => i * partSize);
+        final segEnds = List<int>.generate(
+          conns,
+          (i) => ((i + 1) * partSize - 1).clamp(0, total - 1),
+        );
+        final segPos = List<int>.from(segStarts);
+        var lastBytes = 0;
+        var lastTick = DateTime.now();
+
+        void updateSegProgress() {
+          final now = DateTime.now();
+          final ms = now.difference(lastTick).inMilliseconds;
+          if (ms >= 300) {
+            item.speedBps =
+                (((item.downloadedBytes - lastBytes) * 1000) / ms).round();
+            lastBytes = item.downloadedBytes;
+            lastTick = now;
+            item.segments = List.generate(
+              conns,
+              (i) => SegmentInfo(
+                id: i,
+                start: segStarts[i],
+                pos: segPos[i],
+                end: segEnds[i],
+              ),
+            );
+            notifyListeners();
+          }
+        }
+
+        // Write sequentially through a simple future-chain lock so RandomAccessFile never races.
+        Future<void> writeChain = Future<void>.value();
+        Future<void> writeAt(int offset, List<int> data) {
+          writeChain = writeChain.then((_) async {
+            if (raf == null) return;
+            await raf.setPosition(offset);
+            await raf.writeFrom(data);
+          });
+          return writeChain;
+        }
+
+        await Future.wait(List.generate(conns, (i) async {
+          final start = segStarts[i];
+          final end = segEnds[i];
+          if (start > end) return;
+          final wClient = http.Client();
+          try {
+            final req = http.Request('GET', Uri.parse(directUrl))
+              ..headers.addAll(baseHeaders)
+              ..headers['Range'] = 'bytes=$start-$end';
+            final res = await wClient.send(req);
+            if (res.statusCode != 206 && res.statusCode != 200) {
+              throw HttpException('HTTP ${res.statusCode}');
+            }
+            var cursor = start;
+            await for (final chunk in res.stream) {
+              if (_dartCancelFlags[item.uiId] == true) return;
+              final pos = cursor;
+              cursor += chunk.length;
+              segPos[i] = cursor;
+              item.downloadedBytes += chunk.length;
+              await writeAt(pos, chunk);
+              updateSegProgress();
+            }
+          } finally {
+            wClient.close();
+          }
+        }));
+        await writeChain;
+        await raf.flush();
+        await raf.close();
+        raf = null;
+
         if (_dartCancelFlags[item.uiId] == true) {
           item.status = DownloadItemStatus.paused;
           item.speedBps = 0;
           item.activeConnections = 0;
           notifyListeners();
+          _saveState();
           return;
         }
-        sink.add(chunk);
-        item.downloadedBytes += chunk.length;
-        final now = DateTime.now();
-        final ms = now.difference(lastTick).inMilliseconds;
-        if (ms >= 300) {
-          item.speedBps =
-              (((item.downloadedBytes - lastBytes) * 1000) / ms).round();
-          lastBytes = item.downloadedBytes;
-          lastTick = now;
-          notifyListeners();
+      } else {
+        final req = http.Request('GET', Uri.parse(directUrl))
+          ..headers.addAll(baseHeaders);
+        final streamed = await client.send(req);
+        if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+          throw HttpException('HTTP ${streamed.statusCode}');
         }
+        item.totalBytes = streamed.contentLength ?? probedTotal ?? item.totalBytes;
+        item.activeConnections = 1;
+        sink = partFile.openWrite();
+
+        var lastBytes = 0;
+        var lastTick = DateTime.now();
+        await for (final chunk in streamed.stream) {
+          if (_dartCancelFlags[item.uiId] == true) {
+            item.status = DownloadItemStatus.paused;
+            item.speedBps = 0;
+            item.activeConnections = 0;
+            notifyListeners();
+            _saveState();
+            return;
+          }
+          sink.add(chunk);
+          item.downloadedBytes += chunk.length;
+          final now = DateTime.now();
+          final ms = now.difference(lastTick).inMilliseconds;
+          if (ms >= 300) {
+            item.speedBps =
+                (((item.downloadedBytes - lastBytes) * 1000) / ms).round();
+            lastBytes = item.downloadedBytes;
+            lastTick = now;
+            notifyListeners();
+          }
+        }
+        await sink.flush();
+        await sink.close();
+        sink = null;
       }
-      await sink.flush();
-      await sink.close();
-      sink = null;
+
       if ((item.category == DownloadCategory.video ||
               item.category == DownloadCategory.music) &&
           item.downloadedBytes < 1024) {
@@ -588,6 +732,7 @@ class DownloadController extends ChangeNotifier {
       _saveState();
     } finally {
       await sink?.close();
+      await raf?.close();
       client.close();
       _dartCancelFlags.remove(item.uiId);
     }
@@ -612,6 +757,31 @@ class DownloadController extends ChangeNotifier {
   void resumeOrRetry(DownloadItem item) {
     item.error = null;
     item.status = DownloadItemStatus.running;
+    final isDesktop =
+        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+    final lowerUrl = item.url.toLowerCase();
+    final isHlsOrDash =
+        lowerUrl.contains('.m3u8') || lowerUrl.contains('.mpd');
+    final ytPage = item.sourcePageUrl ??
+        (item.referer != null &&
+                (item.referer!.contains('youtube.com') ||
+                    item.referer!.contains('youtu.be'))
+            ? item.referer
+            : null);
+    if (isDesktop &&
+        ((ytPage != null &&
+                (ytPage.contains('youtube.com') ||
+                    ytPage.contains('youtu.be'))) ||
+            isHlsOrDash)) {
+      notifyListeners();
+      _saveState();
+      _startYtDlpDownload(
+        item,
+        isHlsOrDash ? item.url : ytPage!,
+        item.ytDlpFormat ?? 'bv*+ba/b',
+      );
+      return;
+    }
     if (!_ffi.isAvailable &&
         !item.url.startsWith('magnet:') &&
         !item.url.toLowerCase().endsWith('.torrent')) {
@@ -798,6 +968,8 @@ class DownloadController extends ChangeNotifier {
     String? pMode,
     String? pHost,
     int? pPort,
+    String? captureExts,
+    String? excludePatterns,
   }) {
     defaultMaxConnections = maxConnections.clamp(1, 32);
     globalSpeedLimitKbps = globalLimitKbps.clamp(0, 1000000);
@@ -808,6 +980,12 @@ class DownloadController extends ChangeNotifier {
     if (confirmDel != null) confirmDelete = confirmDel;
     if (doh != null) useDoh = doh;
     if (dupRule != null) duplicateRule = dupRule;
+    if (captureExts != null && captureExts.trim().isNotEmpty) {
+      browserCaptureExts = captureExts.trim();
+    }
+    if (excludePatterns != null) {
+      browserExcludePatterns = excludePatterns.trim();
+    }
     if (pMode != null) proxyMode = pMode;
     if (pHost != null) proxyHost = pHost;
     if (pPort != null) proxyPort = pPort;

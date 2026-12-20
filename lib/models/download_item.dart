@@ -79,6 +79,8 @@ class DownloadItem {
   int speedLimitBps;
   String? expectedSha256;
   String? audioUrl;
+  String? sourcePageUrl;
+  String? ytDlpFormat;
   String? userAgent;
   String? referer;
   String? cookies;
@@ -104,6 +106,8 @@ class DownloadItem {
     this.speedLimitBps = 0,
     this.expectedSha256,
     this.audioUrl,
+    this.sourcePageUrl,
+    this.ytDlpFormat,
     this.userAgent,
     this.referer,
     this.cookies,
@@ -158,9 +162,10 @@ class DownloadItem {
         'maxConnections': maxConnections,
         'speedLimitBps': speedLimitBps,
         'expectedSha256': expectedSha256,
+        'sourcePageUrl': sourcePageUrl,
+        'ytDlpFormat': ytDlpFormat,
         'userAgent': userAgent,
         'referer': referer,
-        'cookies': cookies,
         'status': status.name,
         'error': error,
         'finalPath': finalPath,
@@ -197,9 +202,10 @@ class DownloadItem {
       maxConnections: (json['maxConnections'] as num?)?.toInt() ?? 8,
       speedLimitBps: (json['speedLimitBps'] as num?)?.toInt() ?? 0,
       expectedSha256: json['expectedSha256']?.toString(),
+      sourcePageUrl: json['sourcePageUrl']?.toString(),
+      ytDlpFormat: json['ytDlpFormat']?.toString(),
       userAgent: json['userAgent']?.toString(),
       referer: json['referer']?.toString(),
-      cookies: json['cookies']?.toString(),
       status: parsedStatus,
       error: json['error']?.toString(),
       finalPath: json['finalPath']?.toString(),

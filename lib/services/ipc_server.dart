@@ -10,8 +10,9 @@ class LocalIpcServer {
   String _token = '';
 
   final void Function(Map<String, dynamic> payload) onCapture;
+  final Map<String, dynamic> Function()? getConfig;
 
-  LocalIpcServer({required this.onCapture});
+  LocalIpcServer({required this.onCapture, this.getConfig});
 
   Future<void> start() async {
     if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
@@ -85,6 +86,15 @@ class LocalIpcServer {
           await req.response.close();
           return;
         }
+      }
+
+      if (req.method == 'GET' && req.uri.path == '/config') {
+        final cfg = getConfig?.call() ?? <String, dynamic>{};
+        req.response.statusCode = HttpStatus.ok;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode(cfg));
+        await req.response.close();
+        return;
       }
 
       if (req.method == 'POST' && req.uri.path == '/capture') {

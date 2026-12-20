@@ -105,7 +105,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _controller.init();
-    _ipc = LocalIpcServer(onCapture: _handleBrowserCapture);
+    _ipc = LocalIpcServer(
+      onCapture: _handleBrowserCapture,
+      getConfig: () => {
+        'captureExts': _controller.browserCaptureExts
+            .split(RegExp(r'[\s,;]+'))
+            .map((e) => e.trim().replaceFirst('.', '').toLowerCase())
+            .where((e) => e.isNotEmpty)
+            .toList(),
+        'excludePatterns': _controller.browserExcludePatterns
+            .split(RegExp(r'[\r\n,;]+'))
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList(),
+      },
+    );
     _ipc.start();
     _handoff = WifiHandoffService(
       onIncomingLink: (url, kind) => _handleBrowserCapture({
