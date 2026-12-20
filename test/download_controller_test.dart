@@ -54,4 +54,16 @@ void main() {
       await tmp.delete(recursive: true);
     }
   });
+
+  test('DownloadController.buildPakDmDir appends PakDM subfolder cleanly', () {
+    final sep = Platform.pathSeparator;
+    expect(
+      DownloadController.buildPakDmDir('C:${sep}Users${sep}Test${sep}Downloads'),
+      'C:${sep}Users${sep}Test${sep}Downloads${sep}PakDM',
+    );
+    expect(
+      DownloadController.buildPakDmDir('C:${sep}Users${sep}Test${sep}Downloads${sep}PakDM'),
+      'C:${sep}Users${sep}Test${sep}Downloads${sep}PakDM',
+    );
+  });
 }

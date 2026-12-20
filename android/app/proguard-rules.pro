@@ -5,4 +5,4 @@
 -keep class io.flutter.view.**  { *; }
 -keep class io.flutter.**  { *; }
 -keep class io.flutter.plugins.**  { *; }
--keep class com.pakdm.pak_download_manager.** { *; }
+-keep class com.madreesdigipro.pakdm.** { *; }

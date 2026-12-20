@@ -9,10 +9,12 @@ class DeveloperAboutDialog extends StatefulWidget {
     super.key,
     this.nativeEngineLoaded = false,
     this.onCheckUpdates,
+    this.onOpenSetupGuide,
   });
 
   final bool nativeEngineLoaded;
   final VoidCallback? onCheckUpdates;
+  final VoidCallback? onOpenSetupGuide;
 
   static const _platformChannel = MethodChannel('com.pakdm/share');
 
@@ -53,12 +55,14 @@ class DeveloperAboutDialog extends StatefulWidget {
     BuildContext context, {
     bool nativeEngineLoaded = false,
     VoidCallback? onCheckUpdates,
+    VoidCallback? onOpenSetupGuide,
   }) {
     return showDialog<void>(
       context: context,
       builder: (_) => DeveloperAboutDialog(
         nativeEngineLoaded: nativeEngineLoaded,
         onCheckUpdates: onCheckUpdates,
+        onOpenSetupGuide: onOpenSetupGuide,
       ),
     );
   }
@@ -241,6 +245,17 @@ class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
         ),
       ),
       actions: [
+        if (widget.onOpenSetupGuide != null)
+          OutlinedButton.icon(
+            onPressed: () {
+              Navigator.of(context).pop();
+              widget.onOpenSetupGuide!();
+            },
+            icon: const Icon(Icons.extension_outlined, size: 18),
+            label: Text(
+              Platform.isAndroid ? 'Quick Start' : 'Extension Guide',
+            ),
+          ),
         if (widget.onCheckUpdates != null)
           FilledButton.tonalIcon(
             onPressed: () {

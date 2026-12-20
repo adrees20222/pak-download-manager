@@ -51,6 +51,8 @@ class DownloadController extends ChangeNotifier {
   bool minimizeToTray = true;
   bool confirmDelete = false;
   bool useDoh = false;
+  bool customSaveDirSet = false;
+  bool welcomeShown = false;
   String duplicateRule = 'rename'; // rename, overwrite, skip
   String proxyMode = 'system'; // system, manual, none
   String proxyHost = '';
@@ -70,9 +72,19 @@ class DownloadController extends ChangeNotifier {
   int defaultMaxConnections = 8;
   int globalSpeedLimitKbps = 0;
   String defaultSaveDir = '';
+  String _pakDmDefaultDir = '';
   DownloadCategory selectedCategory = DownloadCategory.all;
   StatusFilter selectedStatus = StatusFilter.all;
   String searchQuery = '';
+
+  String get pakDmDefaultDir =>
+      _pakDmDefaultDir.isNotEmpty ? _pakDmDefaultDir : defaultSaveDir;
+
+  void markWelcomeShown() {
+    if (welcomeShown) return;
+    welcomeShown = true;
+    _saveState();
+  }
 
   DownloadController({PakEngineFfi? ffi}) : _ffi = ffi ?? PakEngineFfi();
 
@@ -166,28 +178,46 @@ class DownloadController extends ChangeNotifier {
     }
   }
 
+  /// Builds the canonical `PakDM` subfolder path inside a given Downloads root.
+  static String buildPakDmDir(String downloadsRoot) {
+    final trimmed = downloadsRoot.trim().replaceAll(RegExp(r'[/\\]+$'), '');
+    if (trimmed.isEmpty) return 'PakDM';
+    if (trimmed.toLowerCase().endsWith('${Platform.pathSeparator}pakdm') ||
+        trimmed.toLowerCase().endsWith('/pakdm')) {
+      return trimmed;
+    }
+    return '$trimmed${Platform.pathSeparator}PakDM';
+  }
+
   Future<void> _resolveDefaultSaveDir() async {
-    if (defaultSaveDir.isNotEmpty) return;
     if (Platform.isAndroid) {
       try {
-        final pubDir = Directory('/storage/emulated/0/Download/PakDownloadManager');
+        final pubDir = Directory('/storage/emulated/0/Download/PakDM');
         await pubDir.create(recursive: true);
-        defaultSaveDir = pubDir.path;
+        _pakDmDefaultDir = pubDir.path;
+        if (defaultSaveDir.isEmpty) defaultSaveDir = _pakDmDefaultDir;
         return;
       } catch (_) {}
     }
     try {
       final dl = await getDownloadsDirectory();
       if (dl != null) {
-        defaultSaveDir = dl.path;
+        final pakDir = Directory(buildPakDmDir(dl.path));
+        await pakDir.create(recursive: true);
+        _pakDmDefaultDir = pakDir.path;
+        if (defaultSaveDir.isEmpty) defaultSaveDir = _pakDmDefaultDir;
         return;
       }
     } catch (_) {}
     try {
       final docs = await getApplicationDocumentsDirectory();
-      defaultSaveDir = docs.path;
+      final pakDir = Directory(buildPakDmDir(docs.path));
+      await pakDir.create(recursive: true);
+      _pakDmDefaultDir = pakDir.path;
+      if (defaultSaveDir.isEmpty) defaultSaveDir = _pakDmDefaultDir;
     } catch (_) {
-      defaultSaveDir = Directory.current.path;
+      _pakDmDefaultDir = buildPakDmDir(Directory.current.path);
+      if (defaultSaveDir.isEmpty) defaultSaveDir = _pakDmDefaultDir;
     }
   }
 
@@ -293,12 +323,39 @@ class DownloadController extends ChangeNotifier {
           }
         }
         proMode = raw['proMode'] as bool? ?? true;
+        welcomeShown = raw['welcomeShown'] as bool? ?? false;
+        customSaveDirSet = raw['customSaveDirSet'] as bool? ?? false;
         defaultMaxConnections =
             (raw['defaultMaxConnections'] as num?)?.toInt() ?? 8;
         globalSpeedLimitKbps =
             (raw['globalSpeedLimitKbps'] as num?)?.toInt() ?? 0;
-        final savedDir = raw['defaultSaveDir']?.toString() ?? '';
-        if (savedDir.isNotEmpty) defaultSaveDir = savedDir;
+        final savedDup = raw['duplicateRule']?.toString();
+        if (savedDup == 'rename' ||
+            savedDup == 'overwrite' ||
+            savedDup == 'skip') {
+          duplicateRule = savedDup!;
+        }
+        final savedDir = raw['defaultSaveDir']?.toString().trim() ?? '';
+        if (savedDir.isNotEmpty) {
+          final normSaved =
+              savedDir.replaceAll(RegExp(r'[/\\]+$'), '').toLowerCase();
+          final normPakParent = _pakDmDefaultDir.isNotEmpty
+              ? Directory(_pakDmDefaultDir)
+                  .parent
+                  .path
+                  .replaceAll(RegExp(r'[/\\]+$'), '')
+                  .toLowerCase()
+              : '';
+          final isLegacyDefault = !customSaveDirSet &&
+              (normSaved == '/storage/emulated/0/download/pakdownloadmanager' ||
+                  normSaved == '/storage/emulated/0/download' ||
+                  (normPakParent.isNotEmpty && normSaved == normPakParent));
+          if (!isLegacyDefault) {
+            defaultSaveDir = savedDir;
+          } else if (_pakDmDefaultDir.isNotEmpty) {
+            defaultSaveDir = _pakDmDefaultDir;
+          }
+        }
         final exts = raw['browserCaptureExts']?.toString();
         if (exts != null && exts.trim().isNotEmpty) {
           browserCaptureExts = exts.trim();
@@ -321,6 +378,9 @@ class DownloadController extends ChangeNotifier {
       final tmp = File('${file.path}.tmp');
       final payload = jsonEncode({
         'proMode': proMode,
+        'welcomeShown': welcomeShown,
+        'customSaveDirSet': customSaveDirSet,
+        'duplicateRule': duplicateRule,
         'defaultMaxConnections': defaultMaxConnections,
         'globalSpeedLimitKbps': globalSpeedLimitKbps,
         'defaultSaveDir': defaultSaveDir,
@@ -389,6 +449,9 @@ class DownloadController extends ChangeNotifier {
     final dir = (saveDir != null && saveDir.trim().isNotEmpty)
         ? saveDir.trim()
         : defaultSaveDir;
+    try {
+      Directory(dir).createSync(recursive: true);
+    } catch (_) {}
 
     final activeReserved = <String>{
       for (final it in _items)
@@ -1075,7 +1138,14 @@ class DownloadController extends ChangeNotifier {
     if (pHost != null) proxyHost = pHost;
     if (pPort != null) proxyPort = pPort;
     if (saveDir.trim().isNotEmpty) {
-      defaultSaveDir = saveDir.trim();
+      final clean = saveDir.trim();
+      defaultSaveDir = clean;
+      customSaveDirSet =
+          clean.replaceAll(RegExp(r'[/\\]+$'), '').toLowerCase() !=
+              _pakDmDefaultDir.replaceAll(RegExp(r'[/\\]+$'), '').toLowerCase();
+      try {
+        Directory(clean).createSync(recursive: true);
+      } catch (_) {}
     }
     notifyListeners();
     _saveState();

@@ -1,4 +1,4 @@
-package com.pakdm.pak_download_manager
+﻿package com.madreesdigipro.pakdm
 
 import android.Manifest
 import android.annotation.SuppressLint

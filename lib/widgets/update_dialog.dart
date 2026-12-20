@@ -1,10 +1,8 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:pak_download_manager/services/update_service.dart';
 
-/// Displays an update prompt and streams the APK download with % and MB progress.
+/// Displays an update prompt and streams the platform installer (APK on Android,
+/// Setup EXE on Windows) with live % and MB progress, then launches in-place.
 class UpdateDialog extends StatefulWidget {
   final AppUpdateInfo info;
 
@@ -34,20 +32,6 @@ class _UpdateDialogState extends State<UpdateDialog> {
   }
 
   Future<void> _startUpdate() async {
-    if (Platform.isAndroid && widget.info.downloadUrl.isNotEmpty) {
-      try {
-        const ch = MethodChannel('com.pakdm/share');
-        await ch.invokeMethod('openUrl', widget.info.downloadUrl);
-        if (mounted) Navigator.of(context).pop();
-        return;
-      } catch (e) {
-        if (mounted) {
-          setState(() => _error = 'Could not open update URL: $e');
-        }
-        return;
-      }
-    }
-
     setState(() {
       _downloading = true;
       _error = null;
@@ -96,10 +80,15 @@ class _UpdateDialogState extends State<UpdateDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (!_downloading) ...[
-            Text(
-              widget.info.body.isNotEmpty
-                  ? widget.info.body
-                  : 'A new version (${widget.info.tagName}) is ready to install.',
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 240),
+              child: SingleChildScrollView(
+                child: Text(
+                  widget.info.body.isNotEmpty
+                      ? widget.info.body
+                      : 'A new version (${widget.info.tagName}) is ready to install.',
+                ),
+              ),
             ),
             if (widget.info.assetSize > 0) ...[
               const SizedBox(height: 8),

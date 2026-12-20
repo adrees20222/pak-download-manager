@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:pak_download_manager/services/autostart_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/widgets/vault_dialog.dart';
+import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
 
 class SettingsDialog extends StatefulWidget {
   final DownloadController controller;
@@ -243,12 +244,32 @@ class _SettingsDialogState extends State<SettingsDialog>
                   // 3. Save & Browser
                   ListView(
                     children: [
-                      TextField(
-                        controller: _dirCtrl,
-                        decoration: const InputDecoration(
-                          labelText: 'Default download folder',
-                          border: OutlineInputBorder(),
-                        ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _dirCtrl,
+                              decoration: const InputDecoration(
+                                labelText: 'Default download folder',
+                                helperText: 'Default: Downloads/PakDM',
+                                border: OutlineInputBorder(),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Tooltip(
+                            message: 'Reset to Downloads/PakDM',
+                            child: OutlinedButton(
+                              onPressed: () {
+                                setState(() {
+                                  _dirCtrl.text =
+                                      widget.controller.pakDmDefaultDir;
+                                });
+                              },
+                              child: const Text('PakDM'),
+                            ),
+                          ),
+                        ],
                       ),
                       const SizedBox(height: 12),
                       DropdownButtonFormField<String>(
@@ -289,16 +310,14 @@ class _SettingsDialogState extends State<SettingsDialog>
                       if (Platform.isWindows) ...[
                         const SizedBox(height: 14),
                         OutlinedButton.icon(
-                          onPressed: () async {
-                            final exeDir = File(Platform.resolvedExecutable).parent.path;
-                            final extDir = '$exeDir\\extension';
-                            if (await Directory(extDir).exists()) {
-                              await Process.run('explorer', [extDir]);
-                            }
-                            await Process.run('cmd', ['/c', 'start', 'chrome://extensions']);
+                          onPressed: () {
+                            WelcomeSetupDialog.show(
+                              context,
+                              defaultSaveDir: widget.controller.defaultSaveDir,
+                            );
                           },
                           icon: const Icon(Icons.extension_outlined),
-                          label: const Text('Setup Browser Extension (Chrome / Edge)'),
+                          label: const Text('Browser Extension Setup Guide (Chrome / Edge / Brave)'),
                         ),
                       ],
                     ],

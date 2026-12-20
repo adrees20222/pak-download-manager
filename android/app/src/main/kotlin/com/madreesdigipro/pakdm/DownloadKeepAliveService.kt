@@ -1,4 +1,4 @@
-package com.pakdm.pak_download_manager
+﻿package com.madreesdigipro.pakdm
 
 import android.app.Notification
 import android.app.NotificationChannel

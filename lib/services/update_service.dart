@@ -303,7 +303,17 @@ class UpdateService {
         await Process.start(filePath, [], mode: ProcessStartMode.detached);
         exit(0);
       } else {
-        await OpenFilex.open(filePath);
+        final openRes = await OpenFilex.open(
+          filePath,
+          type: filePath.toLowerCase().endsWith('.apk')
+              ? 'application/vnd.android.package-archive'
+              : null,
+        );
+        if (openRes.type != ResultType.done) {
+          throw Exception(
+            'Could not launch installer (${openRes.message}). Please allow "Install unknown apps" for Pak Download Manager.',
+          );
+        }
       }
       return filePath;
     } finally {

@@ -28,6 +28,7 @@ import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 import 'package:pak_download_manager/widgets/settings_dialog.dart';
 import 'package:pak_download_manager/widgets/update_dialog.dart';
 import 'package:pak_download_manager/widgets/vault_dialog.dart';
+import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -91,6 +92,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   static const _shareChannel = MethodChannel('com.pakdm/share');
   static const _windowChannel = MethodChannel('com.pakdm/window');
   final DownloadController _controller = DownloadController();
+  final ValueNotifier<bool> _extensionConnected = ValueNotifier<bool>(false);
   late final LocalIpcServer _ipc;
   late final WifiHandoffService _handoff;
   Timer? _clipboardTimer;
@@ -104,9 +106,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _controller.init();
+    _initControllerAndWelcome();
     _ipc = LocalIpcServer(
       onCapture: _handleBrowserCapture,
+      onExtensionPing: () {
+        if (!_extensionConnected.value) {
+          _extensionConnected.value = true;
+        }
+      },
       getConfig: () => {
         'captureExts': _controller.browserCaptureExts
             .split(RegExp(r'[\s,;]+'))
@@ -130,6 +137,35 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _initAndroidShareListener();
     _initClipboardWatcher();
     _checkUpdatesSilently();
+  }
+
+  Future<void> _initControllerAndWelcome() async {
+    await _controller.init();
+    if (!mounted ||
+        _controller.welcomeShown ||
+        Platform.environment.containsKey('FLUTTER_TEST')) {
+      return;
+    }
+    if (Platform.isWindows) {
+      try {
+        final hidden =
+            await _windowChannel.invokeMethod<bool>('isHidden') ?? false;
+        if (hidden) return;
+      } catch (_) {}
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _controller.welcomeShown) return;
+      _openWelcomeGuide();
+    });
+  }
+
+  void _openWelcomeGuide() {
+    WelcomeSetupDialog.show(
+      context,
+      defaultSaveDir: _controller.defaultSaveDir,
+      extensionConnected: _extensionConnected,
+      onFinished: _controller.markWelcomeShown,
+    );
   }
 
   void _initClipboardWatcher() {
@@ -253,11 +289,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _lastClipboardUrl = url;
     _suppressClipboardUntil = DateTime.now().add(const Duration(seconds: 4));
 
-    // Confirmed downloads coming back from the separate popup window
+    // Confirmed downloads coming back from the separate popup window.
+    // Keep the main window minimized in the system tray if it was hidden so
+    // background downloads never interrupt the user's current browser window.
     if (payload['confirmed'] == true) {
+      var windowHidden = false;
       if (Platform.isWindows) {
         try {
-          await _windowChannel.invokeMethod('showAndFocus');
+          windowHidden =
+              await _windowChannel.invokeMethod<bool>('isHidden') ?? false;
         } catch (_) {}
       }
       if (payload['kind'] == 'media_playlist' && payload['entries'] is List) {
@@ -278,7 +318,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
           }
         }
-        if (firstId > 0 && mounted) {
+        if (firstId > 0 && mounted && !windowHidden) {
           await DownloadProgressDialog.show(
             context,
             controller: _controller,
@@ -298,7 +338,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         referer: payload['referer']?.toString(),
         cookies: payload['cookies']?.toString(),
       );
-      if (uiId > 0 && mounted) {
+      if (uiId > 0 && mounted && !windowHidden) {
         await DownloadProgressDialog.show(
           context,
           controller: _controller,
@@ -395,6 +435,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _clipboardTimer?.cancel();
     _ipc.stop();
     _handoff.stopReceiver();
+    _extensionConnected.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -600,6 +641,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             context,
             nativeEngineLoaded: _controller.engineReady,
             onCheckUpdates: _checkUpdatesManually,
+            onOpenSetupGuide: _openWelcomeGuide,
           );
         }
 

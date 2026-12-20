@@ -11,8 +11,13 @@ class LocalIpcServer {
 
   final void Function(Map<String, dynamic> payload) onCapture;
   final Map<String, dynamic> Function()? getConfig;
+  final void Function()? onExtensionPing;
 
-  LocalIpcServer({required this.onCapture, this.getConfig});
+  LocalIpcServer({
+    required this.onCapture,
+    this.getConfig,
+    this.onExtensionPing,
+  });
 
   Future<void> start() async {
     if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
@@ -73,6 +78,9 @@ class LocalIpcServer {
       final origin = req.headers.value('origin') ?? '';
       final isExtension = origin.startsWith('chrome-extension://') ||
           origin.startsWith('moz-extension://');
+      if (isExtension) {
+        onExtensionPing?.call();
+      }
       if (origin.isNotEmpty && !isExtension) {
         req.response.statusCode = HttpStatus.forbidden;
         await req.response.close();
