@@ -1003,7 +1003,14 @@ class _DownloadCard extends StatelessWidget {
               ),
               const SizedBox(height: 8),
             ],
-            LinearProgressIndicator(value: progress),
+            LinearProgressIndicator(
+              value: item.status == DownloadItemStatus.running
+                  ? progress
+                  : (progress ?? 0.0),
+              color: item.status == DownloadItemStatus.failed
+                  ? Theme.of(context).colorScheme.error
+                  : null,
+            ),
             if (proMode && item.segments.isNotEmpty) ...[
               const SizedBox(height: 6),
               SizedBox(

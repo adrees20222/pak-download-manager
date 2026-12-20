@@ -104,7 +104,15 @@ class DownloadProgressDialog extends StatelessWidget {
                   value: '${item.activeConnections} / ${item.maxConnections}',
                 ),
                 const SizedBox(height: 12),
-                LinearProgressIndicator(value: progress, minHeight: 8),
+                LinearProgressIndicator(
+                  value: item.status == DownloadItemStatus.running
+                      ? progress
+                      : (progress ?? 0.0),
+                  color: item.status == DownloadItemStatus.failed
+                      ? Theme.of(context).colorScheme.error
+                      : null,
+                  minHeight: 8,
+                ),
                 if (item.segments.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   SizedBox(

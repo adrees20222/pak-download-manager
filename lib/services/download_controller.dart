@@ -1157,10 +1157,16 @@ class DownloadController extends ChangeNotifier {
         notifyListeners();
         _saveState();
       } else {
+        final err = stderrBuf.toString().trim();
+        final fallbackSelector = isAudioOnly ? 'ba/b' : 'bv*+ba/b';
+        if (err.contains('Requested format is not available') &&
+            formatSelector != fallbackSelector) {
+          await _startYtDlpDownload(item, pageUrl, fallbackSelector);
+          return;
+        }
         item.status = DownloadItemStatus.failed;
         item.speedBps = 0;
         item.activeConnections = 0;
-        final err = stderrBuf.toString().trim();
         item.error = err.isNotEmpty ? err.split('\n').last : 'yt-dlp exit $code';
         notifyListeners();
         _saveState();

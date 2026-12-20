@@ -235,18 +235,23 @@ class MediaService {
             extension: audioExt,
             sizeBytes: size,
             directUrl: fUrl,
-            formatSelector: f['format_id']?.toString() ?? 'ba/b',
+            formatSelector: f['format_id'] != null
+                ? '${f['format_id']}/ba/b'
+                : 'ba/b',
           );
         }
       } else if (vcodec != 'none' && acodec != 'none') {
         final h = (f['height'] as num?)?.toInt() ?? 0;
         if (h > 0 && (ext == 'mp4' || !muxedByHeight.containsKey(h))) {
+          final fid = f['format_id']?.toString();
           muxedByHeight[h] = MediaFormatOption(
             label: '${h}p Video + Audio (${ext.toUpperCase()})',
             extension: ext,
             sizeBytes: size,
             directUrl: fUrl,
-            formatSelector: f['format_id']?.toString(),
+            formatSelector: fid != null
+                ? '$fid/bv*[height<=$h]+ba/b[height<=$h]/b'
+                : 'bv*[height<=$h]+ba/b[height<=$h]/b',
           );
         }
       } else if (vcodec != 'none' && acodec == 'none') {
@@ -261,7 +266,9 @@ class MediaService {
                 : size,
             directUrl: fUrl,
             audioUrl: bestM4a?.directUrl,
-            formatSelector: fid != null ? '$fid+ba/b' : 'bv*[height<=$h]+ba/b',
+            formatSelector: fid != null
+                ? '$fid+ba/bv*[height<=$h]+ba/b[height<=$h]/b'
+                : 'bv*[height<=$h]+ba/b[height<=$h]/b',
           );
         }
       }
@@ -278,6 +285,7 @@ class MediaService {
             sizeBytes: v.sizeBytes,
             directUrl: v.directUrl,
             audioUrl: bestM4a.directUrl,
+            formatSelector: v.formatSelector,
           );
         }
       }
