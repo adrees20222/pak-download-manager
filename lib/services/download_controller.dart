@@ -580,8 +580,9 @@ class DownloadController extends ChangeNotifier {
         item.totalBytes = total;
         item.downloadedBytes = 0;
         item.activeConnections = conns;
-        raf = await partFile.open(mode: FileMode.write);
-        await raf.truncate(total);
+        final outRaf = await partFile.open(mode: FileMode.write);
+        raf = outRaf;
+        await outRaf.truncate(total);
 
         final partSize = (total / conns).ceil();
         final segStarts = List<int>.generate(conns, (i) => i * partSize);
@@ -619,8 +620,8 @@ class DownloadController extends ChangeNotifier {
         Future<void> writeAt(int offset, List<int> data) {
           writeChain = writeChain.then((_) async {
             if (raf == null) return;
-            await raf.setPosition(offset);
-            await raf.writeFrom(data);
+            await outRaf.setPosition(offset);
+            await outRaf.writeFrom(data);
           });
           return writeChain;
         }
@@ -653,8 +654,8 @@ class DownloadController extends ChangeNotifier {
           }
         }));
         await writeChain;
-        await raf.flush();
-        await raf.close();
+        await outRaf.flush();
+        await outRaf.close();
         raf = null;
 
         if (_dartCancelFlags[item.uiId] == true) {
