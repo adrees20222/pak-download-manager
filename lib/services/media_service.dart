@@ -871,11 +871,9 @@ class MediaService {
         }
       } catch (_) {}
 
-      // 4. Try ddinstagram / vxinstagram / kkinstagram public proxy fallbacks
+      // 4. Try ddinstagram / kkinstagram public proxy fallbacks
       for (final proxyUrl in [
-        'https://d.ddinstagram.com/reel/$code/',
         'https://www.ddinstagram.com/reel/$code/',
-        'https://www.vxinstagram.com/reel/$code/',
         'https://www.kkinstagram.com/reel/$code/',
       ]) {
         try {
@@ -884,7 +882,7 @@ class MediaService {
                 Uri.parse(proxyUrl),
                 headers: {'User-Agent': 'TelegramBot (like TwitterBot)'},
               )
-              .timeout(const Duration(seconds: 12));
+              .timeout(const Duration(seconds: 5));
           if (ddResp.statusCode == 200) {
             final ogVid = RegExp(
               r'''<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']''',

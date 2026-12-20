@@ -1,7 +1,13 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 /// Lightweight VidMate-style Page Link Sniffer: scans any webpage for
 /// video, audio, archive, and document links without a heavy WebView.
@@ -36,6 +42,93 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
   List<String> _links = const [];
   bool _loading = false;
   String _status = '';
+  WebViewController? _webCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    if (Platform.isAndroid) {
+      final ctrl = WebViewController()
+        ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..setNavigationDelegate(
+          NavigationDelegate(
+            onPageStarted: (u) {
+              if (mounted) {
+                setState(() {
+                  _loading = true;
+                  _urlCtrl.text = u;
+                  _status = 'Loading page...';
+                });
+              }
+            },
+            onPageFinished: (u) {
+              if (mounted) {
+                setState(() {
+                  _loading = false;
+                  _status = 'Play the video, then tap Capture Video.';
+                });
+              }
+            },
+          ),
+        );
+      final initial = widget.initialUrl?.trim() ?? '';
+      if (initial.startsWith('http')) {
+        ctrl.loadRequest(Uri.parse(initial));
+      }
+      _webCtrl = ctrl;
+    }
+  }
+
+  Future<void> _captureFromWebView() async {
+    final ctrl = _webCtrl;
+    if (ctrl == null) return;
+    try {
+      final raw = await ctrl.runJavaScriptReturningResult('''
+        (function() {
+          var v = document.querySelector('video');
+          var src = (v && (v.currentSrc || v.src)) || '';
+          if (!src) {
+            var s = document.querySelector('video source');
+            if (s && s.src) src = s.src;
+          }
+          if (!src) {
+            var m = document.querySelector('meta[property="og:video"]');
+            if (m && m.content) src = m.content;
+          }
+          return JSON.stringify({url: src, title: document.title || 'video'});
+        })();
+      ''');
+      var text = raw.toString();
+      if (text.startsWith('"') && text.endsWith('"')) {
+        text = jsonDecode(text).toString();
+      }
+      final parsed = jsonDecode(text);
+      final vidUrl = (parsed is Map ? parsed['url'] : '')?.toString() ?? '';
+      final title = (parsed is Map ? parsed['title'] : '')?.toString() ?? '';
+      if (!vidUrl.startsWith('http')) {
+        if (mounted) {
+          setState(() => _status = 'No playing video found yet. Tap Play on the video first.');
+        }
+        return;
+      }
+      final safeName = '${MediaService.sanitizeTitle(title)}.mp4';
+      final uiId = widget.controller.addDownload(
+        url: vidUrl,
+        filename: safeName,
+        referer: _urlCtrl.text.trim(),
+      );
+      if (mounted && uiId > 0) {
+        Navigator.of(context).pop();
+        DownloadProgressDialog.show(
+          context,
+          controller: widget.controller,
+          uiId: uiId,
+        );
+      }
+    } catch (e) {
+      if (mounted) setState(() => _status = 'Capture failed: $e');
+    }
+  }
 
   static final _attrRegex = RegExp(
     r'''(?:href|src|data-src)\s*=\s*["']([^"']+)["']''',
@@ -130,8 +223,18 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
                 ),
                 const SizedBox(width: 8),
                 FilledButton(
-                  onPressed: _loading ? null : _sniff,
-                  child: const Text('Scan'),
+                  onPressed: _loading
+                      ? null
+                      : () {
+                          if (_webCtrl != null) {
+                            var raw = _urlCtrl.text.trim();
+                            if (!raw.startsWith('http')) raw = 'https://$raw';
+                            _webCtrl!.loadRequest(Uri.parse(raw));
+                          } else {
+                            _sniff();
+                          }
+                        },
+                  child: Text(_webCtrl != null ? 'Go' : 'Scan'),
                 ),
               ],
             ),
@@ -145,25 +248,38 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),
-                TextButton.icon(
-                  onPressed: _urlCtrl.text.trim().isEmpty
-                      ? null
-                      : () {
-                          final u = _urlCtrl.text.trim();
-                          Navigator.of(context).pop();
-                          MediaDownloadDialog.show(
-                            context,
-                            controller: widget.controller,
-                            initialUrl: u,
-                          );
-                        },
-                  icon: const Icon(Icons.video_library_outlined, size: 18),
-                  label: const Text('Media Extractor'),
-                ),
+                if (_webCtrl != null)
+                  FilledButton.icon(
+                    onPressed: _captureFromWebView,
+                    icon: const Icon(Icons.download_rounded, size: 18),
+                    label: const Text('Capture Video'),
+                  )
+                else
+                  TextButton.icon(
+                    onPressed: _urlCtrl.text.trim().isEmpty
+                        ? null
+                        : () {
+                            final u = _urlCtrl.text.trim();
+                            Navigator.of(context).pop();
+                            MediaDownloadDialog.show(
+                              context,
+                              controller: widget.controller,
+                              initialUrl: u,
+                            );
+                          },
+                    icon: const Icon(Icons.video_library_outlined, size: 18),
+                    label: const Text('Media Extractor'),
+                  ),
               ],
             ),
+            const SizedBox(height: 6),
             Expanded(
-              child: ListView.builder(
+              child: _webCtrl != null
+                  ? ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: WebViewWidget(controller: _webCtrl!),
+                    )
+                  : ListView.builder(
                 itemCount: _links.length,
                 itemBuilder: (_, i) {
                   final link = _links[i];

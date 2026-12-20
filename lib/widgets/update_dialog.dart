@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:pak_download_manager/services/update_service.dart';
 
 /// Displays an update prompt and streams the APK download with % and MB progress.
@@ -31,6 +34,20 @@ class _UpdateDialogState extends State<UpdateDialog> {
   }
 
   Future<void> _startUpdate() async {
+    if (Platform.isAndroid && widget.info.downloadUrl.isNotEmpty) {
+      try {
+        const ch = MethodChannel('com.pakdm/share');
+        await ch.invokeMethod('openUrl', widget.info.downloadUrl);
+        if (mounted) Navigator.of(context).pop();
+        return;
+      } catch (e) {
+        if (mounted) {
+          setState(() => _error = 'Could not open update URL: $e');
+        }
+        return;
+      }
+    }
+
     setState(() {
       _downloading = true;
       _error = null;

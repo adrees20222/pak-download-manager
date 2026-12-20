@@ -577,82 +577,6 @@ class DownloadController extends ChangeNotifier {
       item.activeConnections = 0;
       _notifyAndroidGallery(outPath);
       notifyListeners();
-    } catch (e) {
-      item.status = DownloadItemStatus.failed;
-      item.speedBps = 0;
-      item.activeConnections = 0;
-      item.error = e.toString();
-      notifyListeners();
-    } finally {
-      await sink?.close();
-      client.close();
-      _dartCancelFlags.remove(item.uiId);
-    }
-  }
-
-  Future<void> _startDartDownload(DownloadItem item) async {
-    _dartCancelFlags[item.uiId] = false;
-    final client = http.Client();
-    IOSink? sink;
-    try {
-      final uri = Uri.parse(item.url);
-      final req = http.Request('GET', uri);
-      req.headers['User-Agent'] =
-          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36';
-      final streamed = await client.send(req);
-      if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
-        throw HttpException('HTTP ${streamed.statusCode}');
-      }
-
-      item.totalBytes = streamed.contentLength ?? item.totalBytes;
-      item.activeConnections = 1;
-
-      final dir = Directory(item.saveDir);
-      await dir.create(recursive: true);
-      final outPath = '${dir.path}${Platform.pathSeparator}${item.filename}';
-      final partFile = File('$outPath.pak.part');
-      sink = partFile.openWrite();
-
-      var lastBytes = 0;
-      var lastTick = DateTime.now();
-
-      await for (final chunk in streamed.stream) {
-        if (_dartCancelFlags[item.uiId] == true) {
-          item.status = DownloadItemStatus.paused;
-          item.speedBps = 0;
-          item.activeConnections = 0;
-          notifyListeners();
-          _saveState();
-          return;
-        }
-        sink.add(chunk);
-        item.downloadedBytes += chunk.length;
-
-        final now = DateTime.now();
-        final ms = now.difference(lastTick).inMilliseconds;
-        if (ms >= 300) {
-          item.speedBps =
-              (((item.downloadedBytes - lastBytes) * 1000) / ms).round();
-          lastBytes = item.downloadedBytes;
-          lastTick = now;
-          notifyListeners();
-        }
-      }
-
-      await sink.flush();
-      await sink.close();
-      sink = null;
-
-      final target = File(outPath);
-      if (await target.exists()) await target.delete();
-      await partFile.rename(outPath);
-
-      item.finalPath = outPath;
-      item.status = DownloadItemStatus.completed;
-      item.speedBps = 0;
-      item.activeConnections = 0;
-      _notifyAndroidGallery(outPath);
-      notifyListeners();
       _saveState();
       await _muxAudioIfNeeded(item);
     } catch (e) {
@@ -668,6 +592,9 @@ class DownloadController extends ChangeNotifier {
       _dartCancelFlags.remove(item.uiId);
     }
   }
+
+  Future<void> _startDartDownload(DownloadItem item) =>
+      _startDartDownloadUrl(item, item.url);
 
   void pauseOrCancel(DownloadItem item) {
     _dartCancelFlags[item.uiId] = true;
@@ -1020,8 +947,14 @@ class DownloadController extends ChangeNotifier {
       }
 
       final req = http.Request('GET', Uri.parse(audioUrl));
-      req.headers['User-Agent'] =
+      req.headers['User-Agent'] = item.userAgent ??
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36';
+      if (item.referer != null && item.referer!.isNotEmpty) {
+        req.headers['Referer'] = item.referer!;
+      }
+      if (item.cookies != null && item.cookies!.isNotEmpty) {
+        req.headers['Cookie'] = item.cookies!;
+      }
       final resp = await client.send(req);
       if (resp.statusCode < 200 || resp.statusCode >= 300) return;
 
