@@ -17,55 +17,17 @@ class DownloadKeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        isRunning = true
         ensureChannels(this)
         val activeCount = intent?.getIntExtra("activeCount", 1) ?: 1
         val title = intent?.getStringExtra("title")
         val progress = intent?.getIntExtra("progress", -1) ?: -1
         val detail = intent?.getStringExtra("detail")
 
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            this.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pi = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        startForeground(
+            NOTIFICATION_ID,
+            buildProgressNotification(this, activeCount, title, progress, detail)
         )
-
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-
-        val notifTitle = if (!title.isNullOrBlank()) {
-            title
-        } else {
-            "Pak Download Manager"
-        }
-        val notifBody = if (!detail.isNullOrBlank()) {
-            detail
-        } else {
-            "Downloading $activeCount file${if (activeCount == 1) "" else "s"} in background..."
-        }
-
-        builder
-            .setContentTitle(notifTitle)
-            .setContentText(notifBody)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentIntent(pi)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-
-        if (progress in 0..100) {
-            builder.setProgress(100, progress, false)
-        } else {
-            builder.setProgress(100, 0, true)
-        }
-
-        startForeground(NOTIFICATION_ID, builder.build())
 
         if (wakeLock == null) {
             val pm = getSystemService(POWER_SERVICE) as PowerManager
@@ -80,6 +42,7 @@ class DownloadKeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         try {
             wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Exception) {}
@@ -91,6 +54,84 @@ class DownloadKeepAliveService : Service() {
         private const val CHANNEL_ID = "pakdm_bg_downloads"
         private const val EVENTS_CHANNEL_ID = "pakdm_download_events"
         private const val NOTIFICATION_ID = 41788
+
+        @Volatile
+        var isRunning: Boolean = false
+
+        fun buildProgressNotification(
+            ctx: Context,
+            activeCount: Int,
+            title: String?,
+            progress: Int,
+            detail: String?
+        ): Notification {
+            ensureChannels(ctx)
+            val openIntent = Intent(ctx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pi = PendingIntent.getActivity(
+                ctx,
+                0,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(ctx, CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(ctx)
+            }
+            val notifTitle = if (!title.isNullOrBlank()) title else "Pak Download Manager"
+            val notifBody = if (!detail.isNullOrBlank()) {
+                detail
+            } else {
+                "Downloading $activeCount file${if (activeCount == 1) "" else "s"} in background..."
+            }
+            builder
+                .setContentTitle(notifTitle)
+                .setContentText(notifBody)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            }
+            if (progress in 0..100) {
+                builder.setProgress(100, progress, false)
+            } else {
+                builder.setProgress(100, 0, true)
+            }
+            return builder.build()
+        }
+
+        fun updateProgress(
+            ctx: Context,
+            activeCount: Int,
+            title: String,
+            progress: Int,
+            detail: String
+        ) {
+            if (!isRunning) {
+                val svc = Intent(ctx, DownloadKeepAliveService::class.java).apply {
+                    putExtra("activeCount", activeCount)
+                    putExtra("title", title)
+                    putExtra("progress", progress)
+                    putExtra("detail", detail)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ctx.startForegroundService(svc)
+                } else {
+                    ctx.startService(svc)
+                }
+            } else {
+                val nm = ctx.getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(
+                    NOTIFICATION_ID,
+                    buildProgressNotification(ctx, activeCount, title, progress, detail)
+                )
+            }
+        }
 
         fun ensureChannels(ctx: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

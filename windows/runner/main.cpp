@@ -22,12 +22,27 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
 
+  bool is_popup = false;
+  for (const auto& arg : command_line_arguments) {
+    if (arg == "--popup") {
+      is_popup = true;
+      break;
+    }
+  }
+
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  FlutterWindow window(project);
-  Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1280, 720);
-  if (!window.Create(L"Pak Download Manager", origin, size)) {
+  FlutterWindow window(project, is_popup);
+  int sw = GetSystemMetrics(SM_CXSCREEN);
+  int sh = GetSystemMetrics(SM_CYSCREEN);
+  int w = is_popup ? 560 : 1280;
+  int h = is_popup ? 520 : 720;
+  Win32Window::Point origin(is_popup ? (sw - w) / 2 : 10,
+                            is_popup ? (sh - h) / 2 : 10);
+  Win32Window::Size size(w, h);
+  if (!window.Create(
+          is_popup ? L"Pak Download Manager - Capture" : L"Pak Download Manager",
+          origin, size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

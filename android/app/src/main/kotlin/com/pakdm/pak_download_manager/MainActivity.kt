@@ -100,17 +100,7 @@ class MainActivity : FlutterActivity() {
                     val title = args?.get("title") as? String ?: ""
                     val progress = (args?.get("progress") as? Number)?.toInt() ?: -1
                     val detail = args?.get("detail") as? String ?: ""
-                    val svc = Intent(this, DownloadKeepAliveService::class.java).apply {
-                        putExtra("activeCount", count)
-                        putExtra("title", title)
-                        putExtra("progress", progress)
-                        putExtra("detail", detail)
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        startForegroundService(svc)
-                    } else {
-                        startService(svc)
-                    }
+                    DownloadKeepAliveService.updateProgress(this, count, title, progress, detail)
                     result.success(true)
                 }
                 "showDownloadResult" -> {
@@ -284,24 +274,32 @@ class MainActivity : FlutterActivity() {
 
             override fun onPageFinished(view: WebView?, pageUrl: String?) {
                 if (finished) return
-                wv.evaluateJavascript(
-                    """
+                val probeJs = """
                     (function() {
                       var v = document.querySelector('video');
+                      if (v && v.currentSrc && v.currentSrc.indexOf('http') === 0) return v.currentSrc;
                       if (v && v.src && v.src.indexOf('http') === 0) return v.src;
                       var s = document.querySelector('video source');
                       if (s && s.src && s.src.indexOf('http') === 0) return s.src;
                       var m = document.querySelector('meta[property="og:video"]');
                       if (m && m.content && m.content.indexOf('http') === 0) return m.content;
+                      var btn = document.querySelector('a[role="button"], button, .EmbeddedMediaImage');
+                      if (btn && !window.__pakClicked) { window.__pakClicked = true; try { btn.click(); } catch(e) {} }
                       return '';
                     })();
-                    """.trimIndent()
-                ) { raw ->
-                    val cleaned = raw?.trim('"')?.replace("\\/", "/") ?: ""
-                    if (!finished && cleaned.startsWith("http")) {
-                        finish(cleaned, wv.title)
+                """.trimIndent()
+                fun pollDom(attempt: Int) {
+                    if (finished || attempt > 14) return
+                    wv.evaluateJavascript(probeJs) { raw ->
+                        val cleaned = raw?.trim('"')?.replace("\\/", "/") ?: ""
+                        if (!finished && cleaned.startsWith("http")) {
+                            finish(cleaned, wv.title)
+                        } else if (!finished) {
+                            handler.postDelayed({ pollDom(attempt + 1) }, 600L)
+                        }
                     }
                 }
+                pollDom(0)
             }
         }
 

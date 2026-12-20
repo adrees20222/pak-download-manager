@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -439,11 +440,11 @@ class MediaService {
 
       final videoId = VideoId(url);
       var videoTitle = 'youtube_${videoId.value}';
-      try {
-        final oe = await http
-            .get(Uri.parse(
-                'https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId.value}&format=json'))
-            .timeout(const Duration(seconds: 5));
+      final titleFuture = http
+          .get(Uri.parse(
+              'https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId.value}&format=json'))
+          .timeout(const Duration(seconds: 4))
+          .then((oe) {
         if (oe.statusCode == 200) {
           final oeJson = jsonDecode(oe.body);
           if (oeJson is Map && oeJson['title'] != null) {
@@ -451,26 +452,41 @@ class MediaService {
             if (t.isNotEmpty) videoTitle = t;
           }
         }
-      } catch (_) {}
+      }).catchError((_) {});
 
       StreamManifest? manifest;
-      for (final clients in [
+      final clientGroups = [
         [YoutubeApiClient.androidVr, YoutubeApiClient.tv],
         [YoutubeApiClient.safari],
         [YoutubeApiClient.ios, YoutubeApiClient.android],
-        [YoutubeApiClient.mweb],
-      ]) {
-        try {
-          final candidate = await yt.videos.streams
-              .getManifest(videoId, ytClients: clients)
-              .timeout(const Duration(seconds: 6));
-          if (manifest == null ||
-              (manifest.muxed.isEmpty && candidate.muxed.isNotEmpty)) {
-            manifest = candidate;
+      ];
+      final race = Completer<StreamManifest?>();
+      var remaining = clientGroups.length;
+      for (final clients in clientGroups) {
+        yt.videos.streams
+            .getManifest(videoId, ytClients: clients)
+            .timeout(const Duration(seconds: 6))
+            .then((candidate) {
+          if (!race.isCompleted &&
+              (candidate.muxed.isNotEmpty || candidate.videoOnly.isNotEmpty)) {
+            race.complete(candidate);
           }
-          if (manifest.muxed.isNotEmpty) break;
+        }).catchError((_) {}).whenComplete(() {
+          remaining--;
+          if (remaining == 0 && !race.isCompleted) {
+            race.complete(null);
+          }
+        });
+      }
+      manifest = await race.future;
+      if (manifest == null) {
+        try {
+          manifest = await yt.videos.streams
+              .getManifest(videoId, ytClients: [YoutubeApiClient.mweb])
+              .timeout(const Duration(seconds: 5));
         } catch (_) {}
       }
+      await titleFuture;
 
       if (manifest == null) {
         if (Platform.isAndroid) {

@@ -29,9 +29,20 @@ import 'package:pak_download_manager/widgets/settings_dialog.dart';
 import 'package:pak_download_manager/widgets/update_dialog.dart';
 import 'package:pak_download_manager/widgets/vault_dialog.dart';
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    final popupIdx = args.indexOf('--popup');
+    if (popupIdx >= 0 && popupIdx + 1 < args.length) {
+      try {
+        final rawJson = utf8.decode(base64Url.decode(args[popupIdx + 1]));
+        final decoded = jsonDecode(rawJson);
+        if (decoded is Map<String, dynamic> && decoded.containsKey('url')) {
+          runApp(PopupWindowApp(payload: decoded));
+          return;
+        }
+      } catch (_) {}
+    }
     try {
       final controller = await WindowController.fromCurrentEngine();
       if (controller.arguments.trim().isNotEmpty) {
@@ -296,6 +307,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             normalized['kind'] = 'download';
           }
         }
+        if (Platform.isWindows) {
+          final b64 = base64UrlEncode(utf8.encode(jsonEncode(normalized)));
+          await Process.start(
+            Platform.resolvedExecutable,
+            ['--popup', b64],
+            mode: ProcessStartMode.detached,
+          );
+          return;
+        }
         final popup = await WindowController.create(
           WindowConfiguration(
             arguments: jsonEncode(normalized),
@@ -303,13 +323,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ),
         );
         await popup.show();
-        if (Platform.isWindows) {
-          Future<void>.delayed(const Duration(milliseconds: 120), () async {
-            try {
-              await _windowChannel.invokeMethod('focusPopupWindow');
-            } catch (_) {}
-          });
-        }
         return;
       } catch (_) {
         // Fall back to in-app dialog if multi-window creation fails

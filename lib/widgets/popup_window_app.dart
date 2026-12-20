@@ -10,11 +10,11 @@ import '../services/media_service.dart';
 class PopupWindowApp extends StatelessWidget {
   const PopupWindowApp({
     super.key,
-    required this.windowController,
+    this.windowController,
     required this.payload,
   });
 
-  final WindowController windowController;
+  final WindowController? windowController;
   final Map<String, dynamic> payload;
 
   @override
@@ -42,11 +42,11 @@ class PopupWindowApp extends StatelessWidget {
 
 class _PopupCapturePage extends StatefulWidget {
   const _PopupCapturePage({
-    required this.windowController,
+    this.windowController,
     required this.payload,
   });
 
-  final WindowController windowController;
+  final WindowController? windowController;
   final Map<String, dynamic> payload;
 
   @override
@@ -75,9 +75,11 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
       text: filename.isNotEmpty ? filename : _deriveFallbackName(url),
     );
 
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      widget.windowController.show();
-    });
+    if (widget.windowController != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        widget.windowController?.show();
+      });
+    }
 
     if (_kind == 'media' && url.isNotEmpty) {
       _inspectMedia();
@@ -201,7 +203,11 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
         );
       }
 
-      await widget.windowController.hide();
+      if (widget.windowController != null) {
+        await widget.windowController!.hide();
+      } else {
+        exit(0);
+      }
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -246,7 +252,13 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           IconButton(
             tooltip: 'Close',
             icon: const Icon(Icons.close),
-            onPressed: () => widget.windowController.hide(),
+            onPressed: () {
+              if (widget.windowController != null) {
+                widget.windowController!.hide();
+              } else {
+                exit(0);
+              }
+            },
           ),
         ],
       ),
@@ -353,8 +365,11 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
                 TextButton(
-                  onPressed:
-                      _submitting ? null : () => widget.windowController.hide(),
+                  onPressed: _submitting
+                      ? null
+                      : () => widget.windowController != null
+                          ? widget.windowController!.hide()
+                          : exit(0),
                   child: const Text('Cancel'),
                 ),
                 const SizedBox(width: 8),

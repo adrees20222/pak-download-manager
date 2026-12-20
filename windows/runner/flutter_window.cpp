@@ -16,8 +16,8 @@ constexpr UINT kMenuOpen = 1001;
 constexpr UINT kMenuExit = 1002;
 }  // namespace
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project, bool is_popup)
+    : project_(project), is_popup_(is_popup) {}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -116,16 +116,19 @@ bool FlutterWindow::OnCreate() {
     this->Show();
   });
 
-  // Add System Tray icon so closing (X) minimizes to tray.
-  NOTIFYICONDATAW nid{};
-  nid.cbSize = sizeof(nid);
-  nid.hWnd = GetHandle();
-  nid.uID = kTrayId;
-  nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-  nid.uCallbackMessage = kTrayIconMsg;
-  nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
-  wcscpy_s(nid.szTip, L"Pak Download Manager");
-  Shell_NotifyIconW(NIM_ADD, &nid);
+  // Add System Tray icon so closing (X) minimizes to tray (main window only).
+  if (!is_popup_) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = GetHandle();
+    nid.uID = kTrayId;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = kTrayIconMsg;
+    nid.hIcon =
+        LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
+    wcscpy_s(nid.szTip, L"Pak Download Manager");
+    Shell_NotifyIconW(NIM_ADD, &nid);
+  }
 
   // Flutter can complete the first frame before the "show window" callback is
   // registered. The following call ensures a frame is pending to ensure the
@@ -136,11 +139,13 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
-  NOTIFYICONDATAW nid{};
-  nid.cbSize = sizeof(nid);
-  nid.hWnd = GetHandle();
-  nid.uID = kTrayId;
-  Shell_NotifyIconW(NIM_DELETE, &nid);
+  if (!is_popup_) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = GetHandle();
+    nid.uID = kTrayId;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+  }
 
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -165,7 +170,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_CLOSE:
-      ShowWindow(hwnd, SW_HIDE);
+      if (is_popup_) {
+        DestroyWindow(hwnd);
+      } else {
+        ShowWindow(hwnd, SW_HIDE);
+      }
       return 0;
 
     case kTrayIconMsg:

@@ -371,8 +371,11 @@ class DownloadController extends ChangeNotifier {
     final isHlsOrDash = lowerUrl.contains('.m3u8') || lowerUrl.contains('.mpd');
     final isDesktop =
         Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+    final isYouTubePage = sourcePageUrl != null &&
+        (sourcePageUrl.contains('youtube.com') ||
+            sourcePageUrl.contains('youtu.be'));
     final useManagedYtDlp = isDesktop &&
-        ((sourcePageUrl != null && ytDlpFormat != null) || isHlsOrDash);
+        ((isYouTubePage && ytDlpFormat != null) || isHlsOrDash);
 
     if (useManagedYtDlp) {
       _items.insert(0, item);
