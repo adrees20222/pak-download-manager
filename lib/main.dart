@@ -269,6 +269,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         audioUrl: payload['audioUrl']?.toString(),
         sourcePageUrl: payload['sourcePageUrl']?.toString(),
         ytDlpFormat: payload['ytDlpFormat']?.toString(),
+        userAgent: (payload['ua'] ?? payload['userAgent'])?.toString(),
+        referer: payload['referer']?.toString(),
+        cookies: payload['cookies']?.toString(),
       );
       if (uiId > 0 && mounted) {
         await DownloadProgressDialog.show(
@@ -327,6 +330,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         audioUrl: payload['audioUrl']?.toString(),
         sourcePageUrl: payload['sourcePageUrl']?.toString(),
         ytDlpFormat: payload['ytDlpFormat']?.toString(),
+        userAgent: (payload['ua'] ?? payload['userAgent'])?.toString(),
+        referer: payload['referer']?.toString(),
+        cookies: payload['cookies']?.toString(),
       );
       if (uiId > 0 && mounted) {
         await DownloadProgressDialog.show(

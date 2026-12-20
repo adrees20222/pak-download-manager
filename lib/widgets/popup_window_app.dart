@@ -186,6 +186,9 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           'audioUrl': _selectedFormat?.audioUrl,
           'sourcePageUrl': _kind == 'media' ? _urlCtrl.text.trim() : null,
           'ytDlpFormat': _selectedFormat?.formatSelector,
+          'userAgent': (widget.payload['ua'] ?? widget.payload['userAgent'])?.toString(),
+          'referer': widget.payload['referer']?.toString(),
+          'cookies': widget.payload['cookies']?.toString(),
         }));
       }
       final resp = await req.close();

@@ -24,6 +24,9 @@ struct StartRequest {
     filename: Option<String>,
     max_connections: Option<usize>,
     speed_limit_bps: Option<u64>,
+    user_agent: Option<String>,
+    referer: Option<String>,
+    cookies: Option<String>,
     expected_sha256: Option<String>,
 }
 
@@ -92,14 +95,20 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
         jobs.insert(id, cancel.clone());
     }
 
+    let defaults = DownloadConfig::default();
     let cfg = DownloadConfig {
         url: req.url,
         save_dir: PathBuf::from(req.save_dir),
         filename: req.filename,
         max_connections: req.max_connections.unwrap_or(8),
         speed_limit_bps: req.speed_limit_bps.unwrap_or(0),
+        user_agent: req
+            .user_agent
+            .filter(|s| !s.is_empty())
+            .unwrap_or(defaults.user_agent),
+        referer: req.referer.filter(|s| !s.is_empty()),
+        cookies: req.cookies.filter(|s| !s.is_empty()),
         expected_sha256: req.expected_sha256,
-        ..Default::default()
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ProgressSnapshot>();

@@ -135,6 +135,9 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
       audioUrl: fmt.audioUrl,
       sourcePageUrl: _urlCtrl.text.trim(),
       ytDlpFormat: fmt.formatSelector,
+      userAgent: fmt.userAgent,
+      referer: fmt.referer,
+      cookies: fmt.cookies,
     );
     if (uiId > 0 && mounted) {
       DownloadProgressDialog.show(

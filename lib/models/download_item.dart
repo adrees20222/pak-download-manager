@@ -79,6 +79,9 @@ class DownloadItem {
   int speedLimitBps;
   String? expectedSha256;
   String? audioUrl;
+  String? userAgent;
+  String? referer;
+  String? cookies;
   DownloadItemStatus status;
   String? error;
   String? finalPath;
@@ -101,6 +104,9 @@ class DownloadItem {
     this.speedLimitBps = 0,
     this.expectedSha256,
     this.audioUrl,
+    this.userAgent,
+    this.referer,
+    this.cookies,
     this.status = DownloadItemStatus.queued,
     this.error,
     this.finalPath,
@@ -152,6 +158,9 @@ class DownloadItem {
         'maxConnections': maxConnections,
         'speedLimitBps': speedLimitBps,
         'expectedSha256': expectedSha256,
+        'userAgent': userAgent,
+        'referer': referer,
+        'cookies': cookies,
         'status': status.name,
         'error': error,
         'finalPath': finalPath,
@@ -188,6 +197,9 @@ class DownloadItem {
       maxConnections: (json['maxConnections'] as num?)?.toInt() ?? 8,
       speedLimitBps: (json['speedLimitBps'] as num?)?.toInt() ?? 0,
       expectedSha256: json['expectedSha256']?.toString(),
+      userAgent: json['userAgent']?.toString(),
+      referer: json['referer']?.toString(),
+      cookies: json['cookies']?.toString(),
       status: parsedStatus,
       error: json['error']?.toString(),
       finalPath: json['finalPath']?.toString(),

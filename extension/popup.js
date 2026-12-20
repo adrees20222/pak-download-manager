@@ -56,6 +56,55 @@ grab.addEventListener("click", () => {
   });
 });
 
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes >= 1048576) return ` • ${(bytes / 1048576).toFixed(1)} MB`;
+  if (bytes >= 1024) return ` • ${(bytes / 1024).toFixed(0)} KB`;
+  return ` • ${bytes} B`;
+}
+
+function renderSniffedStreams(tab) {
+  if (!tab?.id) return;
+  chrome.runtime.sendMessage({ action: "getSniffedMedia", tabId: tab.id }, (res) => {
+    const items = res?.items || [];
+    if (items.length === 0) return;
+    linksEl.innerHTML = "";
+    const hdr = document.createElement("div");
+    hdr.className = "box-title";
+    hdr.textContent = `Live Sniffed Streams (${items.length})`;
+    linksEl.appendChild(hdr);
+    items.slice(0, 15).forEach((it) => {
+      const row = document.createElement("div");
+      row.className = "link-row";
+      const name = document.createElement("span");
+      name.className = "link-name";
+      const rawName = (it.url || "").split("/").pop().split("?")[0] || it.url;
+      const tag = (it.ext || it.mime || "stream").toUpperCase();
+      name.textContent = `[${tag}${formatBytes(it.size)}] ${rawName}`;
+      name.title = it.url;
+      const btn = document.createElement("button");
+      btn.className = "dl-btn";
+      btn.textContent = "Get";
+      btn.onclick = () => {
+        chrome.runtime.sendMessage(
+          { action: "downloadSniffed", item: it, tabUrl: tab.url || "" },
+          () => {
+            btn.textContent = "Sent";
+            btn.disabled = true;
+          }
+        );
+      };
+      row.appendChild(name);
+      row.appendChild(btn);
+      linksEl.appendChild(row);
+    });
+  });
+}
+
+chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+  if (tabs[0]) renderSniffedStreams(tabs[0]);
+});
+
 scanBtn.addEventListener("click", () => {
   linksEl.textContent = "Scanning page...";
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
@@ -65,7 +114,7 @@ scanBtn.addEventListener("click", () => {
       {
         target: { tabId: tab.id },
         func: () => {
-          const exts = /\.(mp4|mkv|webm|mp3|m4a|flac|zip|rar|7z|pdf|apk|exe|msi|iso)(\?|$)/i;
+          const exts = /\.(mp4|mkv|webm|mp3|m4a|flac|m3u8|mpd|zip|rar|7z|pdf|apk|exe|msi|iso)(\?|$)/i;
           const found = new Set();
           document.querySelectorAll("a[href], video source[src], video[src], audio[src]").forEach((el) => {
             const u = el.href || el.src;
@@ -92,7 +141,7 @@ scanBtn.addEventListener("click", () => {
           btn.className = "dl-btn";
           btn.textContent = "Get";
           btn.onclick = () => {
-            chrome.runtime.sendMessage({ action: "downloadDirect", url: u }, () => {
+            chrome.runtime.sendMessage({ action: "downloadDirect", url: u, tabUrl: tab.url || "" }, () => {
               btn.textContent = "Sent";
               btn.disabled = true;
             });

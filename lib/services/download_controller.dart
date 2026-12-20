@@ -279,6 +279,9 @@ class DownloadController extends ChangeNotifier {
     String? audioUrl,
     String? sourcePageUrl,
     String? ytDlpFormat,
+    String? userAgent,
+    String? referer,
+    String? cookies,
   }) {
     final trimmedUrl = _normalizeDownloadUrl(url.trim());
     if (trimmedUrl.isEmpty) return 0;
@@ -305,25 +308,35 @@ class DownloadController extends ChangeNotifier {
       expectedSha256:
           expectedSha256?.trim().isEmpty == true ? null : expectedSha256?.trim(),
       audioUrl: audioUrl?.trim().isEmpty == true ? null : audioUrl?.trim(),
+      userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
+      referer: referer?.trim().isEmpty == true ? null : referer?.trim(),
+      cookies: cookies?.trim().isEmpty == true ? null : cookies?.trim(),
       status: DownloadItemStatus.running,
     );
 
     final isTorrent = trimmedUrl.startsWith('magnet:') ||
         trimmedUrl.toLowerCase().endsWith('.torrent');
 
-    final useManagedYtDlp = (Platform.isWindows ||
-            Platform.isLinux ||
-            Platform.isMacOS) &&
-        sourcePageUrl != null &&
-        ytDlpFormat != null &&
-        (sourcePageUrl.contains('youtube.com') ||
-            sourcePageUrl.contains('youtu.be'));
+    final lowerUrl = trimmedUrl.toLowerCase();
+    final isHlsOrDash = lowerUrl.contains('.m3u8') || lowerUrl.contains('.mpd');
+    final isDesktop =
+        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+    final useManagedYtDlp = isDesktop &&
+        ((sourcePageUrl != null &&
+                ytDlpFormat != null &&
+                (sourcePageUrl.contains('youtube.com') ||
+                    sourcePageUrl.contains('youtu.be'))) ||
+            isHlsOrDash);
 
     if (useManagedYtDlp) {
       _items.insert(0, item);
       notifyListeners();
       _saveState();
-      _startYtDlpDownload(item, sourcePageUrl, ytDlpFormat);
+      _startYtDlpDownload(
+        item,
+        isHlsOrDash ? trimmedUrl : sourcePageUrl!,
+        isHlsOrDash ? (ytDlpFormat ?? 'bestvideo+bestaudio/best') : ytDlpFormat!,
+      );
       return item.uiId;
     }
 
@@ -343,6 +356,9 @@ class DownloadController extends ChangeNotifier {
             filename: filename?.trim().isEmpty == true ? null : filename?.trim(),
             maxConnections: item.maxConnections,
             speedLimitBps: item.speedLimitBps,
+            userAgent: item.userAgent,
+            referer: item.referer,
+            cookies: item.cookies,
             expectedSha256: item.expectedSha256,
           );
 
@@ -449,8 +465,14 @@ class DownloadController extends ChangeNotifier {
     IOSink? sink;
     try {
       final req = http.Request('GET', Uri.parse(directUrl));
-      req.headers['User-Agent'] =
+      req.headers['User-Agent'] = item.userAgent ??
           'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36';
+      if (item.referer != null && item.referer!.isNotEmpty) {
+        req.headers['Referer'] = item.referer!;
+      }
+      if (item.cookies != null && item.cookies!.isNotEmpty) {
+        req.headers['Cookie'] = item.cookies!;
+      }
       final streamed = await client.send(req);
       if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
         throw HttpException('HTTP ${streamed.statusCode}');
@@ -620,6 +642,9 @@ class DownloadController extends ChangeNotifier {
       filename: item.filename,
       maxConnections: item.maxConnections,
       speedLimitBps: item.speedLimitBps,
+      userAgent: item.userAgent,
+      referer: item.referer,
+      cookies: item.cookies,
       expectedSha256: item.expectedSha256,
     );
     if (engineId == 0) {
@@ -1048,6 +1073,18 @@ class DownloadController extends ChangeNotifier {
         '--no-warnings',
         '-f',
         formatSelector,
+        if (item.userAgent != null && item.userAgent!.isNotEmpty) ...[
+          '--user-agent',
+          item.userAgent!,
+        ],
+        if (item.referer != null && item.referer!.isNotEmpty) ...[
+          '--referer',
+          item.referer!,
+        ],
+        if (item.cookies != null && item.cookies!.isNotEmpty) ...[
+          '--add-header',
+          'Cookie:${item.cookies!}',
+        ],
         if (!isAudioOnly) ...['--merge-output-format', 'mp4'],
         if (tools.ffmpegPath != null) ...['--ffmpeg-location', tools.ffmpegPath!],
         '-o',

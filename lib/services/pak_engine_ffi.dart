@@ -85,6 +85,9 @@ class PakEngineFfi {
     String? filename,
     int maxConnections = 8,
     int speedLimitBps = 0,
+    String? userAgent,
+    String? referer,
+    String? cookies,
     String? expectedSha256,
   }) {
     if (_start == null) return 0;
@@ -94,6 +97,9 @@ class PakEngineFfi {
       'filename': filename,
       'max_connections': maxConnections,
       'speed_limit_bps': speedLimitBps,
+      if (userAgent != null && userAgent.isNotEmpty) 'user_agent': userAgent,
+      if (referer != null && referer.isNotEmpty) 'referer': referer,
+      if (cookies != null && cookies.isNotEmpty) 'cookies': cookies,
       'expected_sha256': expectedSha256,
     });
     final ptr = payload.toNativeUtf8();

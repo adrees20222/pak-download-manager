@@ -191,7 +191,16 @@ class MainActivity : FlutterActivity() {
             } catch (_: Exception) {}
             webView = null
             if (foundUrl != null) {
-                result.success(mapOf("url" to foundUrl, "title" to (title ?: "")))
+                val cm = android.webkit.CookieManager.getInstance()
+                val ck = cm.getCookie(foundUrl) ?: cm.getCookie(url) ?: ""
+                result.success(
+                    mapOf(
+                        "url" to foundUrl,
+                        "title" to (title ?: ""),
+                        "cookies" to ck,
+                        "referer" to url
+                    )
+                )
             } else {
                 result.success(null)
             }
@@ -199,7 +208,10 @@ class MainActivity : FlutterActivity() {
 
         fun isStreamUrl(u: String): Boolean {
             val l = u.lowercase()
-            return (l.contains(".mp4") || l.contains("videoplayback")) &&
+            return (l.contains(".mp4") ||
+                l.contains(".m3u8") ||
+                l.contains(".mpd") ||
+                l.contains("videoplayback")) &&
                 !l.contains("byteoversea") &&
                 !l.contains("ad_")
         }

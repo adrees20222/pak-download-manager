@@ -32,6 +32,9 @@ class MediaFormatOption {
   final String directUrl;
   final String? audioUrl;
   final String? formatSelector;
+  final String? cookies;
+  final String? referer;
+  final String? userAgent;
 
   const MediaFormatOption({
     required this.label,
@@ -40,6 +43,9 @@ class MediaFormatOption {
     required this.directUrl,
     this.audioUrl,
     this.formatSelector,
+    this.cookies,
+    this.referer,
+    this.userAgent,
   });
 
   String get sizeLabel {
@@ -918,15 +924,21 @@ class MediaService {
       if (!streamUrl.startsWith('http')) return null;
       final rawTitle = res?['title']?.toString().trim() ?? '';
       final title = rawTitle.isNotEmpty ? rawTitle : fallbackTitle;
+      final cookies = res?['cookies']?.toString();
+      final referer = res?['referer']?.toString();
       final size = await _probeContentLength(streamUrl);
+      final lower = streamUrl.toLowerCase();
+      final isM3u8 = lower.contains('.m3u8');
       return MediaInspectionResult(
         title: title,
         formats: [
           MediaFormatOption(
-            label: 'Video (MP4)',
-            extension: 'mp4',
+            label: isM3u8 ? 'Stream (HLS)' : 'Video (MP4)',
+            extension: isM3u8 ? 'mp4' : 'mp4',
             sizeBytes: size,
             directUrl: streamUrl,
+            cookies: cookies?.isNotEmpty == true ? cookies : null,
+            referer: referer?.isNotEmpty == true ? referer : null,
           ),
         ],
       );
