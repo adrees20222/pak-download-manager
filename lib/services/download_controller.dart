@@ -195,14 +195,58 @@ class DownloadController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  DateTime _lastAndroidNotifUpdate = DateTime.fromMillisecondsSinceEpoch(0);
+  final Set<int> _notifiedTerminalIds = <int>{};
+
   void _syncAndroidBackgroundService() {
     if (!Platform.isAndroid) return;
-    final active = activeCount;
     const ch = MethodChannel('com.pakdm/share');
+
+    // Fire one-shot completion or failure notifications for newly finished items.
+    for (final item in _items) {
+      if ((item.status == DownloadItemStatus.completed ||
+              item.status == DownloadItemStatus.failed) &&
+          !_notifiedTerminalIds.contains(item.uiId)) {
+        _notifiedTerminalIds.add(item.uiId);
+        final isError = item.status == DownloadItemStatus.failed;
+        ch.invokeMethod('showDownloadResult', {
+          'id': item.uiId,
+          'title': item.filename,
+          'body': isError
+              ? (item.error ?? 'Download failed')
+              : '${DownloadItem.formatBytes(item.downloadedBytes)} saved',
+          'isError': isError,
+        }).catchError((_) {});
+      }
+    }
+
+    final active = activeCount;
     if (active > 0) {
-      if (!_androidBgActive) {
+      final now = DateTime.now();
+      if (!_androidBgActive ||
+          now.difference(_lastAndroidNotifUpdate).inMilliseconds >= 900) {
         _androidBgActive = true;
-        ch.invokeMethod('startBackgroundService', active).catchError((_) {});
+        _lastAndroidNotifUpdate = now;
+        final current = _items.firstWhere(
+          (e) => e.status == DownloadItemStatus.running,
+          orElse: () => _items.first,
+        );
+        final tot = current.totalBytes;
+        final pct = (tot != null && tot > 0)
+            ? ((current.downloadedBytes * 100) / tot).clamp(0, 100).round()
+            : -1;
+        final pctLabel = pct >= 0 ? '$pct%' : '...';
+        final totLabel =
+            tot != null ? DownloadItem.formatBytes(tot) : 'Unknown';
+        final detail = active > 1
+            ? '$pctLabel • ${DownloadItem.formatBytes(current.speedBps)}/s • $active active'
+            : '$pctLabel • ${DownloadItem.formatBytes(current.speedBps)}/s • ${DownloadItem.formatBytes(current.downloadedBytes)} / $totLabel';
+        ch.invokeMethod('updateBackgroundProgress', {
+          'activeCount': active,
+          'title': current.filename,
+          'progress': pct,
+          'detail': detail,
+        }).catchError((_) {});
       }
     } else if (_androidBgActive) {
       _androidBgActive = false;
@@ -237,6 +281,12 @@ class DownloadController extends ChangeNotifier {
           final maxId =
               _items.fold<int>(0, (m, i) => i.uiId > m ? i.uiId : m);
           _nextUiId = maxId + 1;
+          for (final it in _items) {
+            if (it.status == DownloadItemStatus.completed ||
+                it.status == DownloadItemStatus.failed) {
+              _notifiedTerminalIds.add(it.uiId);
+            }
+          }
         }
         proMode = raw['proMode'] as bool? ?? true;
         defaultMaxConnections =
@@ -322,11 +372,7 @@ class DownloadController extends ChangeNotifier {
     final isDesktop =
         Platform.isWindows || Platform.isLinux || Platform.isMacOS;
     final useManagedYtDlp = isDesktop &&
-        ((sourcePageUrl != null &&
-                ytDlpFormat != null &&
-                (sourcePageUrl.contains('youtube.com') ||
-                    sourcePageUrl.contains('youtu.be'))) ||
-            isHlsOrDash);
+        ((sourcePageUrl != null && ytDlpFormat != null) || isHlsOrDash);
 
     if (useManagedYtDlp) {
       _items.insert(0, item);
@@ -511,6 +557,14 @@ class DownloadController extends ChangeNotifier {
       await sink.flush();
       await sink.close();
       sink = null;
+      if ((item.category == DownloadCategory.video ||
+              item.category == DownloadCategory.music) &&
+          item.downloadedBytes < 1024) {
+        if (await partFile.exists()) await partFile.delete();
+        throw Exception(
+          'Downloaded media was empty (${item.downloadedBytes} B). Stream may be protected or expired.',
+        );
+      }
       final target = File(outPath);
       if (await target.exists()) await target.delete();
       await partFile.rename(outPath);

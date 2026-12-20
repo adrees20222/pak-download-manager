@@ -313,6 +313,35 @@ class MediaService {
       ?bestM4a,
     ];
 
+    // Probe Content-Length for top formats when metadata omits filesize (e.g. Instagram).
+    final unknownIndices = <int>[
+      for (var i = 0; i < formats.length && i < 4; i++)
+        if (formats[i].sizeBytes == null) i,
+    ];
+    if (unknownIndices.isNotEmpty) {
+      await Future.wait(unknownIndices.map((idx) async {
+        final f = formats[idx];
+        final probed = await _probeContentLength(f.directUrl);
+        int? audioProbed;
+        if (f.audioUrl != null && f.audioUrl!.isNotEmpty) {
+          audioProbed = await _probeContentLength(f.audioUrl!);
+        }
+        if (probed != null) {
+          formats[idx] = MediaFormatOption(
+            label: f.label,
+            extension: f.extension,
+            sizeBytes: probed + (audioProbed ?? 0),
+            directUrl: f.directUrl,
+            audioUrl: f.audioUrl,
+            formatSelector: f.formatSelector,
+            cookies: f.cookies,
+            referer: f.referer,
+            userAgent: f.userAgent,
+          );
+        }
+      }));
+    }
+
     if (formats.isEmpty) {
       final fallbackUrl = (json['url'] ?? '').toString();
       if (fallbackUrl.startsWith('http')) {
@@ -434,7 +463,7 @@ class MediaService {
         try {
           final candidate = await yt.videos.streams
               .getManifest(videoId, ytClients: clients)
-              .timeout(const Duration(seconds: 12));
+              .timeout(const Duration(seconds: 6));
           if (manifest == null ||
               (manifest.muxed.isEmpty && candidate.muxed.isNotEmpty)) {
             manifest = candidate;
@@ -827,9 +856,11 @@ class MediaService {
         }
       } catch (_) {}
 
-      // 4. Try ddinstagram.com & kkinstagram.com public proxy fallbacks
+      // 4. Try ddinstagram / vxinstagram / kkinstagram public proxy fallbacks
       for (final proxyUrl in [
         'https://d.ddinstagram.com/reel/$code/',
+        'https://www.ddinstagram.com/reel/$code/',
+        'https://www.vxinstagram.com/reel/$code/',
         'https://www.kkinstagram.com/reel/$code/',
       ]) {
         try {
@@ -954,6 +985,7 @@ class MediaService {
       final cookies = res?['cookies']?.toString();
       final referer = res?['referer']?.toString();
       final size = await _probeContentLength(streamUrl);
+      if (size != null && size < 4096) return null;
       final lower = streamUrl.toLowerCase();
       final isM3u8 = lower.contains('.m3u8');
       return MediaInspectionResult(

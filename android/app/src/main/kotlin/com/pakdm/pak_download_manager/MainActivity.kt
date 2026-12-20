@@ -1,7 +1,9 @@
 package com.pakdm.pak_download_manager
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaMuxer
@@ -29,6 +31,11 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         extractSharedText(intent)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -85,6 +92,34 @@ class MainActivity : FlutterActivity() {
                 }
                 "stopBackgroundService" -> {
                     stopService(Intent(this, DownloadKeepAliveService::class.java))
+                    result.success(true)
+                }
+                "updateBackgroundProgress" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val count = (args?.get("activeCount") as? Number)?.toInt() ?: 1
+                    val title = args?.get("title") as? String ?: ""
+                    val progress = (args?.get("progress") as? Number)?.toInt() ?: -1
+                    val detail = args?.get("detail") as? String ?: ""
+                    val svc = Intent(this, DownloadKeepAliveService::class.java).apply {
+                        putExtra("activeCount", count)
+                        putExtra("title", title)
+                        putExtra("progress", progress)
+                        putExtra("detail", detail)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svc)
+                    } else {
+                        startService(svc)
+                    }
+                    result.success(true)
+                }
+                "showDownloadResult" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val id = (args?.get("id") as? Number)?.toInt() ?: 1
+                    val title = args?.get("title") as? String ?: "Download"
+                    val body = args?.get("body") as? String ?: ""
+                    val isError = args?.get("isError") as? Boolean ?: false
+                    DownloadKeepAliveService.showResultNotification(this, id, title, body, isError)
                     result.success(true)
                 }
                 "muxAudioVideo" -> {
@@ -208,12 +243,20 @@ class MainActivity : FlutterActivity() {
 
         fun isStreamUrl(u: String): Boolean {
             val l = u.lowercase()
-            return (l.contains(".mp4") ||
-                l.contains(".m3u8") ||
-                l.contains(".mpd") ||
-                l.contains("videoplayback")) &&
-                !l.contains("byteoversea") &&
-                !l.contains("ad_")
+            if (l.contains("byteoversea") ||
+                l.contains("ad_") ||
+                l.contains("doubleclick") ||
+                l.contains(".js") ||
+                l.contains(".css")
+            ) {
+                return false
+            }
+            if (l.contains("videoplayback")) {
+                // Reject YouTube tiny range/init preconnect probes (e.g., 31-byte range=0-30).
+                if (l.contains("range=") || l.contains("mime=audio")) return false
+                return l.contains("mime=video") || l.contains("clen=")
+            }
+            return l.contains(".mp4") || l.contains(".m3u8") || l.contains(".mpd")
         }
 
         val wv = WebView(this)
@@ -263,7 +306,12 @@ class MainActivity : FlutterActivity() {
         }
 
         handler.postDelayed({ finish(null, null) }, 11000L)
-        wv.loadUrl(url)
+        var loadTarget = url
+        if (url.contains("instagram.com/") && !url.contains("/embed")) {
+            val clean = url.split("?").first().trimEnd('/')
+            loadTarget = "$clean/embed/captioned/"
+        }
+        wv.loadUrl(loadTarget)
     }
 
     private fun extractSharedText(intent: Intent?) {
