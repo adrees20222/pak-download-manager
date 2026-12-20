@@ -21,10 +21,15 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
       - name: Install Rust & Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: android
       - name: Build Android Rust FFI (.so)
         run: |
           cargo install cargo-ndk
@@ -43,7 +48,12 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: windows
       - name: Build Rust FFI & Native Host
         run: |
           cd rust
@@ -66,7 +76,12 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: linux
       - name: Install Linux deps
         run: |
           sudo apt-get update
@@ -90,7 +105,12 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: macos
       - name: Build Rust & macOS App
         run: |
           (cd rust && cargo build --release -p pak-ffi -p pak-nmhost)

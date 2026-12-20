@@ -120,7 +120,13 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
       _selectedFormat = null;
     });
     try {
-      final res = await MediaService.inspectUrl(url);
+      final rawCookies = widget.payload['cookies']?.toString();
+      final res = await MediaService.inspectUrl(
+        url,
+        cookies: rawCookies != null && rawCookies.trim().isNotEmpty
+            ? rawCookies
+            : null,
+      );
       if (!mounted) return;
       setState(() {
         _inspect = res;

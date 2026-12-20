@@ -19,4 +19,21 @@ void main() {
     expect(args, contains('--sponsorblock-remove'));
     expect(args.last, 'https://www.tiktok.com/@user/video/123');
   });
+
+  test('MediaService.buildNetscapeCookieFile formats cookies safely', () {
+    final txt = MediaService.buildNetscapeCookieFile(
+      'sessionid=abc123; csrftoken=xyz789; bad\nname=val; malformed',
+      Uri.parse('https://www.instagram.com/reels/DeRxxUJxSgd/'),
+    );
+    expect(txt, startsWith('# Netscape HTTP Cookie File\n'));
+    expect(txt, contains('.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc123'));
+    expect(txt, contains('.instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\txyz789'));
+    expect(txt, isNot(contains('malformed')));
+    expect(txt, isNot(contains('bad\nname')));
+  });
+
+  test('MediaService.sanitizeTitle strips unsafe chars and trailing dots', () {
+    expect(MediaService.sanitizeTitle('...   '), 'video');
+    expect(MediaService.sanitizeTitle('My:Video*Name?.'), 'My_Video_Name');
+  });
 }

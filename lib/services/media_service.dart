@@ -116,21 +116,60 @@ class MediaService {
   static String sanitizeTitle(String title) {
     final cleaned = title
         .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '_')
-        .trim();
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim()
+        .replaceAll(RegExp(r'^[._\s]+|[._\s]+$'), '');
     if (cleaned.isEmpty) return 'video';
-    return cleaned.length > 90 ? cleaned.substring(0, 90) : cleaned;
+    return cleaned.length > 90 ? cleaned.substring(0, 90).trim() : cleaned;
+  }
+
+  /// Converts a browser `Cookie` header string into Netscape cookies.txt format
+  /// for temporary yt-dlp inspection (never persisted after inspection ends).
+  static String buildNetscapeCookieFile(String cookieHeader, Uri targetUri) {
+    final host = targetUri.host.toLowerCase();
+    final parts = host.split('.');
+    final domain = parts.length >= 2
+        ? '.${parts.sublist(parts.length - 2).join('.')}'
+        : host;
+    final buf = StringBuffer('# Netscape HTTP Cookie File\n');
+    for (final rawPair in cookieHeader.split(';')) {
+      final pair = rawPair.trim();
+      final eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      final name = pair.substring(0, eq).trim();
+      final val = pair.substring(eq + 1).trim();
+      if (name.isEmpty ||
+          name.contains('\n') ||
+          name.contains('\r') ||
+          name.contains('\t') ||
+          val.contains('\n') ||
+          val.contains('\r') ||
+          val.contains('\t')) {
+        continue;
+      }
+      buf.writeln('$domain\tTRUE\t/\tTRUE\t0\t$name\t$val');
+    }
+    return buf.toString();
   }
 
   static final Map<String, ({DateTime at, MediaInspectionResult result})> _cache = {};
 
   /// Inspects a YouTube, TikTok, Instagram, or Facebook URL and returns
   /// available resolutions with exact file sizes (or playlist items).
-  static Future<MediaInspectionResult> inspectUrl(String rawUrl) async {
+  /// Optional [cookies] are used strictly in-memory for authenticated/age-gated
+  /// desktop captures and are never cached or persisted.
+  static Future<MediaInspectionResult> inspectUrl(
+    String rawUrl, {
+    String? cookies,
+  }) async {
     final url = rawUrl.trim();
-    final cached = _cache[url];
-    if (cached != null &&
-        DateTime.now().difference(cached.at) < const Duration(minutes: 15)) {
-      return cached.result;
+    final hasCookies = cookies != null && cookies.trim().isNotEmpty;
+    if (!hasCookies) {
+      final cached = _cache[url];
+      if (cached != null &&
+          DateTime.now().difference(cached.at) < const Duration(minutes: 15)) {
+        return cached.result;
+      }
     }
 
     final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
@@ -140,32 +179,38 @@ class MediaService {
         isYouTube && url.contains('list=') && !url.contains('watch?v=');
 
     MediaInspectionResult res;
+    Object? instagramErr;
     if (isYouTube && !isYouTubePlaylist) {
       try {
         res = await _inspectYouTube(url);
-        _cache[url] = (at: DateTime.now(), result: res);
+        if (!hasCookies) _cache[url] = (at: DateTime.now(), result: res);
         return res;
       } catch (_) {
         // Fall through to yt-dlp on desktop if pure-Dart Innertube fails.
       }
     } else if (host.contains('instagram.com')) {
       try {
-        res = await _inspectInstagram(url);
-        _cache[url] = (at: DateTime.now(), result: res);
+        res = await _inspectInstagram(url, cookies: cookies);
+        if (!hasCookies) _cache[url] = (at: DateTime.now(), result: res);
         return res;
-      } catch (_) {
-        // Fall through to yt-dlp on desktop if Polaris fails.
+      } catch (e) {
+        instagramErr = e;
+        // Fall through to yt-dlp on desktop (with browser cookies if present).
       }
     }
 
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       try {
-        res = await _inspectWithYtDlp(url);
-        _cache[url] = (at: DateTime.now(), result: res);
+        res = await _inspectWithYtDlp(url, cookies: cookies);
+        if (!hasCookies) _cache[url] = (at: DateTime.now(), result: res);
         return res;
       } catch (_) {
         // Fall through to pure-Dart extractors if yt-dlp fails.
       }
+    }
+
+    if (host.contains('instagram.com') && instagramErr != null) {
+      throw instagramErr;
     }
 
     if (isYouTube) {
@@ -175,17 +220,20 @@ class MediaService {
     } else if (host.contains('x.com') || host.contains('twitter.com')) {
       res = await _inspectTwitter(url);
     } else if (host.contains('instagram.com')) {
-      res = await _inspectInstagram(url);
+      res = await _inspectInstagram(url, cookies: cookies);
     } else if (host.contains('snapchat.com')) {
       res = await _inspectSnapchat(url);
     } else {
       res = await _inspectGenericSocial(url);
     }
-    _cache[url] = (at: DateTime.now(), result: res);
+    if (!hasCookies) _cache[url] = (at: DateTime.now(), result: res);
     return res;
   }
 
-  static Future<MediaInspectionResult> _inspectWithYtDlp(String url) async {
+  static Future<MediaInspectionResult> _inspectWithYtDlp(
+    String url, {
+    String? cookies,
+  }) async {
     var tools = await detectTools();
     if (!tools.hasYtDlp && Platform.isWindows) {
       await installOrUpdateYtDlp();
@@ -196,11 +244,44 @@ class MediaService {
       throw Exception('yt-dlp not available');
     }
 
-    final proc = await Process.run(
-      ytDlp,
-      ['-J', '--ignore-config', '--no-warnings', '--flat-playlist', '--', url],
-      environment: {'PYTHONIOENCODING': 'utf-8'},
-    ).timeout(const Duration(seconds: 45));
+    File? tmpCookieFile;
+    final ProcessResult proc;
+    try {
+      final args = <String>[
+        '-J',
+        '--ignore-config',
+        '--no-warnings',
+        '--flat-playlist',
+      ];
+      final targetUri = Uri.tryParse(url);
+      if (cookies != null &&
+          cookies.trim().isNotEmpty &&
+          targetUri != null &&
+          targetUri.host.isNotEmpty) {
+        final content = buildNetscapeCookieFile(cookies, targetUri);
+        if (content.contains('\t')) {
+          final tmpDir = await getTemporaryDirectory();
+          tmpCookieFile = File(
+            '${tmpDir.path}${Platform.pathSeparator}pak_ck_${pid}_${DateTime.now().microsecondsSinceEpoch}.txt',
+          );
+          await tmpCookieFile.writeAsString(content, flush: true);
+          args.addAll(['--cookies', tmpCookieFile.path]);
+        }
+      }
+      args.addAll(['--', url]);
+
+      proc = await Process.run(
+        ytDlp,
+        args,
+        environment: {'PYTHONIOENCODING': 'utf-8'},
+      ).timeout(const Duration(seconds: 45));
+    } finally {
+      if (tmpCookieFile != null) {
+        try {
+          if (await tmpCookieFile.exists()) await tmpCookieFile.delete();
+        } catch (_) {}
+      }
+    }
 
     if (proc.exitCode != 0) {
       throw Exception(proc.stderr.toString().trim());
@@ -615,7 +696,14 @@ class MediaService {
       throw Exception('Could not extract TikTok video.');
     }
     final data = decoded['data'] as Map<String, dynamic>;
-    final title = (data['title'] ?? 'tiktok_video').toString();
+    final rawTitle = (data['title'] ?? '').toString().trim();
+    final videoId = (data['id'] ?? '').toString().trim();
+    final sanitized = rawTitle.isEmpty ? '' : sanitizeTitle(rawTitle);
+    final title = (sanitized.isNotEmpty && sanitized != 'video')
+        ? rawTitle
+        : (videoId.isNotEmpty
+            ? 'tiktok_$videoId'
+            : 'tiktok_${DateTime.now().millisecondsSinceEpoch}');
     final formats = <MediaFormatOption>[];
 
     Future<void> addIfValid(String label, String ext, dynamic rawUrl, dynamic sizeHint) async {
@@ -757,18 +845,44 @@ class MediaService {
     return _inspectGenericSocial(url);
   }
 
-  static Future<MediaInspectionResult> _inspectInstagram(String url) async {
+  static Future<MediaInspectionResult> _inspectInstagram(
+    String url, {
+    String? cookies,
+  }) async {
     final code = RegExp(
       r'instagram\.com/(?:reel|reels|p|tv)/([a-zA-Z0-9_-]+)',
       caseSensitive: false,
     ).firstMatch(url)?.group(1);
 
     if (code != null) {
+      // 0. If active browser session cookies are available (e.g. Chrome/Edge),
+      //    query Instagram's authenticated media info API first so age-gated &
+      //    followers-only Reels download in 1 click without logging in again.
+      if (cookies != null && cookies.contains('sessionid=')) {
+        try {
+          final authed = await _inspectInstagramAuthenticated(code, cookies);
+          if (authed != null) return authed;
+        } catch (_) {}
+      }
+
       // 1. Live-proven 3-step Instagram Polaris GraphQL session flow (no login needed)
+      bool isGated = false;
       try {
         final polaris = await _inspectInstagramPolaris(code);
-        if (polaris != null) return polaris;
+        if (polaris.result != null) return polaris.result!;
+        isGated = polaris.gated;
       } catch (_) {}
+
+      if (isGated) {
+        if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+          throw Exception(
+            'This Instagram Reel is age-gated or private. Open it while logged into Instagram in Chrome/Edge and click "Download with Pak".',
+          );
+        }
+        throw Exception(
+          'This Instagram Reel is age-gated or private. Tap "Open in Built-in Browser" below, sign in once, and tap Capture Video.',
+        );
+      }
 
       // 2. Try mobile ?__a=1&__d=dis endpoint
       try {
@@ -968,11 +1082,104 @@ class MediaService {
     return '';
   }
 
-  static Future<MediaInspectionResult?> _inspectInstagramPolaris(
+  static Future<MediaInspectionResult?> _inspectInstagramAuthenticated(
     String code,
+    String cookieHeader,
   ) async {
     final mediaId = _instagramShortcodeToMediaId(code);
     if (mediaId == null) return null;
+
+    const ua =
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    final csrf = RegExp(r'(?:^|;\s*)csrftoken=([^;]+)')
+        .firstMatch(cookieHeader)
+        ?.group(1);
+
+    final headers = <String, String>{
+      'User-Agent': ua,
+      'Cookie': cookieHeader,
+      'X-IG-App-ID': '936619743392459',
+      'X-ASBD-ID': '359341',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Origin': 'https://www.instagram.com',
+      'Referer': 'https://www.instagram.com/reels/$code/',
+      'Accept': '*/*',
+      if (csrf != null && csrf.isNotEmpty) 'X-CSRFToken': csrf,
+    };
+
+    for (final endpoint in [
+      'https://www.instagram.com/api/v1/media/$mediaId/info/',
+      'https://i.instagram.com/api/v1/media/$mediaId/info/',
+    ]) {
+      try {
+        final resp = await http
+            .get(Uri.parse(endpoint), headers: headers)
+            .timeout(const Duration(seconds: 12));
+        if (resp.statusCode != 200) continue;
+        final body = _decodeUtf8(resp);
+        if (!body.trimLeft().startsWith('{')) continue;
+        final j = jsonDecode(body);
+        if (j is! Map<String, dynamic>) continue;
+        final items = j['items'];
+        if (items is! List || items.isEmpty) continue;
+        final first = items.first;
+        if (first is! Map<String, dynamic>) continue;
+
+        final vvs = <dynamic>[
+          ...?((first['video_versions'] as List?)),
+        ];
+        if (vvs.isEmpty && first['carousel_media'] is List) {
+          for (final cm in (first['carousel_media'] as List).whereType<Map>()) {
+            if (cm['video_versions'] is List) {
+              vvs.addAll(cm['video_versions'] as List);
+            }
+          }
+        }
+        if (vvs.isEmpty) continue;
+
+        final owner = (first['user']?['username'] ?? '').toString().trim();
+        final title = owner.isNotEmpty ? 'Video by $owner' : 'instagram_$code';
+
+        final seenUrls = <String>{};
+        final rawOpts = <({String label, String url})>[];
+        for (final v in vvs.whereType<Map<String, dynamic>>()) {
+          final u = (v['url'] ?? '').toString().trim();
+          if (!u.startsWith('http') || !seenUrls.add(u)) continue;
+          final w = (v['width'] as num?)?.toInt() ?? 0;
+          final h = (v['height'] as num?)?.toInt() ?? 0;
+          final label = (w > 0 && h > 0)
+              ? '${h}p Video + Audio (${w}x$h MP4)'
+              : 'HD Reel Video + Audio (MP4)';
+          rawOpts.add((label: label, url: u));
+          if (rawOpts.length >= 3) break;
+        }
+        if (rawOpts.isEmpty) continue;
+
+        final sizes = await Future.wait(
+          rawOpts.map((o) => _probeContentLength(o.url)),
+        );
+        final formats = <MediaFormatOption>[
+          for (var i = 0; i < rawOpts.length; i++)
+            MediaFormatOption(
+              label: rawOpts[i].label,
+              extension: 'mp4',
+              sizeBytes: sizes[i],
+              directUrl: rawOpts[i].url,
+              userAgent: ua,
+            ),
+        ];
+        return MediaInspectionResult(title: title, formats: formats);
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  static Future<({MediaInspectionResult? result, bool gated})>
+      _inspectInstagramPolaris(
+    String code,
+  ) async {
+    final mediaId = _instagramShortcodeToMediaId(code);
+    if (mediaId == null) return (result: null, gated: false);
 
     const ua =
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -991,6 +1198,7 @@ class MediaService {
     String cookieHeader() =>
         cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
 
+    bool gated = false;
     try {
       // Step 0: Establish anonymous session + real LSD token
       final req0 = await client
@@ -1008,7 +1216,7 @@ class MediaService {
                   .firstMatch(html0) ??
               RegExp(r'"l":"([^"]+)"').firstMatch(html0))
           ?.group(1);
-      if (lsd == null || lsd.isEmpty) return null;
+      if (lsd == null || lsd.isEmpty) return (result: null, gated: false);
 
       // Step 1: Accessibility check & fresh csrftoken
       final req1 = await client
@@ -1023,7 +1231,17 @@ class MediaService {
       req1.headers.set('Cookie', cookieHeader());
       final res1 = await req1.close().timeout(const Duration(seconds: 10));
       absorb(res1);
-      await res1.drain<void>();
+      final rulingBody = await utf8.decoder.bind(res1).join();
+      if (rulingBody.trimLeft().startsWith('{')) {
+        try {
+          final ruling = jsonDecode(rulingBody);
+          if (ruling is Map<String, dynamic> &&
+              ruling['gating_type_thrift'] != null) {
+            gated = true;
+            return (result: null, gated: true);
+          }
+        } catch (_) {}
+      }
 
       // Step 2: PolarisLoggedOutDesktopWWWPostRootContentQuery
       final req2 = await client
@@ -1058,17 +1276,17 @@ class MediaService {
         'doc_id': '27130156389949648',
       }).query);
       final res2 = await req2.close().timeout(const Duration(seconds: 12));
-      if (res2.statusCode != 200) return null;
+      if (res2.statusCode != 200) return (result: null, gated: gated);
       final body2 = await utf8.decoder.bind(res2).join();
-      if (!body2.trimLeft().startsWith('{')) return null;
+      if (!body2.trimLeft().startsWith('{')) return (result: null, gated: gated);
 
       final j2 = jsonDecode(body2);
-      if (j2 is! Map<String, dynamic>) return null;
+      if (j2 is! Map<String, dynamic>) return (result: null, gated: gated);
       final prod = j2['data']?['xig_polaris_media']?['if_not_gated_logged_out'];
-      if (prod is! Map<String, dynamic>) return null;
+      if (prod is! Map<String, dynamic>) return (result: null, gated: gated);
 
       final vvs = (prod['video_versions'] as List?) ?? const [];
-      if (vvs.isEmpty) return null;
+      if (vvs.isEmpty) return (result: null, gated: gated);
 
       final owner = (prod['user']?['username'] ??
               prod['owner']?['username'] ??
@@ -1090,7 +1308,7 @@ class MediaService {
         rawOpts.add((label: label, url: u));
         if (rawOpts.length >= 3) break;
       }
-      if (rawOpts.isEmpty) return null;
+      if (rawOpts.isEmpty) return (result: null, gated: gated);
 
       final sizes = await Future.wait(
         rawOpts.map((o) => _probeContentLength(o.url)),
@@ -1105,7 +1323,10 @@ class MediaService {
             userAgent: ua,
           ),
       ];
-      return MediaInspectionResult(title: title, formats: formats);
+      return (
+        result: MediaInspectionResult(title: title, formats: formats),
+        gated: false,
+      );
     } finally {
       client.close(force: true);
     }

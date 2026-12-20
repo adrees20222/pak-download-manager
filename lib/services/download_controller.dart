@@ -333,6 +333,39 @@ class DownloadController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// Returns a filename that does not collide with existing files in [dirPath]
+  /// or with [reservedNames] (case-insensitive), appending ` (1)`, ` (2)`, etc.
+  static String resolveUniqueFilename(
+    String dirPath,
+    String rawFilename, {
+    Set<String> reservedNames = const {},
+  }) {
+    final clean = rawFilename.trim().isEmpty ? 'download.bin' : rawFilename.trim();
+    final reservedLower = reservedNames.map((e) => e.toLowerCase()).toSet();
+
+    bool isTaken(String name) {
+      if (reservedLower.contains(name.toLowerCase())) return true;
+      try {
+        return File('$dirPath${Platform.pathSeparator}$name').existsSync();
+      } catch (_) {
+        return false;
+      }
+    }
+
+    if (!isTaken(clean)) return clean;
+
+    final dot = clean.lastIndexOf('.');
+    final hasExt = dot > 0 && dot < clean.length - 1;
+    final stem = hasExt ? clean.substring(0, dot) : clean;
+    final ext = hasExt ? clean.substring(dot) : '';
+
+    for (var n = 1; n <= 999; n++) {
+      final candidate = '$stem ($n)$ext';
+      if (!isTaken(candidate)) return candidate;
+    }
+    return '$stem (${DateTime.now().millisecondsSinceEpoch})$ext';
+  }
+
   int addDownload({
     required String url,
     String? filename,
@@ -350,12 +383,33 @@ class DownloadController extends ChangeNotifier {
     final trimmedUrl = _normalizeDownloadUrl(url.trim());
     if (trimmedUrl.isEmpty) return 0;
 
-    final resolvedName = (filename != null && filename.trim().isNotEmpty)
-        ? filename.trim()
-        : _guessFilename(trimmedUrl);
+    final explicitName =
+        (filename != null && filename.trim().isNotEmpty) ? filename.trim() : null;
+    final baseName = explicitName ?? _guessFilename(trimmedUrl);
     final dir = (saveDir != null && saveDir.trim().isNotEmpty)
         ? saveDir.trim()
         : defaultSaveDir;
+
+    final activeReserved = <String>{
+      for (final it in _items)
+        if (it.saveDir == dir &&
+            (it.status == DownloadItemStatus.running ||
+                it.status == DownloadItemStatus.queued ||
+                it.status == DownloadItemStatus.paused))
+          it.filename,
+    };
+
+    if (duplicateRule == 'skip') {
+      try {
+        if (File('$dir${Platform.pathSeparator}$baseName').existsSync()) {
+          return 0;
+        }
+      } catch (_) {}
+    }
+
+    final resolvedName = (duplicateRule == 'overwrite' && !Platform.isAndroid)
+        ? baseName
+        : resolveUniqueFilename(dir, baseName, reservedNames: activeReserved);
     final isGoogleVideo = trimmedUrl.contains('googlevideo.com');
     final conns = isGoogleVideo ? 1 : (maxConnections ?? defaultMaxConnections);
     final limitBps =
@@ -421,7 +475,7 @@ class DownloadController extends ChangeNotifier {
         : _ffi.startDownload(
             url: item.url,
             saveDir: item.saveDir,
-            filename: filename?.trim().isEmpty == true ? null : filename?.trim(),
+            filename: explicitName != null ? resolvedName : null,
             maxConnections: item.maxConnections,
             speedLimitBps: item.speedLimitBps,
             userAgent: item.userAgent,
@@ -545,8 +599,9 @@ class DownloadController extends ChangeNotifier {
 
       final dir = Directory(item.saveDir);
       await dir.create(recursive: true);
-      final outPath = '${dir.path}${Platform.pathSeparator}${item.filename}';
-      final partFile = File('$outPath.pak.part');
+      final partFile = File(
+        '${dir.path}${Platform.pathSeparator}${item.filename}.pak.${item.uiId}.part',
+      );
 
       // Probe Range support with a 1-byte request to enable 4-connection acceleration on Android.
       int? probedTotal;
@@ -713,14 +768,43 @@ class DownloadController extends ChangeNotifier {
           'Downloaded media was empty (${item.downloadedBytes} B). Stream may be protected or expired.',
         );
       }
-      final target = File(outPath);
-      if (await target.exists()) await target.delete();
-      await partFile.rename(outPath);
-      item.finalPath = outPath;
+      var finalName = item.filename;
+      var finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
+      final target = File(finalOutPath);
+      if (await target.exists()) {
+        if (duplicateRule == 'overwrite' && !Platform.isAndroid) {
+          try {
+            await target.delete();
+          } catch (_) {
+            finalName = resolveUniqueFilename(dir.path, finalName);
+            finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
+          }
+        } else {
+          finalName = resolveUniqueFilename(dir.path, finalName);
+          finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
+        }
+      }
+      try {
+        await partFile.rename(finalOutPath);
+      } catch (_) {
+        // Fallback if another file appeared concurrently or Android FUSE rejected rename.
+        finalName = resolveUniqueFilename(dir.path, finalName);
+        finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
+        try {
+          await partFile.rename(finalOutPath);
+        } catch (_) {
+          await partFile.copy(finalOutPath);
+          try {
+            if (await partFile.exists()) await partFile.delete();
+          } catch (_) {}
+        }
+      }
+      item.filename = finalName;
+      item.finalPath = finalOutPath;
       item.status = DownloadItemStatus.completed;
       item.speedBps = 0;
       item.activeConnections = 0;
-      _notifyAndroidGallery(outPath);
+      _notifyAndroidGallery(finalOutPath);
       notifyListeners();
       _saveState();
       await _muxAudioIfNeeded(item);

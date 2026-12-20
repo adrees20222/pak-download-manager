@@ -66,25 +66,67 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
                 (function() {
                   if (window.__pakHooked) return;
                   window.__pakHooked = true;
+                  window.__pakBestVideoUrl = '';
                   window.__pakSniffedUrl = '';
+                  function cleanRangeParams(u) {
+                    try {
+                      var parsed = new URL(u);
+                      parsed.searchParams.delete('bytestart');
+                      parsed.searchParams.delete('byteend');
+                      return parsed.toString();
+                    } catch(e) {
+                      return u;
+                    }
+                  }
                   function checkUrl(u) {
                     if (typeof u !== 'string' || u.indexOf('http') !== 0) return;
                     var l = u.toLowerCase();
                     if ((l.indexOf('.mp4') !== -1 || l.indexOf('fbcdn.net') !== -1 || l.indexOf('cdninstagram.com') !== -1) &&
-                        l.indexOf('.js') === -1 && l.indexOf('.css') === -1 && l.indexOf('.jpg') === -1 && l.indexOf('.webp') === -1) {
-                      window.__pakSniffedUrl = u;
+                        l.indexOf('.js') === -1 && l.indexOf('.css') === -1 && l.indexOf('.jpg') === -1 && l.indexOf('.webp') === -1 && l.indexOf('.png') === -1) {
+                      var cleaned = cleanRangeParams(u);
+                      if (l.indexOf('audio') === -1) {
+                        window.__pakSniffedUrl = cleaned;
+                      } else if (!window.__pakSniffedUrl) {
+                        window.__pakSniffedUrl = cleaned;
+                      }
+                    }
+                  }
+                  function scanJsonText(txt) {
+                    if (typeof txt !== 'string' || txt.indexOf('video_versions') === -1) return;
+                    var m = txt.match(/"video_versions"\\s*:\\s*\\[\\s*\\{[^\\}]*"url"\\s*:\\s*"(https:[^"]+)"/);
+                    if (m && m[1]) {
+                      window.__pakBestVideoUrl = m[1].replace(/\\\\\\//g, '/').replace(/\\\\u0026/g, '&');
                     }
                   }
                   var origFetch = window.fetch;
                   if (origFetch) {
                     window.fetch = function(input) {
                       try { checkUrl(typeof input === 'string' ? input : (input && input.url)); } catch(e) {}
-                      return origFetch.apply(this, arguments);
+                      var p = origFetch.apply(this, arguments);
+                      try {
+                        p.then(function(res) {
+                          if (!res || !res.clone) return;
+                          var ct = (res.headers && res.headers.get('content-type')) || '';
+                          if (ct.indexOf('json') !== -1 || ct.indexOf('javascript') !== -1 || ct.indexOf('text') !== -1) {
+                            res.clone().text().then(scanJsonText).catch(function(){});
+                          }
+                        }).catch(function(){});
+                      } catch(e) {}
+                      return p;
                     };
                   }
                   var origOpen = XMLHttpRequest.prototype.open;
                   XMLHttpRequest.prototype.open = function(m, url) {
                     try { checkUrl(url); } catch(e) {}
+                    try {
+                      this.addEventListener('load', function() {
+                        try {
+                          if (typeof this.responseText === 'string') {
+                            scanJsonText(this.responseText);
+                          }
+                        } catch(e) {}
+                      });
+                    } catch(e) {}
                     return origOpen.apply(this, arguments);
                   };
                 })();
@@ -92,7 +134,7 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
               if (mounted) {
                 setState(() {
                   _loading = false;
-                  _status = 'Play the video, then tap Capture Video.';
+                  _status = 'Sign in if needed, play the video, then tap Capture Video.';
                 });
               }
             },
@@ -112,9 +154,12 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
     try {
       final raw = await ctrl.runJavaScriptReturningResult('''
         (function() {
-          var v = document.querySelector('video');
-          var src = (v && (v.currentSrc || v.src)) || '';
-          if (src.indexOf('http') !== 0) src = '';
+          var src = window.__pakBestVideoUrl || '';
+          if (!src) {
+            var v = document.querySelector('video');
+            src = (v && (v.currentSrc || v.src)) || '';
+            if (src.indexOf('http') !== 0) src = '';
+          }
           if (!src) {
             var s = document.querySelector('video source');
             if (s && s.src && s.src.indexOf('http') === 0) src = s.src;
@@ -135,14 +180,20 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
       }
       final parsed = jsonDecode(text);
       final vidUrl = (parsed is Map ? parsed['url'] : '')?.toString() ?? '';
-      final title = (parsed is Map ? parsed['title'] : '')?.toString() ?? '';
+      final rawTitle = (parsed is Map ? parsed['title'] : '')?.toString().trim() ?? '';
       if (!vidUrl.startsWith('http')) {
         if (mounted) {
           setState(() => _status = 'No playing video found yet. Tap Play on the video first.');
         }
         return;
       }
-      final safeName = '${MediaService.sanitizeTitle(title)}.mp4';
+      final cleanTitle = MediaService.sanitizeTitle(rawTitle);
+      final baseName = (cleanTitle.isEmpty ||
+              cleanTitle.toLowerCase() == 'video' ||
+              cleanTitle.toLowerCase() == 'instagram')
+          ? 'video_${DateTime.now().millisecondsSinceEpoch}'
+          : cleanTitle;
+      final safeName = '$baseName.mp4';
       final uiId = widget.controller.addDownload(
         url: vidUrl,
         filename: safeName,
