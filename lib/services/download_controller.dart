@@ -1067,21 +1067,33 @@ class DownloadController extends ChangeNotifier {
           ? '${item.saveDir}${Platform.pathSeparator}${item.filename}'
           : outPath;
 
+      final isYouTube =
+          pageUrl.contains('youtube.com') || pageUrl.contains('youtu.be');
+
       final args = <String>[
         '--ignore-config',
+        '--no-playlist',
         '--newline',
         '--no-warnings',
+        '-N',
+        '8',
         '-f',
         formatSelector,
-        if (item.userAgent != null && item.userAgent!.isNotEmpty) ...[
+        if (!isYouTube &&
+            item.userAgent != null &&
+            item.userAgent!.isNotEmpty) ...[
           '--user-agent',
           item.userAgent!,
         ],
-        if (item.referer != null && item.referer!.isNotEmpty) ...[
+        if (!isYouTube &&
+            item.referer != null &&
+            item.referer!.isNotEmpty) ...[
           '--referer',
           item.referer!,
         ],
-        if (item.cookies != null && item.cookies!.isNotEmpty) ...[
+        if (!isYouTube &&
+            item.cookies != null &&
+            item.cookies!.isNotEmpty) ...[
           '--add-header',
           'Cookie:${item.cookies!}',
         ],

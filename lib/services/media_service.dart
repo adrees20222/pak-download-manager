@@ -133,7 +133,23 @@ class MediaService {
       return cached.result;
     }
 
+    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    final isYouTube =
+        host.contains('youtube.com') || host.contains('youtu.be');
+    final isYouTubePlaylist =
+        isYouTube && url.contains('list=') && !url.contains('watch?v=');
+
     MediaInspectionResult res;
+    if (isYouTube && !isYouTubePlaylist) {
+      try {
+        res = await _inspectYouTube(url);
+        _cache[url] = (at: DateTime.now(), result: res);
+        return res;
+      } catch (_) {
+        // Fall through to yt-dlp on desktop if pure-Dart Innertube fails.
+      }
+    }
+
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       try {
         res = await _inspectWithYtDlp(url);
@@ -144,8 +160,7 @@ class MediaService {
       }
     }
 
-    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
-    if (host.contains('youtube.com') || host.contains('youtu.be')) {
+    if (isYouTube) {
       res = await _inspectYouTube(url);
     } else if (host.contains('tiktok.com')) {
       res = await _inspectTikTok(url);
@@ -411,8 +426,9 @@ class MediaService {
 
       StreamManifest? manifest;
       for (final clients in [
-        [YoutubeApiClient.ios, YoutubeApiClient.android],
         [YoutubeApiClient.androidVr, YoutubeApiClient.tv],
+        [YoutubeApiClient.safari],
+        [YoutubeApiClient.ios, YoutubeApiClient.android],
         [YoutubeApiClient.mweb],
       ]) {
         try {
@@ -447,6 +463,7 @@ class MediaService {
             extension: s.container.name,
             sizeBytes: s.size.totalBytes,
             directUrl: s.url.toString(),
+            formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
           );
         }
       }
@@ -475,6 +492,7 @@ class MediaService {
                   : s.size.totalBytes,
               directUrl: s.url.toString(),
               audioUrl: bestAudio?.url.toString(),
+              formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
             );
           }
         }
@@ -492,6 +510,7 @@ class MediaService {
           extension: ext,
           sizeBytes: bestAudio.size.totalBytes,
           directUrl: bestAudio.url.toString(),
+          formatSelector: 'ba/b',
         ));
       }
 
