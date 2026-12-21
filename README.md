@@ -63,45 +63,51 @@ Choose the installer for your device from the **[Latest Release (v1.4.2)](https:
 
 ## ✨ Key Features
 
-### ⚡ High-Speed Multi-Segment Download Engine
-- **Up to 32 Parallel Connections (Desktop Rust Engine)** and **4-Connection Parallel Range / HLS Acceleration (Android)** with live per-segment progress bars.
-- **Pause, Resume & Auto-Retry** with crash-safe persistence and automatic duplicate renaming (`video (1).mp4`, `video (2).mp4`) — never overwrites your existing files.
-- **Organized Default Folder:** Automatically saves downloads cleanly into **`Downloads/PakDM`** on both Windows and Android (customizable anytime in Settings) and refreshes Android Gallery automatically.
-- **Background Downloads & Live Notifications:** Keeps downloading smoothly in the background on Android (with live progress, completion, and error notifications) and stays minimized in the Windows System Tray without interrupting your browsing.
+### ⚡ Unified Rust Download Engine (`pak-core`) — Desktop & Android
+- **Up to 32 Dynamic Work-Stealing Connections:** Adaptive HTTP/HTTPS segmented downloading with live per-segment progress bars, connection reuse, and automatic fallback to single-stream transfers when servers don't support `Range`.
+- **Android Native FFI & Background Survival:** Runs the same Rust `pak-core` engine on Android via `OwnedFd` positional writes, `DownloadKeepAliveService` foreground notifications (`Pause` / `Stop` actions), and `WifiLock` so downloads keep running reliably when your screen is off.
+- **Crash-Safe SQLite WAL Persistence & `DownloadIdentity` ETag Guard:** Stores chunk offsets, validators (`ETag` / `Last-Modified`), and state transitions in SQLite WAL so interrupted downloads never corrupt or silently merge mismatched file versions.
+- **Smart Duplicate Handling & Organized Folders:** Auto-renames duplicates (`video (1).mp4`, `video (2).mp4`), saves cleanly into **`Downloads/PakDM`** on Windows & Android, and refreshes the Android Media Gallery automatically.
+
+### 🌐 Built-in Multi-Tab Ad-Blocking Browser & Universal Media Sniffer
+- **Real Multi-Tab Browser:** Browse YouTube, Instagram, TikTok, Facebook, X, and any website directly inside PakDM with host-level ad/tracker blocking and centered Quick Sites.
+- **Automatic SPA Video Detection:** Detects URL changes inside single-page apps (YouTube, Instagram) via `onUpdateVisitedHistory` without requiring manual page refreshes, updating the floating download button instantly.
+- **Retry with Resolution & File Size Picker:** Retrying any failed social/video download automatically re-opens the resolution and file-size selector so you can pick a fresh stream or quality without losing control.
 
 ### 🎬 All-in-One Social Video, Shorts, Reels & Playlist Downloader
-- **YouTube Videos, Shorts & Full Playlists:** Fast resolution & file-size preview (`1080p`, `720p`, `480p`, `360p`), VLC-style codec tags (`H.264`, `VP9`, `AV1`, `AAC`), direct **MP3 / M4A Audio-Only** extraction, and automatic **VISIONOS HLS + Range fallback** for 0% HTTP 403 errors and 100% crisp audio.
+- **YouTube Videos, Shorts & Full Playlists:** Resolution & file-size preview (`2160p`–`360p`), VLC-style codec tags (`H.264`, `VP9`, `AV1`, `AAC`), direct **MP3 / M4A Audio-Only** extraction, and automatic **VISIONOS HLS + `YoutubeExplode` fallback** for `403`/`404` resilience.
 - **TikTok Watermark-Free Downloader:** Instant HD no-watermark MP4 and MP3 audio extraction.
-- **Instagram Reels & Videos:** 1-click public Reels extraction (serverless Polaris GraphQL) + authenticated Chrome/Edge browser-session support for age-gated & followers-only Reels on Desktop.
+- **Instagram Reels & Videos:** 1-click public Reels extraction (serverless Polaris GraphQL) + authenticated browser-session support for restricted Reels.
 - **Facebook, X (Twitter), Snapchat & Pixeldrain Bypass:** Built-in extractors plus Pixeldrain speed-limit bypass.
 
-### 🧩 Smart Browser Extension (Chrome, Edge & Brave)
-- **Floating / Draggable "Download with Pak" Button** on YouTube, TikTok, Instagram, Facebook & video sites (with YouTube player-bar integration options).
-- **Separate OS Capture Popup Window:** Select resolution, format, and filename from a compact IDM-style capture dialog while the main window stays minimized in the system tray.
-- **IDM-Style Editable Auto-Capture Rules:** Customize captured file extensions (`mp4, zip, exe, apk, pdf, ...`) and excluded URL patterns in **Settings → Save & Browser**, synced live to the extension.
-- **Live Media Sniffer & Magnet Link Interception:** Detects HLS (`.m3u8`), DASH (`.mpd`), direct video streams, and `magnet:` torrent links automatically.
+### 🪟 Native Windows Multi-Window UX & Smart Browser Extension
+- **Native Multi-Window Desktop Experience:** Separate OS windows for **Capture Popups**, **Pooled Active Transfers**, and the **Floating Drop Bubble**, plus native Windows `MessageBeep` sound alerts and tray balloon notifications.
+- **Smart Browser Companion (Chrome, Edge & Brave):** Floating/draggable "Download with Pak" button, YouTube player-bar integration, live IDM-style auto-capture extension & exclusion rules synced over local IPC, and `magnet:` torrent interception.
 
-### 🛠️ Pro Power Tools Built Right In
-- **BitTorrent & Magnet Client** (Desktop Rust engine)
-- **Built-in Media Converter:** Convert single files or entire folders to MP4, MP3, M4A, MKV, WebM, WAV, and more
-- **Remote ZIP Inspector:** Peek inside remote `.zip` archives over HTTP and download only the files you need
-- **Wi-Fi Handoff:** Send download links instantly between your PC and Android phone on the same local Wi-Fi
-- **Privacy Vault (PIN-Locked):** Hide and protect sensitive downloads behind a PIN
-- **Scheduler, Speed Limiter, Batch Import/Export & Clipboard Auto-Detect**
+### 🛡️ Verification, Security & Pro Power Tools
+- **BLAKE3 & SHA-256 File Verifier + Zip-Bomb Guard:** Verify downloaded file checksums in-app and inspect/extract `.zip` archives safely with path-traversal and decompression-ratio protection.
+- **BitTorrent & Magnet Client** (Desktop Rust engine) + **Batch Wildcard Grabber** (`[01-20]`, `{a,b,c}`).
+- **Local Web Remote & LAN Cache:** Control PC downloads from any phone or tablet on your Wi-Fi via a 256-bit token-secured web remote, or share cached files over LAN.
+- **Built-in Media Converter, Remote ZIP Inspector, Wi-Fi Handoff, Privacy Vault (PIN-Locked) & Scheduler.**
 
 ---
 
 ## 📊 How PakDM Compares
 
-| Feature | Pak Download Manager | IDM | SnapTube / VidMate |
-| :--- | :---: | :---: | :---: |
-| **100% Open Source, Free & Ad-Free** | ✅ | ❌ (Paid) | ❌ (Heavy Ads) |
-| **Windows + Android + macOS + Linux** | ✅ | ❌ (Windows only) | ❌ (Android only) |
-| **Multi-Segment Accelerator (up to 32x)** | ✅ | ✅ | ❌ |
-| **YouTube, TikTok (No Watermark), Reels, FB, X** | ✅ | ⚠️ Partial | ✅ |
-| **BitTorrent / Magnet Links** | ✅ | ❌ | ❌ |
-| **Built-in Media Converter & Privacy Vault** | ✅ | ❌ | ❌ |
-| **Works 100% Offline (No External Servers)** | ✅ | ✅ | ❌ |
+| Feature | Pak Download Manager | IDM | FDM / Motrix | SnapTube / VidMate |
+| :--- | :---: | :---: | :---: | :---: |
+| **100% Open Source, Free & Ad-Free** | ✅ | ❌ (Paid) | ✅ | ❌ (Heavy Ads) |
+| **Cross-Platform (Windows + Android + macOS + Linux)** | ✅ | ❌ (Windows only) | ⚠️ (Desktop / partial) | ❌ (Android only) |
+| **Unified Rust Multi-Segment Engine (up to 32x)** | ✅ | ✅ | ✅ (`aria2` / custom) | ❌ |
+| **Crash-Safe SQLite WAL + ETag Identity Guard** | ✅ | ⚠️ | ⚠️ | ❌ |
+| **Built-in Multi-Tab Ad-Blocking Browser + SPA Sniffer** | ✅ | ❌ (Extension only) | ❌ | ⚠️ (Ad-heavy WebView) |
+| **YouTube, TikTok (No Watermark), Reels, FB, X & Playlists** | ✅ | ⚠️ (No watermark removal / playlists) | ❌ | ✅ |
+| **Retry Failed Video with Fresh Resolution & Size Picker** | ✅ | ❌ | ❌ | ⚠️ |
+| **BitTorrent & Magnet Links** | ✅ | ❌ | ✅ | ❌ |
+| **BLAKE3 / SHA-256 Verifier & Zip-Bomb Guard** | ✅ | ❌ | ❌ | ❌ |
+| **Local Web Remote, LAN Cache & Phone ↔ PC Wi-Fi Handoff** | ✅ | ❌ | ❌ | ❌ |
+| **Built-in Media Converter, Remote ZIP & PIN Privacy Vault** | ✅ | ❌ | ❌ | ⚠️ (Vault only) |
+| **100% Offline & Serverless (No External Tracking)** | ✅ | ✅ | ✅ | ❌ |
 
 ---
 

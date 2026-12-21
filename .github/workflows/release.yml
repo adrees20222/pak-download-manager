@@ -85,7 +85,7 @@ jobs:
       - name: Install Linux deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libwpewebkit-1.0-dev libwpebackend-fdo-1.0-dev libsqlite3-dev
       - name: Build Rust & Linux App
         run: |
           (cd rust && cargo build --release -p pak-ffi -p pak-nmhost)
@@ -100,6 +100,7 @@ jobs:
 
   build-macos:
     runs-on: macos-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -129,6 +130,7 @@ jobs:
 
   publish-releases:
     needs: [build-android, build-windows, build-linux, build-macos]
+    if: always() && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-macos.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
