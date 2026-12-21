@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://adrees20222.github.io/pak-download-manager/sitemap.xml
