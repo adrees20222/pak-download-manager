@@ -134,27 +134,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Publish to private repo (${{ github.repository }})
+      - name: Publish desktop bundles to repo (${{ github.repository }})
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" artifacts/**/* \
+          # Keep Android APKs signed with the private release keystore (uploaded separately);
+          # publish CI-built macOS .dmg, Linux .tar.gz, and Windows portable .zip here.
+          gh release create "$TAG" artifacts/pakdm-macos/* artifacts/pakdm-linux-x64/* artifacts/pakdm-windows-x64/* \
             --repo "${{ github.repository }}" \
             --title "Pak Download Manager $TAG" \
             --notes "Automated release $TAG" || \
-          gh release upload "$TAG" artifacts/**/* --clobber --repo "${{ github.repository }}"
-      - name: Publish to public repo (adrees20222/pak-download-manager-releases)
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "RELEASES_TOKEN secret not set; skipping public repo upload from CI."
-            exit 0
-          fi
-          TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" artifacts/**/* \
-            --repo adrees20222/pak-download-manager-releases \
-            --title "Pak Download Manager $TAG" \
-            --notes "Automated release $TAG" || \
-          gh release upload "$TAG" artifacts/**/* --clobber --repo adrees20222/pak-download-manager-releases
+          gh release upload "$TAG" artifacts/pakdm-macos/* artifacts/pakdm-linux-x64/* artifacts/pakdm-windows-x64/* --clobber --repo "${{ github.repository }}"

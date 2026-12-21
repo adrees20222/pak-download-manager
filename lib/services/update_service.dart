@@ -47,7 +47,7 @@ class UpdateService {
   static const String _baseUrl =
       'https://app-updater.adrees-saleem20222.workers.dev/';
   static const String _publicReleasesApi =
-      'https://api.github.com/repos/adrees20222/pak-download-manager-releases/releases/tags/';
+      'https://api.github.com/repos/adrees20222/pak-download-manager/releases/tags/';
   static const _channel = MethodChannel('com.pakdm/share');
 
   static Future<String> detectTargetArch() async {

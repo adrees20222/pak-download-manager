@@ -24,22 +24,22 @@ void main() {
     final sampleAssets = [
       {
         'browser_download_url':
-            'https://github.com/adrees20222/pak-download-manager-releases/releases/download/v1.0.2/PakDownloadManager-Setup-v1.0.2.exe',
+            'https://github.com/adrees20222/pak-download-manager/releases/download/v1.0.2/PakDownloadManager-Setup-v1.0.2.exe',
         'size': 20000000,
       },
       {
         'browser_download_url':
-            'https://github.com/adrees20222/pak-download-manager-releases/releases/download/v1.0.2/pakdm-android-arm64-v8a-v1.0.2.apk',
+            'https://github.com/adrees20222/pak-download-manager/releases/download/v1.0.2/pakdm-android-arm64-v8a-v1.0.2.apk',
         'size': 17600000,
       },
       {
         'browser_download_url':
-            'https://github.com/adrees20222/pak-download-manager-releases/releases/download/v1.0.2/pakdm-android-armeabi-v7a-v1.0.2.apk',
+            'https://github.com/adrees20222/pak-download-manager/releases/download/v1.0.2/pakdm-android-armeabi-v7a-v1.0.2.apk',
         'size': 15200000,
       },
       {
         'browser_download_url':
-            'https://github.com/adrees20222/pak-download-manager-releases/releases/download/v1.0.2/pakdm-android-x86_64-v1.0.2.apk',
+            'https://github.com/adrees20222/pak-download-manager/releases/download/v1.0.2/pakdm-android-x86_64-v1.0.2.apk',
         'size': 19000000,
       },
     ];
@@ -98,7 +98,7 @@ void main() {
               'body': 'Update',
               'asset_size': 17600000,
               'download_url':
-                  'https://github.com/adrees20222/pak-download-manager-releases/releases/download/v1.0.2/pakdm-android-arm64-v8a-v1.0.2.apk',
+                  'https://github.com/adrees20222/pak-download-manager/releases/download/v1.0.2/pakdm-android-arm64-v8a-v1.0.2.apk',
             }),
             200,
           );
