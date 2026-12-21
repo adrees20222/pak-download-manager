@@ -72,6 +72,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       );
       return;
     }
+    final messenger = ScaffoldMessenger.maybeOf(context);
     final uiId = widget.controller.addDownload(
       url: url,
       filename: _nameCtrl.text,
@@ -82,6 +83,12 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
     );
     Navigator.of(context).pop();
     if (uiId > 0) {
+      messenger?.showSnackBar(
+        const SnackBar(
+          content: Text('Download started — tap Downloads icon to view'),
+          duration: Duration(seconds: 3),
+        ),
+      );
       DownloadProgressDialog.show(
         context,
         controller: widget.controller,

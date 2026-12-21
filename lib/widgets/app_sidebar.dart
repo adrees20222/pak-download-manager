@@ -118,36 +118,12 @@ class AppSidebar extends StatelessWidget {
             onTap: onOpenConverter,
           ),
           _SidebarItem(
-            icon: Icons.travel_explore,
-            label: 'Link Sniffer',
-            compact: compact,
-            onTap: onOpenSniffer,
-          ),
-          _SidebarItem(
-            icon: Icons.folder_zip_outlined,
-            label: 'Remote ZIP',
-            compact: compact,
-            onTap: onOpenRemoteZip,
-          ),
-          _SidebarItem(
-            icon: Icons.wifi_tethering,
-            label: 'Wi-Fi Handoff',
-            compact: compact,
-            onTap: onOpenHandoff,
-          ),
-          _SidebarItem(
             icon: vaultUnlocked
                 ? Icons.lock_open_rounded
                 : Icons.lock_outline_rounded,
             label: vaultUnlocked ? 'Lock Vault' : 'Privacy Vault',
             compact: compact,
             onTap: onToggleVault,
-          ),
-          _SidebarItem(
-            icon: proMode ? Icons.analytics : Icons.analytics_outlined,
-            label: proMode ? 'Pro Mode: On' : 'Simple Mode',
-            compact: compact,
-            onTap: onToggleProMode,
           ),
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 8),

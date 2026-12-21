@@ -1,4 +1,5 @@
 use crate::error::PakError;
+use crate::identity::DownloadIdentity;
 use crate::limiter::SpeedLimiter;
 use crate::planner::{Segment, SegmentPlanner, DEFAULT_MIN_SPLIT_BYTES};
 use crate::security::{
@@ -7,7 +8,7 @@ use crate::security::{
 use futures_util::StreamExt;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
+    COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
 };
 use reqwest::Client;
 use std::path::PathBuf;
@@ -29,6 +30,11 @@ pub struct DownloadConfig {
     pub referer: Option<String>,
     pub cookies: Option<String>,
     pub expected_sha256: Option<String>,
+    pub proxy_url: Option<String>,
+    pub expected_identity: Option<DownloadIdentity>,
+    pub saved_segments: Option<Vec<Segment>>,
+    /// Pre-opened target file (e.g. Android `ParcelFileDescriptor.detachFd()`).
+    pub target_file: Option<Arc<std::fs::File>>,
 }
 
 impl Default for DownloadConfig {
@@ -43,6 +49,10 @@ impl Default for DownloadConfig {
             referer: None,
             cookies: None,
             expected_sha256: None,
+            proxy_url: None,
+            expected_identity: None,
+            saved_segments: None,
+            target_file: None,
         }
     }
 }
@@ -68,15 +78,29 @@ pub struct ProgressSnapshot {
 
 /// Builds an HTTP/1.1 client so each concurrent worker opens a distinct TCP connection.
 pub fn build_http_client(timeout_secs: u64) -> Result<Client, PakError> {
-    Ok(Client::builder()
+    build_http_client_with_proxy(timeout_secs, None)
+}
+
+pub fn build_http_client_with_proxy(
+    timeout_secs: u64,
+    proxy_url: Option<&str>,
+) -> Result<Client, PakError> {
+    let mut builder = Client::builder()
         .http1_only()
         .no_gzip()
         .no_brotli()
         .no_deflate()
         .connect_timeout(Duration::from_secs(timeout_secs.max(10)))
         .read_timeout(Duration::from_secs(timeout_secs.max(45)))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()?)
+        .redirect(reqwest::redirect::Policy::limited(10));
+
+    if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(proxy) = reqwest::Proxy::all(p) {
+            builder = builder.proxy(proxy);
+        }
+    }
+
+    Ok(builder.build()?)
 }
 
 fn common_headers(cfg: &DownloadConfig) -> HeaderMap {
@@ -117,6 +141,15 @@ pub async fn probe_url(client: &Client, cfg: &DownloadConfig) -> Result<ProbeInf
 
     let resp = client.get(url.clone()).headers(headers).send().await?;
     let status = resp.status();
+    if status.as_u16() == 429 {
+        let retry_after_secs = resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(5);
+        return Err(PakError::RateLimited { retry_after_secs });
+    }
     if !status.is_success() {
         return Err(PakError::Http {
             status: status.as_u16(),
@@ -206,20 +239,43 @@ impl WorkerCtx {
     }
 }
 
-/// Runs a complete multi-segment download to `save_dir/filename`, returning the final path.
+/// Runs a complete multi-segment download to `save_dir/filename` (or `cfg.target_file`), returning the final path.
 pub async fn download_file(
     cfg: DownloadConfig,
     cancel: Arc<AtomicBool>,
     progress_tx: Option<mpsc::UnboundedSender<ProgressSnapshot>>,
 ) -> Result<PathBuf, PakError> {
-    let client = build_http_client(30)?;
-    let probe = probe_url(&client, &cfg).await?;
+    let client = build_http_client_with_proxy(30, cfg.proxy_url.as_deref())?;
+    let mut probe_attempt = 0u8;
+    let probe = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PakError::Cancelled);
+        }
+        match probe_url(&client, &cfg).await {
+            Ok(p) => break p,
+            Err(e) if e.is_retryable() && probe_attempt < 3 => {
+                probe_attempt += 1;
+                tokio::time::sleep(e.retry_delay(probe_attempt)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
 
-    tokio::fs::create_dir_all(&cfg.save_dir).await?;
+    if let Some(ref expected_id) = cfg.expected_identity {
+        expected_id.validate_resume(&probe)?;
+    }
+    let identity = DownloadIdentity::from_probe(&cfg.url, &probe);
+
+    let using_external_fd = cfg.target_file.is_some();
     let final_path = cfg.save_dir.join(&probe.filename);
     let part_path = cfg.save_dir.join(format!("{}.pak.part", probe.filename));
 
-    {
+    if let Some(ref ext_file) = cfg.target_file {
+        if let Some(size) = probe.total_size {
+            let _ = ext_file.set_len(size);
+        }
+    } else {
+        tokio::fs::create_dir_all(&cfg.save_dir).await?;
         let file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -231,16 +287,17 @@ pub async fn download_file(
         }
     }
 
-    let validator = if !probe.etag.is_empty() {
-        probe.etag.clone()
-    } else {
-        probe.last_modified.clone()
-    };
+    let validator = identity.strong_validator().unwrap_or("").to_string();
 
     let target_conns = if probe.resumable && probe.total_size.is_some() {
         cfg.max_connections.clamp(1, 32)
     } else {
         1
+    };
+
+    let planner = match cfg.saved_segments.clone() {
+        Some(segs) if !segs.is_empty() && probe.resumable => SegmentPlanner::from_saved(segs),
+        _ => SegmentPlanner::new(probe.total_size),
     };
 
     let ctx = Arc::new(WorkerCtx {
@@ -250,23 +307,36 @@ pub async fn download_file(
         part_path: part_path.clone(),
         validator,
         resumable: probe.resumable,
-        planner: Mutex::new(SegmentPlanner::new(probe.total_size)),
+        planner: Mutex::new(planner),
         limiter: SpeedLimiter::new(0),
         cancel: cancel.clone(),
         start_instant: Instant::now(),
     });
     ctx.limiter.set_rate(ctx.cfg.speed_limit_bps);
 
+    // Adaptive startup: begin with up to 4 workers and ramp up remaining workers only if large & resumable.
+    let initial_conns = target_conns.min(4);
     let mut handles = Vec::new();
-    for worker_idx in 0..target_conns {
+    for worker_idx in 0..initial_conns {
         let c = ctx.clone();
         handles.push(tokio::spawn(async move {
-            // Stagger worker startup slightly to avoid bursting TLS handshakes.
             if worker_idx > 0 {
                 tokio::time::sleep(Duration::from_millis((worker_idx as u64) * 60)).await;
             }
             run_worker(c).await
         }));
+    }
+    if target_conns > initial_conns && probe.total_size.unwrap_or(0) >= 2 * 1024 * 1024 {
+        for worker_idx in initial_conns..target_conns {
+            let c = ctx.clone();
+            handles.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(600 + ((worker_idx - initial_conns) as u64) * 80)).await;
+                if c.cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                run_worker(c).await
+            }));
+        }
     }
 
     // Progress reporter loop while workers run.
@@ -326,11 +396,12 @@ pub async fn download_file(
         return Err(err);
     }
 
-    if let Some(ref expected) = ctx.cfg.expected_sha256 {
-        verify_sha256(&part_path, expected).await?;
+    if !using_external_fd {
+        if let Some(ref expected) = ctx.cfg.expected_sha256 {
+            verify_sha256(&part_path, expected).await?;
+        }
+        tokio::fs::rename(&part_path, &final_path).await?;
     }
-
-    tokio::fs::rename(&part_path, &final_path).await?;
     Ok(final_path)
 }
 
@@ -376,7 +447,7 @@ async fn fetch_segment(
     ctx: &Arc<WorkerCtx>,
     idx: usize,
     start_pos: u64,
-    end_pos: u64,
+    _end_pos: u64,
 ) -> Result<(), PakError> {
     let mut cursor = start_pos;
     let mut attempt = 0u8;
@@ -396,9 +467,8 @@ async fn fetch_segment(
 
         match fetch_segment_once(ctx, idx, cursor, current_end).await {
             Ok(()) => return Ok(()),
-            Err(PakError::Cancelled) | Err(PakError::FileChanged) => {
-                return Err(PakError::Cancelled);
-            }
+            Err(PakError::Cancelled) => return Err(PakError::Cancelled),
+            Err(PakError::FileChanged) => return Err(PakError::FileChanged),
             Err(e) => {
                 cursor = {
                     let p = ctx.planner.lock().await;
@@ -412,12 +482,36 @@ async fn fetch_segment(
                     return Ok(());
                 }
                 attempt += 1;
-                if attempt >= 3 || !ctx.resumable {
+                if attempt >= 4 || !e.is_retryable() || (!ctx.resumable && cursor > 0) {
                     return Err(e);
                 }
-                tokio::time::sleep(Duration::from_millis(350 * u64::from(attempt))).await;
+                tokio::time::sleep(e.retry_delay(attempt)).await;
             }
         }
+    }
+}
+
+fn write_at_external(file: &std::fs::File, data: &[u8], offset: u64) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(data, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut written = 0;
+        while written < data.len() {
+            let n = file.seek_write(&data[written..], offset + written as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write to target file",
+                ));
+            }
+            written += n;
+        }
+        Ok(())
     }
 }
 
@@ -442,6 +536,15 @@ async fn fetch_segment_once(
 
     let resp = ctx.client.get(ctx.url.clone()).headers(headers).send().await?;
     let status = resp.status();
+    if status.as_u16() == 429 {
+        let retry_after_secs = resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(5);
+        return Err(PakError::RateLimited { retry_after_secs });
+    }
     if ctx.resumable && start_pos > 0 && status.as_u16() == 200 {
         return Err(PakError::FileChanged);
     }
@@ -453,11 +556,16 @@ async fn fetch_segment_once(
     }
 
     let expected_len = resp.content_length();
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(&ctx.part_path)
-        .await?;
-    file.seek(std::io::SeekFrom::Start(start_pos)).await?;
+    let mut part_file = if ctx.cfg.target_file.is_none() {
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&ctx.part_path)
+            .await?;
+        f.seek(std::io::SeekFrom::Start(start_pos)).await?;
+        Some(f)
+    } else {
+        None
+    };
 
     let mut stream = resp.bytes_stream();
     let mut cursor = start_pos;
@@ -489,7 +597,9 @@ async fn fetch_segment_once(
                 {
                     break;
                 }
-                file.flush().await?;
+                if let Some(ref mut f) = part_file {
+                    f.flush().await?;
+                }
                 return Err(e.into());
             }
         };
@@ -503,7 +613,11 @@ async fn fetch_segment_once(
 
         if allowed > 0 {
             ctx.limiter.throttle(allowed as u64).await;
-            file.write_all(&chunk[..allowed]).await?;
+            if let Some(ref ext_file) = ctx.cfg.target_file {
+                write_at_external(ext_file, &chunk[..allowed], cursor)?;
+            } else if let Some(ref mut f) = part_file {
+                f.write_all(&chunk[..allowed]).await?;
+            }
             cursor += allowed as u64;
 
             let mut p = ctx.planner.lock().await;
@@ -516,6 +630,8 @@ async fn fetch_segment_once(
         }
     }
 
-    file.flush().await?;
+    if let Some(ref mut f) = part_file {
+        f.flush().await?;
+    }
     Ok(())
 }

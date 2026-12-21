@@ -93,7 +93,7 @@ class DeveloperAboutDialog extends StatefulWidget {
 }
 
 class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
-  String _version = '1.2.2';
+  String _version = '1.4.3';
 
   @override
   void initState() {
@@ -245,26 +245,6 @@ class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
         ),
       ),
       actions: [
-        if (widget.onOpenSetupGuide != null)
-          OutlinedButton.icon(
-            onPressed: () {
-              Navigator.of(context).pop();
-              widget.onOpenSetupGuide!();
-            },
-            icon: const Icon(Icons.extension_outlined, size: 18),
-            label: Text(
-              Platform.isAndroid ? 'Quick Start' : 'Extension Guide',
-            ),
-          ),
-        if (widget.onCheckUpdates != null)
-          FilledButton.tonalIcon(
-            onPressed: () {
-              Navigator.of(context).pop();
-              widget.onCheckUpdates!();
-            },
-            icon: const Icon(Icons.system_update_alt, size: 18),
-            label: const Text('Check for Updates'),
-          ),
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Close'),

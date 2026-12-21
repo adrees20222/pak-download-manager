@@ -107,6 +107,90 @@ bool FlutterWindow::OnCreate() {
           } else {
             result->Success(flutter::EncodableValue(false));
           }
+        } else if (call.method_name() == "playAlertSound") {
+          bool is_error = false;
+          if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it = args->find(flutter::EncodableValue("isError"));
+            if (it != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it->second)) {
+                is_error = *b;
+              }
+            }
+          }
+          MessageBeep(is_error ? MB_ICONHAND : MB_ICONASTERISK);
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "showTrayBalloon") {
+          std::string title = "Pak Download Manager";
+          std::string body = "";
+          bool is_error = false;
+          if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_t = args->find(flutter::EncodableValue("title"));
+            if (it_t != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&it_t->second)) title = *s;
+            }
+            auto it_b = args->find(flutter::EncodableValue("body"));
+            if (it_b != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&it_b->second)) body = *s;
+            }
+            auto it_e = args->find(flutter::EncodableValue("isError"));
+            if (it_e != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it_e->second)) is_error = *b;
+            }
+          }
+          auto to_wide = [](const std::string& s) -> std::wstring {
+            if (s.empty()) return L"";
+            int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+            std::wstring out(len > 0 ? len - 1 : 0, L'\0');
+            if (len > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), len);
+            return out;
+          };
+          NOTIFYICONDATAW nid{};
+          nid.cbSize = sizeof(nid);
+          nid.hWnd = hwnd;
+          nid.uID = kTrayId;
+          nid.uFlags = NIF_INFO;
+          nid.dwInfoFlags = is_error ? NIIF_ERROR : NIIF_INFO;
+          wcsncpy_s(nid.szInfoTitle, to_wide(title).c_str(), _TRUNCATE);
+          wcsncpy_s(nid.szInfo, to_wide(body).c_str(), _TRUNCATE);
+          Shell_NotifyIconW(NIM_MODIFY, &nid);
+          MessageBeep(is_error ? MB_ICONHAND : MB_ICONASTERISK);
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "focusWindowByTitle") {
+          std::string target_title;
+          if (const auto* s = std::get_if<std::string>(call.arguments())) {
+            target_title = *s;
+          }
+          int len = MultiByteToWideChar(CP_UTF8, 0, target_title.c_str(), -1, nullptr, 0);
+          std::wstring wtarget(len > 0 ? len - 1 : 0, L'\0');
+          if (len > 0) MultiByteToWideChar(CP_UTF8, 0, target_title.c_str(), -1, wtarget.data(), len);
+
+          struct TitleCtx {
+            DWORD pid;
+            std::wstring target;
+            HWND found;
+          } ctx{GetCurrentProcessId(), wtarget, nullptr};
+          EnumWindows(
+              [](HWND w, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<TitleCtx*>(lp);
+                DWORD pid = 0;
+                GetWindowThreadProcessId(w, &pid);
+                if (pid != c->pid) return TRUE;
+                wchar_t buf[256] = {};
+                GetWindowTextW(w, buf, 256);
+                if (!c->target.empty() && wcscmp(buf, c->target.c_str()) == 0) {
+                  c->found = w;
+                  return FALSE;
+                }
+                return TRUE;
+              },
+              reinterpret_cast<LPARAM>(&ctx));
+          if (ctx.found != nullptr) {
+            ShowWindow(ctx.found, SW_RESTORE);
+            SetForegroundWindow(ctx.found);
+            result->Success(flutter::EncodableValue(true));
+          } else {
+            result->Success(flutter::EncodableValue(false));
+          }
         } else {
           result->NotImplemented();
         }

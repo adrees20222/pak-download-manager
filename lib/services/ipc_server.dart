@@ -12,11 +12,15 @@ class LocalIpcServer {
   final void Function(Map<String, dynamic> payload) onCapture;
   final Map<String, dynamic> Function()? getConfig;
   final void Function()? onExtensionPing;
+  final List<Map<String, dynamic>> Function()? getTasks;
+  final void Function(Map<String, dynamic> action)? onWindowAction;
 
   LocalIpcServer({
     required this.onCapture,
     this.getConfig,
     this.onExtensionPing,
+    this.getTasks,
+    this.onWindowAction,
   });
 
   Future<void> start() async {
@@ -103,6 +107,28 @@ class LocalIpcServer {
         req.response.write(jsonEncode(cfg));
         await req.response.close();
         return;
+      }
+
+      if (req.method == 'GET' && req.uri.path == '/tasks') {
+        final tasks = getTasks?.call() ?? const <Map<String, dynamic>>[];
+        req.response.statusCode = HttpStatus.ok;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({'ok': true, 'tasks': tasks}));
+        await req.response.close();
+        return;
+      }
+
+      if (req.method == 'POST' && req.uri.path == '/action') {
+        final body = await utf8.decoder.bind(req).join();
+        final decoded = jsonDecode(body);
+        if (decoded is Map<String, dynamic>) {
+          onWindowAction?.call(decoded);
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write('{"ok":true}');
+          await req.response.close();
+          return;
+        }
       }
 
       if (req.method == 'POST' && req.uri.path == '/capture') {

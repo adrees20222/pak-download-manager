@@ -25,6 +25,21 @@ typedef _ZipExtractDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _TorrentStartNative = Uint64 Function(Pointer<Utf8>);
 typedef _TorrentStartDart = int Function(Pointer<Utf8>);
 
+typedef _InitDbNative = Bool Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _InitDbDart = bool Function(Pointer<Utf8>, Pointer<Utf8>);
+
+typedef _ListTasksNative = Pointer<Utf8> Function(Pointer<Utf8>, Uint32, Uint32);
+typedef _ListTasksDart = Pointer<Utf8> Function(Pointer<Utf8>, int, int);
+
+typedef _GetDiagNative = Pointer<Utf8> Function(Uint64);
+typedef _GetDiagDart = Pointer<Utf8> Function(int);
+
+typedef _VerifyFileNative = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _VerifyFileDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
+
+typedef _SafeExtractZipNative = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _SafeExtractZipDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
+
 /// Thin Dart FFI wrapper around `pak_ffi` (`rust/pak-ffi`).
 class PakEngineFfi {
   DynamicLibrary? _lib;
@@ -35,6 +50,11 @@ class PakEngineFfi {
   _ZipListDart? _zipList;
   _ZipExtractDart? _zipExtract;
   _TorrentStartDart? _torrentStart;
+  _InitDbDart? _initDb;
+  _ListTasksDart? _listTasks;
+  _GetDiagDart? _getDiag;
+  _VerifyFileDart? _verifyFile;
+  _SafeExtractZipDart? _safeExtractZip;
 
   bool get isAvailable => _lib != null;
 
@@ -71,6 +91,16 @@ class PakEngineFfi {
             'pak_extract_remote_zip_entry');
         _torrentStart = lib.lookupFunction<_TorrentStartNative, _TorrentStartDart>(
             'pak_start_torrent');
+        _initDb = lib.lookupFunction<_InitDbNative, _InitDbDart>('pak_init_db');
+        _listTasks =
+            lib.lookupFunction<_ListTasksNative, _ListTasksDart>('pak_list_tasks');
+        _getDiag =
+            lib.lookupFunction<_GetDiagNative, _GetDiagDart>('pak_get_diagnostics');
+        _verifyFile = lib.lookupFunction<_VerifyFileNative, _VerifyFileDart>(
+            'pak_verify_file');
+        _safeExtractZip =
+            lib.lookupFunction<_SafeExtractZipNative, _SafeExtractZipDart>(
+                'pak_safe_extract_zip');
         _lib = lib;
         return;
       } catch (_) {
@@ -89,6 +119,10 @@ class PakEngineFfi {
     String? referer,
     String? cookies,
     String? expectedSha256,
+    String? proxyUrl,
+    int? outputFd,
+    List<Map<String, dynamic>>? savedSegments,
+    Map<String, dynamic>? expectedIdentity,
   }) {
     if (_start == null) return 0;
     final payload = jsonEncode({
@@ -101,6 +135,10 @@ class PakEngineFfi {
       if (referer != null && referer.isNotEmpty) 'referer': referer,
       if (cookies != null && cookies.isNotEmpty) 'cookies': cookies,
       'expected_sha256': expectedSha256,
+      if (proxyUrl != null && proxyUrl.isNotEmpty) 'proxy_url': proxyUrl,
+      if (outputFd != null && outputFd >= 0) 'output_fd': outputFd,
+      'saved_segments': ?savedSegments,
+      'expected_identity': ?expectedIdentity,
     });
     final ptr = payload.toNativeUtf8();
     try {
@@ -182,6 +220,88 @@ class PakEngineFfi {
       return _torrentStart!(ptr);
     } finally {
       malloc.free(ptr);
+    }
+  }
+
+  bool initDb({required String dbPath, String? legacyJsonPath}) {
+    if (_initDb == null) return false;
+    final dbPtr = dbPath.toNativeUtf8();
+    final legacyPtr = (legacyJsonPath ?? '').toNativeUtf8();
+    try {
+      return _initDb!(dbPtr, legacyPtr);
+    } finally {
+      malloc.free(dbPtr);
+      malloc.free(legacyPtr);
+    }
+  }
+
+  Map<String, dynamic> listTasks({String query = '', int limit = 100, int offset = 0}) {
+    if (_listTasks == null || _free == null) {
+      return {'ok': false, 'error': 'Native engine not loaded.'};
+    }
+    final qPtr = query.toNativeUtf8();
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _listTasks!(qPtr, limit, offset);
+      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      malloc.free(qPtr);
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  Map<String, dynamic> getDiagnostics(int taskId) {
+    if (_getDiag == null || _free == null) {
+      return {'ok': false, 'error': 'Native engine not loaded.'};
+    }
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _getDiag!(taskId);
+      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  Map<String, dynamic> verifyFile(String path, {String? expectedDigest}) {
+    if (_verifyFile == null || _free == null) {
+      return {'ok': false, 'error': 'Native engine not loaded.'};
+    }
+    final pPtr = path.toNativeUtf8();
+    final ePtr = (expectedDigest ?? '').toNativeUtf8();
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _verifyFile!(pPtr, ePtr);
+      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      malloc.free(pPtr);
+      malloc.free(ePtr);
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  Map<String, dynamic> safeExtractZip(String zipPath, String destDir) {
+    if (_safeExtractZip == null || _free == null) {
+      return {'ok': false, 'error': 'Native engine not loaded.'};
+    }
+    final zPtr = zipPath.toNativeUtf8();
+    final dPtr = destDir.toNativeUtf8();
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _safeExtractZip!(zPtr, dPtr);
+      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      malloc.free(zPtr);
+      malloc.free(dPtr);
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
     }
   }
 }

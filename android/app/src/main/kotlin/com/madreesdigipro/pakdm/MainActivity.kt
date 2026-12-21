@@ -2,6 +2,7 @@
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaCodec
@@ -11,6 +12,8 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -130,6 +133,37 @@ class MainActivity : FlutterActivity() {
                             val ok = muxAudioTrack(audioPath, outPath)
                             runOnUiThread { result.success(ok) }
                         }.start()
+                    }
+                }
+                "openTargetFd" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val displayName = args?.get("filename") as? String ?: "download.bin"
+                    val mimeType = args?.get("mimeType") as? String ?: "application/octet-stream"
+                    val subDir = args?.get("subDir") as? String ?: "PakDM"
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        try {
+                            val values = ContentValues().apply {
+                                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                                put(
+                                    MediaStore.Downloads.RELATIVE_PATH,
+                                    "${Environment.DIRECTORY_DOWNLOADS}/$subDir"
+                                )
+                            }
+                            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                            val pfd = uri?.let { contentResolver.openFileDescriptor(it, "rw") }
+                            if (uri != null && pfd != null) {
+                                // Transfers sole ownership of raw FD to Rust `OwnedFd`.
+                                val rawFd = pfd.detachFd()
+                                result.success(mapOf("fd" to rawFd, "uri" to uri.toString()))
+                            } else {
+                                result.success(null)
+                            }
+                        } catch (_: Exception) {
+                            result.success(null)
+                        }
+                    } else {
+                        result.success(null)
                     }
                 }
                 else -> result.notImplemented()

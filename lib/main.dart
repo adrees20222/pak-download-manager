@@ -6,16 +6,21 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:pak_download_manager/models/download_item.dart';
+import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/ipc_server.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/update_service.dart';
 import 'package:pak_download_manager/services/vault_service.dart';
+import 'package:pak_download_manager/services/web_remote_service.dart';
 import 'package:pak_download_manager/services/wifi_handoff_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/add_download_dialog.dart';
 import 'package:pak_download_manager/widgets/app_sidebar.dart';
+import 'package:pak_download_manager/widgets/batch_grabber_dialog.dart';
+import 'package:pak_download_manager/widgets/browser_tab_view.dart';
 import 'package:pak_download_manager/widgets/converter_dialog.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/handoff_dialog.dart';
@@ -23,9 +28,11 @@ import 'package:pak_download_manager/widgets/import_export_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
 import 'package:pak_download_manager/widgets/popup_window_app.dart';
+import 'package:pak_download_manager/widgets/pooled_progress_window.dart';
 import 'package:pak_download_manager/widgets/remote_zip_dialog.dart';
 import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 import 'package:pak_download_manager/widgets/settings_dialog.dart';
+import 'package:pak_download_manager/widgets/tool_window_app.dart';
 import 'package:pak_download_manager/widgets/update_dialog.dart';
 import 'package:pak_download_manager/widgets/vault_dialog.dart';
 import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
@@ -48,9 +55,24 @@ Future<void> main(List<String> args) async {
       final controller = await WindowController.fromCurrentEngine();
       if (controller.arguments.trim().isNotEmpty) {
         final decoded = jsonDecode(controller.arguments);
-        if (decoded is Map<String, dynamic> && decoded.containsKey('url')) {
-          runApp(PopupWindowApp(windowController: controller, payload: decoded));
-          return;
+        if (decoded is Map<String, dynamic>) {
+          final tool = decoded['tool'] as String?;
+          if (tool == 'progress' || tool == 'drop_bubble') {
+            runApp(PooledProgressWindowApp(
+              windowController: controller,
+              title: decoded['title'] as String? ?? 'PakDM Progress',
+              isDropBubble: tool == 'drop_bubble',
+            ));
+            return;
+          }
+          if (tool != null && tool.isNotEmpty) {
+            runApp(ToolWindowApp(windowController: controller, payload: decoded));
+            return;
+          }
+          if (decoded.containsKey('url')) {
+            runApp(PopupWindowApp(windowController: controller, payload: decoded));
+            return;
+          }
         }
       }
     } catch (_) {}
@@ -100,18 +122,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final ValueNotifier<bool> _extensionConnected = ValueNotifier<bool>(false);
   late final LocalIpcServer _ipc;
   late final WifiHandoffService _handoff;
+  final WebRemoteService _webRemote = WebRemoteService();
   Timer? _clipboardTimer;
   String _lastClipboardUrl = '';
   DateTime? _suppressClipboardUntil;
   bool _checkingUpdate = false;
   bool _compactPopupMode = false;
   bool _sidebarCompact = false;
+  int _mobileTabIndex = 0; // 0 = Home, 1 = Browser, 2 = Settings
+  bool _showMobileDownloads = false;
+  String _appVersion = '1.4.3';
+  String? _browserUrl;
+  final TextEditingController _homeQuickUrlCtrl = TextEditingController();
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _initControllerAndWelcome();
+    PackageInfo.fromPlatform().then((info) {
+      if (mounted) {
+        setState(() => _appVersion = info.version);
+      }
+    }).catchError((_) {});
     _ipc = LocalIpcServer(
       onCapture: _handleBrowserCapture,
       onExtensionPing: () {
@@ -131,6 +164,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             .where((e) => e.isNotEmpty)
             .toList(),
       },
+      getTasks: () => _controller.items
+          .map((it) => {
+                'uiId': it.uiId,
+                'filename': it.filename,
+                'url': it.url,
+                'status': it.status.name,
+                'downloadedBytes': it.downloadedBytes,
+                'totalBytes': it.totalBytes,
+                'speedBps': it.speedBps,
+                'error': it.error,
+              })
+          .toList(),
+      onWindowAction: _handleRemoteWindowAction,
     );
     _ipc.start();
     _handoff = WifiHandoffService(
@@ -165,6 +211,70 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       extensionConnected: _extensionConnected,
       onDontShowAgain: _controller.markWelcomeShown,
     );
+  }
+
+  Future<void> _openWebRemoteDialog() async {
+    final url = await _webRemote.start(_controller);
+    if (!mounted) return;
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Local Web Remote & LAN Cache'),
+        content: SelectableText(
+          'Open this URL on any phone/tablet on your Wi-Fi:\n\n${url ?? 'Unavailable'}\n\nSecured with a 256-bit LAN-only token.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await _webRemote.revokeAndStop();
+              if (ctx.mounted) Navigator.of(ctx).pop();
+            },
+            child: const Text('Revoke & Stop'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (url != null) {
+                Clipboard.setData(ClipboardData(text: url));
+              }
+              Navigator.of(ctx).pop();
+            },
+            child: const Text('Copy URL'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _handleRemoteWindowAction(Map<String, dynamic> payload) {
+    final action = payload['action'] as String? ?? '';
+    final uiId = (payload['uiId'] as num?)?.toInt() ?? 0;
+    if (!mounted) return;
+    if (action == 'showMain') {
+      if (Platform.isWindows) {
+        _windowChannel.invokeMethod('showFullWindow').catchError((_) {});
+      }
+      return;
+    }
+    if ((action == 'pause' || action == 'resume') && uiId > 0) {
+      final idx = _controller.items.indexWhere((e) => e.uiId == uiId);
+      if (idx >= 0) {
+        final item = _controller.items[idx];
+        if (action == 'pause') {
+          _controller.pauseOrCancel(item);
+        } else {
+          _controller.resumeOrRetry(item);
+        }
+      }
+    } else if (action == 'addUrl') {
+      final url = (payload['url'] as String? ?? '').trim();
+      final name = (payload['filename'] as String? ?? '').trim();
+      if (url.isNotEmpty) {
+        _controller.addDownload(
+          url: url,
+          filename: name.isNotEmpty ? name : null,
+        );
+      }
+    }
   }
 
   void _initClipboardWatcher() {
@@ -432,6 +542,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _clipboardTimer?.cancel();
+    _homeQuickUrlCtrl.dispose();
     _ipc.stop();
     _handoff.stopReceiver();
     _extensionConnected.dispose();
@@ -724,9 +835,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       _sidebarCompact ? Icons.menu_open : Icons.menu_rounded,
                     ),
                   )
-                : null,
-            title: const Text('Pak Download Manager'),
+                : (_mobileTabIndex == 0 && _showMobileDownloads)
+                    ? IconButton(
+                        tooltip: 'Back to Home',
+                        onPressed: () =>
+                            setState(() => _showMobileDownloads = false),
+                        icon: const Icon(Icons.arrow_back_rounded),
+                      )
+                    : null,
+            title: Text(isWide
+                ? 'Pak Download Manager'
+                : (_mobileTabIndex == 0 && _showMobileDownloads)
+                    ? 'Downloads'
+                    : const ['Home', 'Browser', 'Settings'][_mobileTabIndex]),
             actions: [
+              if (isWide)
+                Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: FilledButton.tonalIcon(
+                    onPressed: () => setState(
+                        () => _mobileTabIndex = _mobileTabIndex == 1 ? 0 : 1),
+                    icon: Icon(
+                        _mobileTabIndex == 1
+                            ? Icons.download_rounded
+                            : Icons.public_rounded,
+                        size: 18),
+                    label: Text(_mobileTabIndex == 1 ? 'Downloads' : 'Browser'),
+                  ),
+                ),
               if (_controller.totalSpeedBps > 0)
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -737,36 +873,76 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-              IconButton(
-                tooltip: 'Social & Video Downloader',
-                onPressed: () => MediaDownloadDialog.show(
-                  context,
-                  controller: _controller,
+              if (!isWide)
+                IconButton(
+                  tooltip: 'Downloads',
+                  onPressed: () => setState(() {
+                    if (_mobileTabIndex == 0) {
+                      _showMobileDownloads = !_showMobileDownloads;
+                    } else {
+                      _mobileTabIndex = 0;
+                      _showMobileDownloads = true;
+                    }
+                  }),
+                  icon: Badge(
+                    isLabelVisible: _controller.activeCount > 0,
+                    label: Text('${_controller.activeCount}'),
+                    child: Icon(
+                      (_mobileTabIndex == 0 && _showMobileDownloads)
+                          ? Icons.download_done_rounded
+                          : Icons.download_rounded,
+                    ),
+                  ),
                 ),
-                icon: const Icon(Icons.video_library_outlined),
-              ),
-              IconButton(
-                tooltip: Platform.isAndroid
-                    ? 'Quick Start Guide'
-                    : 'Start Guide & Browser Extension Setup',
-                onPressed: _openWelcomeGuide,
-                icon: Icon(
-                  Platform.isAndroid
-                      ? Icons.help_outline_rounded
-                      : Icons.extension_rounded,
+              if (isWide) ...[
+                if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) ...[
+                  IconButton(
+                    tooltip: 'Local Web Remote & LAN Cache',
+                    onPressed: _openWebRemoteDialog,
+                    icon: const Icon(Icons.qr_code_2_rounded),
+                  ),
+                  IconButton(
+                    tooltip: 'Pooled Active Progress Window',
+                    onPressed: () => DesktopWindowService.openToolWindow(
+                      toolKey: 'progress',
+                      title: 'PakDM Active Transfers',
+                    ),
+                    icon: const Icon(Icons.picture_in_picture_alt_outlined),
+                  ),
+                  IconButton(
+                    tooltip: 'Floating Drop Bubble',
+                    onPressed: () => DesktopWindowService.openToolWindow(
+                      toolKey: 'drop_bubble',
+                      title: 'PakDM Drop Bubble',
+                    ),
+                    icon: const Icon(Icons.bubble_chart_outlined),
+                  ),
+                ],
+                IconButton(
+                  tooltip: 'Social & Video Downloader',
+                  onPressed: () => MediaDownloadDialog.show(
+                    context,
+                    controller: _controller,
+                  ),
+                  icon: const Icon(Icons.video_library_outlined),
                 ),
-              ),
-              IconButton(
-                tooltip: 'Check for updates',
-                onPressed: _checkingUpdate ? null : _checkUpdatesManually,
-                icon: _checkingUpdate
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.system_update_alt),
-              ),
+                IconButton(
+                  tooltip: 'Start Guide & Browser Extension Setup',
+                  onPressed: _openWelcomeGuide,
+                  icon: const Icon(Icons.extension_rounded),
+                ),
+                IconButton(
+                  tooltip: 'Check for updates',
+                  onPressed: _checkingUpdate ? null : _checkUpdatesManually,
+                  icon: _checkingUpdate
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.system_update_alt),
+                ),
+              ],
               Padding(
                 padding: const EdgeInsets.only(right: 8),
                 child: IconButton.filledTonal(
@@ -776,11 +952,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               ),
             ],
-          ),
-          floatingActionButton: FloatingActionButton.extended(
-            onPressed: () => AddDownloadDialog.show(context, _controller),
-            icon: const Icon(Icons.add),
-            label: const Text('Add URL'),
           ),
           body: Row(
             children: [
@@ -814,8 +985,169 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   onOpenAbout: openAbout,
                 ),
               Expanded(
-                child: Column(
+                child: IndexedStack(
+                  index: isWide
+                      ? (_mobileTabIndex == 1 ? 1 : 0)
+                      : _mobileTabIndex,
                   children: [
+                    Column(
+                      children: [
+                        if (!isWide && !_showMobileDownloads)
+                          Expanded(
+                            child: Center(
+                              child: SingleChildScrollView(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 20, vertical: 24),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.all(16),
+                                      decoration: BoxDecoration(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .primaryContainer,
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: Icon(
+                                        Icons.download_for_offline_rounded,
+                                        size: 48,
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onPrimaryContainer,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 14),
+                                    Text(
+                                      'Pak Download Manager',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .headlineSmall
+                                          ?.copyWith(
+                                              fontWeight: FontWeight.bold),
+                                      textAlign: TextAlign.center,
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      'Paste any video or file link, or search the web',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodyMedium
+                                          ?.copyWith(
+                                            color: Theme.of(context)
+                                                .colorScheme
+                                                .onSurfaceVariant,
+                                          ),
+                                      textAlign: TextAlign.center,
+                                    ),
+                                    const SizedBox(height: 22),
+                                    TextField(
+                                      controller: _homeQuickUrlCtrl,
+                                      decoration: InputDecoration(
+                                        hintText:
+                                            'Search or paste URL to download...',
+                                        prefixIcon: const Icon(Icons.search),
+                                        suffixIcon: IconButton(
+                                          tooltip: 'Paste & Check',
+                                          icon: const Icon(
+                                              Icons.content_paste_rounded),
+                                          onPressed: () async {
+                                            final data = await Clipboard.getData(
+                                                Clipboard.kTextPlain);
+                                            final text =
+                                                data?.text?.trim() ?? '';
+                                            if (text.isNotEmpty) {
+                                              _homeQuickUrlCtrl.text = text;
+                                            }
+                                          },
+                                        ),
+                                        border: OutlineInputBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(28),
+                                        ),
+                                      ),
+                                      onSubmitted: (v) {
+                                        final t = v.trim();
+                                        if (t.isEmpty) return;
+                                        if (t.startsWith('http://') ||
+                                            t.startsWith('https://') ||
+                                            t.startsWith('magnet:')) {
+                                          MediaDownloadDialog.show(
+                                            context,
+                                            controller: _controller,
+                                            initialUrl: t,
+                                          );
+                                        } else {
+                                          setState(() {
+                                            _browserUrl = t;
+                                            _mobileTabIndex = 1;
+                                          });
+                                        }
+                                      },
+                                    ),
+                                    const SizedBox(height: 12),
+                                    Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        FilledButton.icon(
+                                          onPressed: () =>
+                                              AddDownloadDialog.show(
+                                                  context, _controller),
+                                          icon: const Icon(Icons.add, size: 18),
+                                          label: const Text('Add URL'),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        FilledButton.tonalIcon(
+                                          onPressed: () => setState(() {
+                                            _showMobileDownloads = true;
+                                          }),
+                                          icon: const Icon(
+                                              Icons.download_rounded,
+                                              size: 18),
+                                          label: Text(
+                                            'Downloads (${_controller.items.length})',
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 22),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      alignment: WrapAlignment.center,
+                                      children: [
+                                        for (final (name, url) in const [
+                                          ('YouTube', 'https://m.youtube.com'),
+                                          (
+                                            'Instagram',
+                                            'https://www.instagram.com'
+                                          ),
+                                          ('TikTok', 'https://www.tiktok.com'),
+                                          (
+                                            'Facebook',
+                                            'https://m.facebook.com'
+                                          ),
+                                          ('X', 'https://x.com'),
+                                        ])
+                                          ActionChip(
+                                            avatar: const Icon(
+                                                Icons.public_rounded,
+                                                size: 16),
+                                            label: Text(name),
+                                            onPressed: () => setState(() {
+                                              _browserUrl = url;
+                                              _mobileTabIndex = 1;
+                                            }),
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          )
+                        else ...[
                     // Action Toolbar
                     SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
@@ -849,6 +1181,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           const SizedBox(width: 6),
                           OutlinedButton.icon(
                             onPressed: () =>
+                                BatchGrabberDialog.show(context, _controller),
+                            icon: const Icon(Icons.dynamic_feed_rounded, size: 16),
+                            label: const Text('Batch Wildcard'),
+                          ),
+                          const SizedBox(width: 6),
+                          OutlinedButton.icon(
+                            onPressed: () =>
                                 SchedulerDialog.show(context, _controller),
                             icon: Icon(
                               _controller.schedulerEnabled
@@ -869,56 +1208,65 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         ],
                       ),
                     ),
-                    // Search + Status Filter
+                    // Compact Search + Status & Category Filters
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
-                      child: TextField(
-                        onChanged: _controller.setSearchQuery,
-                        decoration: InputDecoration(
-                          hintText: 'Search downloads by name or URL...',
-                          prefixIcon: const Icon(Icons.search),
-                          isDense: true,
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(12),
+                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              onChanged: _controller.setSearchQuery,
+                              decoration: InputDecoration(
+                                hintText: 'Filter downloads...',
+                                prefixIcon: const Icon(Icons.filter_list, size: 18),
+                                isDense: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 8,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
+                          const SizedBox(width: 6),
+                          PopupMenuButton<StatusFilter>(
+                            tooltip: 'Filter by Status',
+                            initialValue: _controller.selectedStatus,
+                            onSelected: _controller.setStatusFilter,
+                            itemBuilder: (_) => StatusFilter.values
+                                .map((f) => PopupMenuItem(
+                                      value: f,
+                                      child: Text(f.label),
+                                    ))
+                                .toList(),
+                            child: Chip(
+                              avatar: const Icon(Icons.tune, size: 16),
+                              label: Text(_controller.selectedStatus.label),
+                            ),
+                          ),
+                          if (!isWide) ...[
+                            const SizedBox(width: 4),
+                            PopupMenuButton<DownloadCategory>(
+                              tooltip: 'Filter by Category',
+                              initialValue: _controller.selectedCategory,
+                              onSelected: _controller.setCategory,
+                              itemBuilder: (_) => DownloadCategory.values
+                                  .map((c) => PopupMenuItem(
+                                        value: c,
+                                        child: Text(c.label),
+                                      ))
+                                  .toList(),
+                              child: Chip(
+                                avatar: const Icon(Icons.category_outlined, size: 16),
+                                label: Text(_controller.selectedCategory.label),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
-                    SizedBox(
-                      height: 40,
-                      child: ListView.separated(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        scrollDirection: Axis.horizontal,
-                        itemCount: StatusFilter.values.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 6),
-                        itemBuilder: (_, idx) {
-                          final f = StatusFilter.values[idx];
-                          return FilterChip(
-                            label: Text(f.label),
-                            selected: _controller.selectedStatus == f,
-                            onSelected: (_) => _controller.setStatusFilter(f),
-                          );
-                        },
-                      ),
-                    ),
-                    if (!isWide)
-                      SizedBox(
-                        height: 42,
-                        child: ListView.separated(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          scrollDirection: Axis.horizontal,
-                          itemCount: DownloadCategory.values.length,
-                          separatorBuilder: (_, _) => const SizedBox(width: 6),
-                          itemBuilder: (_, idx) {
-                            final cat = DownloadCategory.values[idx];
-                            return ChoiceChip(
-                              label: Text(cat.label),
-                              selected: _controller.selectedCategory == cat,
-                              onSelected: (_) => _controller.setCategory(cat),
-                            );
-                          },
-                        ),
-                      ),
                     Expanded(
                       child: items.isEmpty
                           ? _EmptyState(
@@ -934,13 +1282,44 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 proMode: _controller.proMode,
                                 onPause: () =>
                                     _controller.pauseOrCancel(items[idx]),
-                                onResume: () =>
-                                    _controller.resumeOrRetry(items[idx]),
+                                onResume: () {
+                                  final item = items[idx];
+                                  final mediaPage = item.sourcePageUrl ??
+                                      ((item.referer != null &&
+                                              MediaService.isMediaSiteUrl(
+                                                  item.referer!))
+                                          ? item.referer
+                                          : (MediaService.isMediaSiteUrl(
+                                                  item.url)
+                                              ? item.url
+                                              : null));
+                                  if (item.status == DownloadItemStatus.failed &&
+                                      mediaPage != null &&
+                                      mediaPage.isNotEmpty) {
+                                    MediaDownloadDialog.show(
+                                      context,
+                                      controller: _controller,
+                                      initialUrl: mediaPage,
+                                      replaceItem: item,
+                                    );
+                                  } else {
+                                    _controller.resumeOrRetry(item);
+                                  }
+                                },
                                 onOpen: () => _openItem(items[idx]),
                                 onOpenFolder: () =>
                                     _openContainingFolder(items[idx]),
                                 onToggleVault: () =>
                                     _toggleItemVault(items[idx]),
+                                onRefreshLink: () {
+                                  final target = items[idx].sourcePageUrl ??
+                                      items[idx].referer ??
+                                      items[idx].url;
+                                  setState(() {
+                                    _browserUrl = target;
+                                    _mobileTabIndex = 1;
+                                  });
+                                },
                                 onDelete: () =>
                                     _controller.removeItem(items[idx]),
                               ),
@@ -964,11 +1343,175 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
+                        ],
+                  ],
+                ),
+                    BrowserTabView(
+                      controller: _controller,
+                      initialUrl: _browserUrl,
+                    ),
+                    if (!isWide)
+                      ListView(
+                        padding: const EdgeInsets.all(12),
+                        children: [
+                          ListTile(
+                            leading: const Icon(Icons.tune_rounded),
+                            title: const Text('Download Settings'),
+                            subtitle: Text(_controller.defaultSaveDir),
+                            onTap: () => SettingsDialog.show(context, _controller),
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.transform_rounded),
+                            title: const Text('Media Converter'),
+                            onTap: () => ConverterDialog.show(
+                              context,
+                              defaultSaveDir: _controller.defaultSaveDir,
+                            ),
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.dynamic_feed_rounded),
+                            title: const Text('Batch Wildcard Grabber'),
+                            onTap: () => BatchGrabberDialog.show(context, _controller),
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.schedule_rounded),
+                            title: const Text('Scheduler'),
+                            onTap: () => SchedulerDialog.show(context, _controller),
+                          ),
+                          ListTile(
+                            leading: Icon(
+                              _controller.vaultUnlocked
+                                  ? Icons.lock_open_rounded
+                                  : Icons.lock_outline_rounded,
+                            ),
+                            title: Text(_controller.vaultUnlocked
+                                ? 'Lock Privacy Vault'
+                                : 'Open Privacy Vault'),
+                            onTap: toggleVault,
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.wifi_tethering_rounded),
+                            title: const Text('Wi-Fi Handoff (Phone ↔ PC)'),
+                            onTap: () => HandoffDialog.show(context, _handoff),
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.folder_zip_outlined),
+                            title: const Text('Remote ZIP Explorer'),
+                            onTap: () => RemoteZipDialog.show(
+                              context,
+                              saveDir: _controller.defaultSaveDir,
+                            ),
+                          ),
+                          SwitchListTile(
+                            secondary: const Icon(Icons.analytics_outlined),
+                            title: const Text('Pro Mode (Detailed Segments)'),
+                            value: _controller.proMode,
+                            onChanged: (_) => _controller.toggleProMode(),
+                          ),
+                          ListTile(
+                            leading: _checkingUpdate
+                                ? const SizedBox(
+                                    width: 22,
+                                    height: 22,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.system_update_alt),
+                            title: const Text('Check for Updates'),
+                            subtitle: Text('Current version: v$_appVersion'),
+                            onTap:
+                                _checkingUpdate ? null : _checkUpdatesManually,
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.help_outline_rounded),
+                            title: const Text('Quick Start Guide'),
+                            onTap: _openWelcomeGuide,
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.info_outline_rounded),
+                            title: const Text('About Pak Download Manager'),
+                            onTap: openAbout,
+                          ),
+                          const SizedBox(height: 16),
+                          Opacity(
+                            opacity: 0.62,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 16, vertical: 8),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Developer Credit',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelMedium
+                                        ?.copyWith(fontWeight: FontWeight.w600),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    'Name: Muhammad Adrees',
+                                    style:
+                                        Theme.of(context).textTheme.bodySmall,
+                                  ),
+                                  Text(
+                                    'App Version: $_appVersion',
+                                    style:
+                                        Theme.of(context).textTheme.bodySmall,
+                                  ),
+                                  InkWell(
+                                    onTap: () => DeveloperAboutDialog.openUrl(
+                                      context,
+                                      'https://github.com/adrees20222/pak-download-manager',
+                                    ),
+                                    child: Text(
+                                      'GitHub: https://github.com/adrees20222/pak-download-manager',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(
+                                            decoration:
+                                                TextDecoration.underline,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                   ],
                 ),
               ),
             ],
           ),
+          bottomNavigationBar: isWide
+              ? null
+              : NavigationBar(
+                  selectedIndex: _mobileTabIndex,
+                  onDestinationSelected: (i) => setState(() {
+                    _mobileTabIndex = i;
+                    if (i == 0) _showMobileDownloads = false;
+                  }),
+                  destinations: const [
+                    NavigationDestination(
+                      icon: Icon(Icons.home_outlined),
+                      selectedIcon: Icon(Icons.home_rounded),
+                      label: 'Home',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.public_outlined),
+                      selectedIcon: Icon(Icons.public_rounded),
+                      label: 'Browser',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.settings_outlined),
+                      selectedIcon: Icon(Icons.settings_rounded),
+                      label: 'Settings',
+                    ),
+                  ],
+                ),
         );
       },
     );
@@ -1027,6 +1570,7 @@ class _DownloadCard extends StatelessWidget {
   final VoidCallback onOpen;
   final VoidCallback onOpenFolder;
   final VoidCallback onToggleVault;
+  final VoidCallback onRefreshLink;
   final VoidCallback onDelete;
 
   const _DownloadCard({
@@ -1037,6 +1581,7 @@ class _DownloadCard extends StatelessWidget {
     required this.onOpen,
     required this.onOpenFolder,
     required this.onToggleVault,
+    required this.onRefreshLink,
     required this.onDelete,
   });
 
@@ -1156,12 +1701,19 @@ class _DownloadCard extends StatelessWidget {
                           : Icons.lock_outline_rounded,
                     ),
                   ),
-                ] else
+                ] else ...[
+                  if (item.status == DownloadItemStatus.failed)
+                    IconButton(
+                      tooltip: 'Refresh Dead Link in Browser',
+                      onPressed: onRefreshLink,
+                      icon: const Icon(Icons.travel_explore_rounded),
+                    ),
                   IconButton(
                     tooltip: 'Resume / Retry',
                     onPressed: onResume,
                     icon: const Icon(Icons.play_arrow_rounded),
                   ),
+                ],
                 IconButton(
                   tooltip: 'Remove',
                   onPressed: onDelete,

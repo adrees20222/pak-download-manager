@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 import 'package:pak_download_manager/services/vault_service.dart';
 import 'package:path_provider/path_provider.dart';
@@ -233,6 +234,24 @@ class DownloadController extends ChangeNotifier {
   final Set<int> _notifiedTerminalIds = <int>{};
 
   void _syncAndroidBackgroundService() {
+    if (Platform.isWindows) {
+      for (final item in _items) {
+        if ((item.status == DownloadItemStatus.completed ||
+                item.status == DownloadItemStatus.failed) &&
+            !_notifiedTerminalIds.contains(item.uiId)) {
+          _notifiedTerminalIds.add(item.uiId);
+          final isError = item.status == DownloadItemStatus.failed;
+          DesktopWindowService.notifyResult(
+            title: isError ? 'Download Failed' : 'Download Complete',
+            body: isError
+                ? '${item.filename}: ${item.error ?? 'Failed'}'
+                : '${item.filename} (${DownloadItem.formatBytes(item.downloadedBytes)})',
+            isError: isError,
+          );
+        }
+      }
+      return;
+    }
     if (!Platform.isAndroid) return;
     const ch = MethodChannel('com.pakdm/share');
 
@@ -301,6 +320,12 @@ class DownloadController extends ChangeNotifier {
 
   Future<void> _loadState() async {
     try {
+      final support = await getApplicationSupportDirectory();
+      if (_ffi.isAvailable) {
+        final dbPath = '${support.path}${Platform.pathSeparator}pakdm_engine.db';
+        final legacyPath = '${support.path}${Platform.pathSeparator}rust_state.json';
+        _ffi.initDb(dbPath: dbPath, legacyJsonPath: legacyPath);
+      }
       final file = await _stateFile();
       if (!await file.exists()) return;
       final raw = jsonDecode(await file.readAsString());
@@ -504,7 +529,10 @@ class DownloadController extends ChangeNotifier {
         trimmedUrl.toLowerCase().endsWith('.torrent');
 
     final lowerUrl = trimmedUrl.toLowerCase();
-    final isHlsOrDash = lowerUrl.contains('.m3u8') || lowerUrl.contains('.mpd');
+    final isHlsOrDash = lowerUrl.contains('.m3u8') ||
+        lowerUrl.contains('.mpd') ||
+        lowerUrl.contains('hls_playlist') ||
+        lowerUrl.contains('manifest/hls');
     final isDesktop =
         Platform.isWindows || Platform.isLinux || Platform.isMacOS;
     final isYouTubePage = sourcePageUrl != null &&
@@ -525,12 +553,37 @@ class DownloadController extends ChangeNotifier {
       return item.uiId;
     }
 
-    if (!_ffi.isAvailable && !isTorrent) {
+    if ((!_ffi.isAvailable || isHlsOrDash) && !isTorrent) {
       _items.insert(0, item);
       notifyListeners();
       _saveState();
       _startDartDownload(item);
       return item.uiId;
+    }
+
+    if (Platform.isAndroid && !isTorrent) {
+      bool directWritable = false;
+      try {
+        final testDir = Directory(item.saveDir);
+        if (!testDir.existsSync()) {
+          testDir.createSync(recursive: true);
+        }
+        final probeFile = File('${item.saveDir}${Platform.pathSeparator}.pak_probe');
+        probeFile.writeAsBytesSync(const [0], flush: true);
+        probeFile.deleteSync();
+        directWritable = true;
+      } catch (_) {}
+
+      if (!directWritable) {
+        _items.insert(0, item);
+        notifyListeners();
+        _saveState();
+        _startAndroidScopedDownload(
+          item,
+          resolvedName: explicitName != null ? resolvedName : 'download.bin',
+        );
+        return item.uiId;
+      }
     }
 
     final engineId = isTorrent
@@ -560,6 +613,53 @@ class DownloadController extends ChangeNotifier {
     notifyListeners();
     _saveState();
     return item.uiId;
+  }
+
+  Future<void> _startAndroidScopedDownload(
+    DownloadItem item, {
+    required String resolvedName,
+  }) async {
+    int? androidFd;
+    try {
+      const ch = MethodChannel('com.pakdm/share');
+      final res = await ch.invokeMethod('openTargetFd', {
+        'filename': resolvedName,
+        'mimeType': 'application/octet-stream',
+        'subDir': 'PakDM',
+      });
+      if (res is Map && res['fd'] is int) {
+        androidFd = res['fd'] as int;
+      }
+    } catch (_) {}
+
+    if (androidFd == null) {
+      item.status = DownloadItemStatus.failed;
+      item.error = 'Storage permission denied for Downloads/PakDM.';
+      notifyListeners();
+      _saveState();
+      return;
+    }
+
+    final engineId = _ffi.startDownload(
+      url: item.url,
+      saveDir: item.saveDir,
+      filename: resolvedName,
+      maxConnections: item.maxConnections,
+      speedLimitBps: item.speedLimitBps,
+      userAgent: item.userAgent,
+      referer: item.referer,
+      cookies: item.cookies,
+      expectedSha256: item.expectedSha256,
+      outputFd: androidFd,
+    );
+    if (engineId == 0) {
+      item.status = DownloadItemStatus.failed;
+      item.error = 'Invalid download URL or parameters.';
+    } else {
+      item.engineId = engineId;
+    }
+    notifyListeners();
+    _saveState();
   }
 
   /// Immediately queues all playlist entries in the UI and resolves/downloads
@@ -938,7 +1038,10 @@ class DownloadController extends ChangeNotifier {
       final tmpDir = await getTemporaryDirectory();
 
       // --- Path 1: Pure-Dart 4-connection HLS (.m3u8) downloader (Android YouTube 403-proof!) ---
-      if (directUrl.toLowerCase().contains('.m3u8')) {
+      final isHlsUrl = directUrl.toLowerCase().contains('.m3u8') ||
+          directUrl.toLowerCase().contains('hls_playlist') ||
+          directUrl.toLowerCase().contains('manifest/hls');
+      if (isHlsUrl) {
         final hasAudio = item.audioUrl != null && item.audioUrl!.isNotEmpty;
         final isAudioOnly =
             !hasAudio && item.category == DownloadCategory.music;
@@ -947,14 +1050,49 @@ class DownloadController extends ChangeNotifier {
         );
         tempCleanup.add(primaryTmp);
 
-        await _downloadHlsStreamToFile(
-          item,
-          directUrl,
-          primaryTmp,
-          baseHeaders,
-          stripId3: isAudioOnly,
-          reportProgress: true,
-        );
+        try {
+          await _downloadHlsStreamToFile(
+            item,
+            directUrl,
+            primaryTmp,
+            baseHeaders,
+            stripId3: isAudioOnly,
+            reportProgress: true,
+          );
+        } catch (hlsErr) {
+          final isYt = item.sourcePageUrl != null &&
+              (item.sourcePageUrl!.contains('youtube.com') ||
+                  item.sourcePageUrl!.contains('youtu.be'));
+          if (isYt &&
+              (hlsErr.toString().contains('404') ||
+                  hlsErr.toString().contains('403'))) {
+            final fallback = await MediaService.resolveBestYouTubeStream(
+              item.sourcePageUrl!,
+            );
+            if (fallback != null) {
+              directUrl = fallback.directUrl;
+              item.url = directUrl;
+              item.audioUrl = fallback.audioUrl;
+              if (directUrl.toLowerCase().contains('.m3u8') ||
+                  directUrl.toLowerCase().contains('hls_playlist')) {
+                await _downloadHlsStreamToFile(
+                  item,
+                  directUrl,
+                  primaryTmp,
+                  baseHeaders,
+                  stripId3: isAudioOnly,
+                  reportProgress: true,
+                );
+              } else {
+                await _downloadRangeToFile(directUrl, primaryTmp, baseHeaders);
+              }
+            } else {
+              rethrow;
+            }
+          } else {
+            rethrow;
+          }
+        }
         if (_dartCancelFlags[item.uiId] == true) {
           item.status = DownloadItemStatus.paused;
           item.speedBps = 0;
@@ -1290,14 +1428,27 @@ class DownloadController extends ChangeNotifier {
     final isDesktop =
         Platform.isWindows || Platform.isLinux || Platform.isMacOS;
     final lowerUrl = item.url.toLowerCase();
-    final isHlsOrDash =
-        lowerUrl.contains('.m3u8') || lowerUrl.contains('.mpd');
+    final isHlsOrDash = lowerUrl.contains('.m3u8') ||
+        lowerUrl.contains('.mpd') ||
+        lowerUrl.contains('hls_playlist') ||
+        lowerUrl.contains('manifest/hls');
     final ytPage = item.sourcePageUrl ??
         (item.referer != null &&
                 (item.referer!.contains('youtube.com') ||
                     item.referer!.contains('youtu.be'))
             ? item.referer
             : null);
+
+    if (!isDesktop &&
+        item.sourcePageUrl != null &&
+        item.sourcePageUrl!.isNotEmpty &&
+        (item.url.contains('googlevideo.com') || item.downloadedBytes == 0)) {
+      notifyListeners();
+      _saveState();
+      _refreshExpiredMediaAndRetry(item);
+      return;
+    }
+
     if (isDesktop &&
         ((ytPage != null &&
                 (ytPage.contains('youtube.com') ||
@@ -1312,7 +1463,7 @@ class DownloadController extends ChangeNotifier {
       );
       return;
     }
-    if (!_ffi.isAvailable &&
+    if ((!_ffi.isAvailable || isHlsOrDash) &&
         !item.url.startsWith('magnet:') &&
         !item.url.toLowerCase().endsWith('.torrent')) {
       item.downloadedBytes = 0;
@@ -1337,6 +1488,56 @@ class DownloadController extends ChangeNotifier {
     } else {
       item.engineId = engineId;
     }
+    notifyListeners();
+    _saveState();
+  }
+
+  Future<void> _refreshExpiredMediaAndRetry(DownloadItem item) async {
+    try {
+      final info = await MediaService.inspectUrl(item.sourcePageUrl!);
+      if (info.formats.isNotEmpty) {
+        final chosen = info.formats.first;
+        item.url = chosen.directUrl;
+        item.audioUrl = chosen.audioUrl;
+        item.userAgent = chosen.userAgent;
+        item.referer = chosen.referer;
+        item.downloadedBytes = 0;
+        final lower = item.url.toLowerCase();
+        final isHls = lower.contains('.m3u8') ||
+            lower.contains('.mpd') ||
+            lower.contains('hls_playlist') ||
+            lower.contains('manifest/hls');
+        if (!_ffi.isAvailable || isHls) {
+          _startDartDownload(item);
+          return;
+        }
+        final engineId = _ffi.startDownload(
+          url: item.url,
+          saveDir: item.saveDir,
+          filename: item.filename,
+          maxConnections: item.maxConnections,
+          speedLimitBps: item.speedLimitBps,
+          userAgent: item.userAgent,
+          referer: item.referer,
+          cookies: item.cookies,
+          expectedSha256: item.expectedSha256,
+        );
+        if (engineId > 0) {
+          item.engineId = engineId;
+          notifyListeners();
+          _saveState();
+          return;
+        }
+      }
+    } catch (e) {
+      item.status = DownloadItemStatus.failed;
+      item.error = 'Refresh failed: $e';
+      notifyListeners();
+      _saveState();
+      return;
+    }
+    item.status = DownloadItemStatus.failed;
+    item.error = 'Could not refresh expired media URL.';
     notifyListeners();
     _saveState();
   }

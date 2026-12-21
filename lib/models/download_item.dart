@@ -67,7 +67,7 @@ class SegmentInfo {
 class DownloadItem {
   final int uiId;
   int? engineId;
-  final String url;
+  String url;
   String filename;
   String saveDir;
   DownloadCategory category;

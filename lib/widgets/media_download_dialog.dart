@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
@@ -7,23 +8,27 @@ import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
 class MediaDownloadDialog extends StatefulWidget {
   final DownloadController controller;
   final String? initialUrl;
+  final DownloadItem? replaceItem;
 
   const MediaDownloadDialog({
     super.key,
     required this.controller,
     this.initialUrl,
+    this.replaceItem,
   });
 
   static Future<void> show(
     BuildContext context, {
     required DownloadController controller,
     String? initialUrl,
+    DownloadItem? replaceItem,
   }) {
     return showDialog<void>(
       context: context,
       builder: (_) => MediaDownloadDialog(
         controller: controller,
         initialUrl: initialUrl,
+        replaceItem: replaceItem,
       ),
     );
   }
@@ -115,12 +120,22 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
         MediaQuality.p360 => 360,
         _ => 720,
       };
+      final messenger = ScaffoldMessenger.maybeOf(context);
       Navigator.of(context).pop();
+      if (widget.replaceItem != null) {
+        widget.controller.removeItem(widget.replaceItem!);
+      }
       widget.controller.queuePlaylist(
         entries: res.playlistEntries,
         maxHeight: maxHeight,
         audioOnly: audioOnly,
         preferMp3: preferMp3,
+      );
+      messenger?.showSnackBar(
+        const SnackBar(
+          content: Text('Playlist queued — tap Downloads icon to view'),
+          duration: Duration(seconds: 3),
+        ),
       );
       return;
     }
@@ -129,7 +144,11 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
     final fmt = res.formats[_selectedFormatIdx];
     final safeTitle = MediaService.sanitizeTitle(res.title);
 
+    final messenger = ScaffoldMessenger.maybeOf(context);
     Navigator.of(context).pop();
+    if (widget.replaceItem != null) {
+      widget.controller.removeItem(widget.replaceItem!);
+    }
     final uiId = widget.controller.addDownload(
       url: fmt.directUrl,
       filename: '$safeTitle.${fmt.extension}',
@@ -140,12 +159,20 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
       referer: fmt.referer,
       cookies: fmt.cookies,
     );
-    if (uiId > 0 && mounted) {
-      DownloadProgressDialog.show(
-        context,
-        controller: widget.controller,
-        uiId: uiId,
+    if (uiId > 0) {
+      messenger?.showSnackBar(
+        const SnackBar(
+          content: Text('Download started — tap Downloads icon to view'),
+          duration: Duration(seconds: 3),
+        ),
       );
+      if (mounted) {
+        DownloadProgressDialog.show(
+          context,
+          controller: widget.controller,
+          uiId: uiId,
+        );
+      }
     }
   }
 

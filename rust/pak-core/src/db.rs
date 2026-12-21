@@ -1,0 +1,493 @@
+use crate::diagnostics::{redact_url, DiagnosticEvent};
+use crate::error::PakError;
+use crate::identity::DownloadIdentity;
+use crate::persistence::{AppStateFile, DownloadRecord, DownloadStatus};
+use crate::planner::Segment;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn status_to_str(s: DownloadStatus) -> &'static str {
+    match s {
+        DownloadStatus::Queued => "queued",
+        DownloadStatus::Running => "running",
+        DownloadStatus::Paused => "paused",
+        DownloadStatus::Completed => "completed",
+        DownloadStatus::Failed => "failed",
+    }
+}
+
+fn str_to_status(s: &str) -> DownloadStatus {
+    match s {
+        "queued" => DownloadStatus::Queued,
+        "running" => DownloadStatus::Running,
+        "paused" => DownloadStatus::Paused,
+        "completed" => DownloadStatus::Completed,
+        "failed" => DownloadStatus::Failed,
+        _ => DownloadStatus::Paused,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DomainProfile {
+    pub host: String,
+    pub optimal_conns: usize,
+    pub success_count: u64,
+    pub fail_count: u64,
+    pub avg_bps: u64,
+}
+
+/// Authoritative SQLite (WAL) persistence for `pak-core`.
+#[derive(Clone)]
+pub struct EngineDb {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl EngineDb {
+    pub fn open(path: &Path) -> Result<Self, PakError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS schema_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL,
+                final_url TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL,
+                save_dir TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'General',
+                total_size INTEGER,
+                downloaded INTEGER NOT NULL DEFAULT 0,
+                resumable INTEGER NOT NULL DEFAULT 0,
+                etag TEXT NOT NULL DEFAULT '',
+                is_weak_etag INTEGER NOT NULL DEFAULT 0,
+                last_modified TEXT NOT NULL DEFAULT '',
+                expected_sha256 TEXT,
+                status TEXT NOT NULL DEFAULT 'paused',
+                error TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_filename ON tasks(filename);
+
+            CREATE TABLE IF NOT EXISTS segments (
+                task_id INTEGER NOT NULL,
+                seg_id INTEGER NOT NULL,
+                start_byte INTEGER NOT NULL,
+                pos_byte INTEGER NOT NULL,
+                end_byte INTEGER NOT NULL,
+                PRIMARY KEY (task_id, seg_id),
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS domain_profiles (
+                host TEXT PRIMARY KEY,
+                optimal_conns INTEGER NOT NULL DEFAULT 8,
+                success_count INTEGER NOT NULL DEFAULT 0,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                avg_bps INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS diagnostics_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                ts_ms INTEGER NOT NULL,
+                stage TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_diag_task ON diagnostics_events(task_id, id);
+            ",
+        )?;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, PakError> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema_for_test()?;
+        Ok(db)
+    }
+
+    fn init_schema_for_test(&self) -> Result<(), PakError> {
+        let conn = self.conn.lock().map_err(|_| {
+            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+        })?;
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY, url TEXT NOT NULL, final_url TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL, save_dir TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'General',
+                total_size INTEGER, downloaded INTEGER NOT NULL DEFAULT 0, resumable INTEGER NOT NULL DEFAULT 0,
+                etag TEXT NOT NULL DEFAULT '', is_weak_etag INTEGER NOT NULL DEFAULT 0,
+                last_modified TEXT NOT NULL DEFAULT '', expected_sha256 TEXT,
+                status TEXT NOT NULL DEFAULT 'paused', error TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS segments (
+                task_id INTEGER NOT NULL, seg_id INTEGER NOT NULL,
+                start_byte INTEGER NOT NULL, pos_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL,
+                PRIMARY KEY (task_id, seg_id),
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS domain_profiles (
+                host TEXT PRIMARY KEY, optimal_conns INTEGER NOT NULL DEFAULT 8,
+                success_count INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0,
+                avg_bps INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS diagnostics_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
+                ts_ms INTEGER NOT NULL, stage TEXT NOT NULL, detail TEXT NOT NULL,
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_task(&self, rec: &DownloadRecord, identity: Option<&DownloadIdentity>) -> Result<(), PakError> {
+        let mut conn = self.conn.lock().map_err(|_| {
+            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+        })?;
+        let tx = conn.transaction()?;
+        let ts = now_ms();
+        let final_url = identity.map(|i| i.final_url.as_str()).unwrap_or("");
+        let is_weak = identity.map(|i| i.is_weak_etag).unwrap_or_else(|| rec.etag.starts_with("W/"));
+
+        tx.execute(
+            "INSERT INTO tasks (
+                id, url, final_url, filename, save_dir, category, total_size, downloaded,
+                resumable, etag, is_weak_etag, last_modified, expected_sha256, status, error,
+                created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            ON CONFLICT(id) DO UPDATE SET
+                url=excluded.url, final_url=excluded.final_url, filename=excluded.filename,
+                save_dir=excluded.save_dir, category=excluded.category, total_size=excluded.total_size,
+                downloaded=excluded.downloaded, resumable=excluded.resumable, etag=excluded.etag,
+                is_weak_etag=excluded.is_weak_etag, last_modified=excluded.last_modified,
+                expected_sha256=excluded.expected_sha256, status=excluded.status, error=excluded.error,
+                updated_at=excluded.updated_at",
+            params![
+                rec.id as i64,
+                rec.url,
+                final_url,
+                rec.filename,
+                rec.save_dir.to_string_lossy().as_ref(),
+                rec.category,
+                rec.total_size.map(|v| v as i64),
+                rec.downloaded as i64,
+                i32::from(rec.resumable),
+                rec.etag,
+                i32::from(is_weak),
+                rec.last_modified,
+                rec.expected_sha256,
+                status_to_str(rec.status),
+                rec.error,
+                rec.created_at,
+                ts,
+            ],
+        )?;
+
+        tx.execute("DELETE FROM segments WHERE task_id = ?1", params![rec.id as i64])?;
+        for seg in &rec.segments {
+            tx.execute(
+                "INSERT INTO segments (task_id, seg_id, start_byte, pos_byte, end_byte) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    rec.id as i64,
+                    seg.id as i64,
+                    seg.start as i64,
+                    seg.pos as i64,
+                    seg.end as i64,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_tasks(&self, query: Option<&str>, limit: usize, offset: usize) -> Result<Vec<DownloadRecord>, PakError> {
+        let conn = self.conn.lock().map_err(|_| {
+            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+        })?;
+        let pattern = query
+            .map(|q| format!("%{}%", q.trim()))
+            .unwrap_or_else(|| "%".to_string());
+        let mut stmt = conn.prepare(
+            "SELECT id, url, filename, save_dir, category, total_size, downloaded, resumable,
+                    etag, last_modified, expected_sha256, status, error, created_at
+             FROM tasks
+             WHERE filename LIKE ?1 OR url LIKE ?1
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![pattern, limit as i64, offset as i64], |r| {
+            let id: i64 = r.get(0)?;
+            let total_size: Option<i64> = r.get(5)?;
+            let downloaded: i64 = r.get(6)?;
+            let resumable: i32 = r.get(7)?;
+            let status_s: String = r.get(11)?;
+            Ok(DownloadRecord {
+                id: id.max(0) as u64,
+                url: r.get(1)?,
+                filename: r.get(2)?,
+                save_dir: std::path::PathBuf::from(r.get::<_, String>(3)?),
+                category: r.get(4)?,
+                total_size: total_size.map(|v| v.max(0) as u64),
+                downloaded: downloaded.max(0) as u64,
+                resumable: resumable != 0,
+                etag: r.get(8)?,
+                last_modified: r.get(9)?,
+                expected_sha256: r.get(10)?,
+                status: str_to_status(&status_s),
+                error: r.get(12)?,
+                segments: Vec::new(),
+                created_at: r.get(13)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let mut rec = row?;
+            let mut seg_stmt = conn.prepare(
+                "SELECT seg_id, start_byte, pos_byte, end_byte FROM segments WHERE task_id = ?1 ORDER BY seg_id ASC",
+            )?;
+            let segs = seg_stmt.query_map(params![rec.id as i64], |sr| {
+                Ok(Segment {
+                    id: sr.get::<_, i64>(0)?.max(0) as usize,
+                    start: sr.get::<_, i64>(1)?.max(0) as u64,
+                    pos: sr.get::<_, i64>(2)?.max(0) as u64,
+                    end: sr.get::<_, i64>(3)?.max(0) as u64,
+                    busy: false,
+                    last_progress_ms: 0,
+                })
+            })?;
+            for s in segs {
+                rec.segments.push(s?);
+            }
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    pub fn append_diagnostic(&self, task_id: u64, stage: &str, detail: &str) -> Result<(), PakError> {
+        let conn = self.conn.lock().map_err(|_| {
+            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+        })?;
+        conn.execute(
+            "INSERT INTO diagnostics_events (task_id, ts_ms, stage, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![task_id as i64, now_ms(), stage, redact_url(detail)],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_diagnostics(&self, task_id: u64) -> Result<Vec<DiagnosticEvent>, PakError> {
+        let conn = self.conn.lock().map_err(|_| {
+            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+        })?;
+        let mut stmt = conn.prepare(
+            "SELECT ts_ms, stage, detail FROM diagnostics_events WHERE task_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![task_id as i64], |r| {
+            Ok(DiagnosticEvent {
+                ts_ms: r.get(0)?,
+                stage: r.get(1)?,
+                detail: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_optimal_conns(&self, host: &str) -> Result<Option<usize>, PakError> {
+        let conn = self.conn.lock().map_err(|_| {
+            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+        })?;
+        let res: Option<i64> = conn
+            .query_row(
+                "SELECT optimal_conns FROM domain_profiles WHERE host = ?1",
+                params![host],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(res.map(|v| v.clamp(1, 32) as usize))
+    }
+
+    pub fn record_domain_outcome(
+        &self,
+        host: &str,
+        conns_used: usize,
+        avg_bps: u64,
+        success: bool,
+    ) -> Result<(), PakError> {
+        let conn = self.conn.lock().map_err(|_| {
+            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+        })?;
+        let ts = now_ms();
+        let existing: Option<(i64, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT optimal_conns, success_count, fail_count, avg_bps FROM domain_profiles WHERE host = ?1",
+                params![host],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        let (opt, succ, fail, new_bps) = match existing {
+            Some((old_opt, s, f, old_bps)) => {
+                let next_opt = if success {
+                    conns_used.clamp(1, 32) as i64
+                } else {
+                    (old_opt / 2).max(2)
+                };
+                let avg = if old_bps == 0 {
+                    avg_bps as i64
+                } else {
+                    (old_bps + avg_bps as i64) / 2
+                };
+                (
+                    next_opt,
+                    s + i64::from(success),
+                    f + i64::from(!success),
+                    avg,
+                )
+            }
+            None => (
+                conns_used.clamp(1, 32) as i64,
+                i64::from(success),
+                i64::from(!success),
+                avg_bps as i64,
+            ),
+        };
+
+        conn.execute(
+            "INSERT INTO domain_profiles (host, optimal_conns, success_count, fail_count, avg_bps, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(host) DO UPDATE SET
+                optimal_conns=excluded.optimal_conns,
+                success_count=excluded.success_count,
+                fail_count=excluded.fail_count,
+                avg_bps=excluded.avg_bps,
+                updated_at=excluded.updated_at",
+            params![host, opt, succ, fail, new_bps, ts],
+        )?;
+        Ok(())
+    }
+
+    /// One-time atomic migration from legacy `AppStateFile` JSON.
+    pub fn migrate_from_legacy_json(&self, legacy_json: &Path) -> Result<usize, PakError> {
+        if !legacy_json.exists() {
+            return Ok(0);
+        }
+        let already = {
+            let conn = self.conn.lock().map_err(|_| {
+                PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+            })?;
+            let val: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'migrated_legacy_json'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            val.is_some()
+        };
+        if already {
+            return Ok(0);
+        }
+
+        let bytes = std::fs::read(legacy_json)?;
+        let state: AppStateFile = serde_json::from_slice(&bytes)?;
+        let count = state.downloads.len();
+        for rec in &state.downloads {
+            self.upsert_task(rec, None)?;
+        }
+
+        let conn = self.conn.lock().map_err(|_| {
+            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+        })?;
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('migrated_legacy_json', '1')",
+            [],
+        )?;
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn sqlite_roundtrip_and_domain_profile() {
+        let db = EngineDb::open_in_memory().unwrap();
+        let rec = DownloadRecord {
+            id: 7,
+            url: "https://cdn.example.com/file.zip?token=abc".into(),
+            filename: "file.zip".into(),
+            save_dir: PathBuf::from("."),
+            total_size: Some(1024),
+            downloaded: 512,
+            resumable: true,
+            etag: "\"v1\"".into(),
+            status: DownloadStatus::Paused,
+            segments: vec![Segment {
+                id: 0,
+                start: 0,
+                pos: 512,
+                end: 1024,
+                busy: false,
+                last_progress_ms: 0,
+            }],
+            created_at: 100,
+            ..Default::default()
+        };
+        db.upsert_task(&rec, None).unwrap();
+        let listed = db.list_tasks(Some("file"), 10, 0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].segments.len(), 1);
+        assert_eq!(listed[0].segments[0].pos, 512);
+
+        db.append_diagnostic(7, "probe", "https://cdn.example.com/file.zip?token=secret999")
+            .unwrap();
+        let diags = db.get_diagnostics(7).unwrap();
+        assert!(!diags[0].detail.contains("secret999"));
+
+        db.record_domain_outcome("cdn.example.com", 12, 5_000_000, true)
+            .unwrap();
+        assert_eq!(db.get_optimal_conns("cdn.example.com").unwrap(), Some(12));
+        db.record_domain_outcome("cdn.example.com", 12, 0, false)
+            .unwrap();
+        assert_eq!(db.get_optimal_conns("cdn.example.com").unwrap(), Some(6));
+    }
+}

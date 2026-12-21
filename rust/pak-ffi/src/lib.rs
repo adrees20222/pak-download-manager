@@ -4,8 +4,9 @@
 #![allow(unsafe_code)]
 
 use pak_core::{
-    download_file, download_torrent, extract_remote_zip_entry, list_remote_zip, DownloadConfig,
-    ProgressSnapshot, RemoteZipEntry, Segment, TorrentProgress,
+    download_file, download_torrent, extract_remote_zip_entry, list_remote_zip, safe_extract_zip,
+    verify_file_digests, ArchiveGuardLimits, DownloadConfig, DownloadIdentity, EngineDb,
+    InterruptionReason, ProgressSnapshot, RemoteZipEntry, Segment, TorrentProgress,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -28,6 +29,10 @@ struct StartRequest {
     referer: Option<String>,
     cookies: Option<String>,
     expected_sha256: Option<String>,
+    proxy_url: Option<String>,
+    output_fd: Option<i32>,
+    saved_segments: Option<Vec<Segment>>,
+    expected_identity: Option<DownloadIdentity>,
 }
 
 #[derive(Serialize)]
@@ -45,7 +50,11 @@ enum FfiEvent {
     #[serde(rename = "completed")]
     Completed { id: u64, final_path: String },
     #[serde(rename = "failed")]
-    Failed { id: u64, error: String },
+    Failed {
+        id: u64,
+        error: String,
+        reason: InterruptionReason,
+    },
     #[serde(rename = "cancelled")]
     Cancelled { id: u64 },
 }
@@ -55,6 +64,7 @@ struct EngineHost {
     next_id: AtomicU64,
     jobs: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     events: Mutex<VecDeque<FfiEvent>>,
+    db: Mutex<Option<EngineDb>>,
 }
 
 static HOST: OnceLock<EngineHost> = OnceLock::new();
@@ -68,6 +78,7 @@ fn host() -> &'static EngineHost {
         next_id: AtomicU64::new(1),
         jobs: Mutex::new(HashMap::new()),
         events: Mutex::new(VecDeque::new()),
+        db: Mutex::new(None),
     })
 }
 
@@ -95,6 +106,18 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
         jobs.insert(id, cancel.clone());
     }
 
+    #[cfg(unix)]
+    let target_file = req.output_fd.filter(|&fd| fd >= 0).map(|fd| {
+        use std::os::fd::FromRawFd;
+        // Ownership transferred from Android ParcelFileDescriptor.detachFd().
+        Arc::new(unsafe { std::fs::File::from_raw_fd(fd) })
+    });
+    #[cfg(not(unix))]
+    let target_file = {
+        let _ = req.output_fd;
+        None
+    };
+
     let defaults = DownloadConfig::default();
     let cfg = DownloadConfig {
         url: req.url,
@@ -109,6 +132,10 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
         referer: req.referer.filter(|s| !s.is_empty()),
         cookies: req.cookies.filter(|s| !s.is_empty()),
         expected_sha256: req.expected_sha256,
+        proxy_url: req.proxy_url.filter(|s| !s.is_empty()),
+        expected_identity: req.expected_identity,
+        saved_segments: req.saved_segments,
+        target_file,
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ProgressSnapshot>();
@@ -139,10 +166,19 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
                 final_path: path.to_string_lossy().into_owned(),
             }),
             Err(pak_core::PakError::Cancelled) => push_event(FfiEvent::Cancelled { id }),
-            Err(e) => push_event(FfiEvent::Failed {
-                id,
-                error: e.to_string(),
-            }),
+            Err(e) => {
+                let reason = e.classify();
+                if let Ok(guard) = host().db.lock() {
+                    if let Some(ref db) = *guard {
+                        let _ = db.append_diagnostic(id, "failed", &e.to_string());
+                    }
+                }
+                push_event(FfiEvent::Failed {
+                    id,
+                    error: e.to_string(),
+                    reason,
+                });
+            }
         }
     });
 
@@ -294,9 +330,125 @@ pub extern "C" fn pak_start_torrent(json_ptr: *const c_char) -> u64 {
             Err(e) => push_event(FfiEvent::Failed {
                 id,
                 error: e.to_string(),
+                reason: e.classify(),
             }),
         }
     });
 
     id
+}
+
+/// Initializes the authoritative SQLite WAL database and runs one-time legacy JSON migration.
+#[no_mangle]
+pub extern "C" fn pak_init_db(db_path_ptr: *const c_char, legacy_json_ptr: *const c_char) -> bool {
+    if db_path_ptr.is_null() {
+        return false;
+    }
+    let db_path = PathBuf::from(unsafe { CStr::from_ptr(db_path_ptr) }.to_string_lossy().as_ref());
+    let Ok(db) = EngineDb::open(&db_path) else {
+        return false;
+    };
+    if !legacy_json_ptr.is_null() {
+        let legacy = PathBuf::from(
+            unsafe { CStr::from_ptr(legacy_json_ptr) }
+                .to_string_lossy()
+                .as_ref(),
+        );
+        let _ = db.migrate_from_legacy_json(&legacy);
+    }
+    if let Ok(mut guard) = host().db.lock() {
+        *guard = Some(db);
+        true
+    } else {
+        false
+    }
+}
+
+/// Lists tasks from SQLite as JSON `{ok, tasks?, error?}`.
+#[no_mangle]
+pub extern "C" fn pak_list_tasks(query_ptr: *const c_char, limit: u32, offset: u32) -> *mut c_char {
+    let query = if query_ptr.is_null() {
+        None
+    } else {
+        let s = unsafe { CStr::from_ptr(query_ptr) }.to_string_lossy().into_owned();
+        if s.trim().is_empty() { None } else { Some(s) }
+    };
+    let json = match host().db.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(db) => match db.list_tasks(query.as_deref(), limit as usize, offset as usize) {
+                Ok(tasks) => serde_json::json!({ "ok": true, "tasks": tasks }).to_string(),
+                Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+            },
+            None => "{\"ok\":false,\"error\":\"DB not initialized\"}".to_string(),
+        },
+        Err(_) => "{\"ok\":false,\"error\":\"DB lock poisoned\"}".to_string(),
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
+}
+
+/// Returns redacted diagnostics for a task ID as JSON `{ok, events?, error?}`.
+#[no_mangle]
+pub extern "C" fn pak_get_diagnostics(task_id: u64) -> *mut c_char {
+    let json = match host().db.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(db) => match db.get_diagnostics(task_id) {
+                Ok(events) => serde_json::json!({ "ok": true, "events": events }).to_string(),
+                Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+            },
+            None => "{\"ok\":false,\"error\":\"DB not initialized\"}".to_string(),
+        },
+        Err(_) => "{\"ok\":false,\"error\":\"DB lock poisoned\"}".to_string(),
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
+}
+
+/// Computes SHA-256 + BLAKE3 and returns honest `TrustState` JSON.
+#[no_mangle]
+pub extern "C" fn pak_verify_file(
+    path_ptr: *const c_char,
+    expected_ptr: *const c_char,
+) -> *mut c_char {
+    let json = if path_ptr.is_null() {
+        "{\"ok\":false,\"error\":\"Null path\"}".to_string()
+    } else {
+        let path = PathBuf::from(unsafe { CStr::from_ptr(path_ptr) }.to_string_lossy().as_ref());
+        let expected = if expected_ptr.is_null() {
+            None
+        } else {
+            let s = unsafe { CStr::from_ptr(expected_ptr) }.to_string_lossy().into_owned();
+            if s.trim().is_empty() { None } else { Some(s) }
+        };
+        match verify_file_digests(&path, expected.as_deref()) {
+            Ok(report) => serde_json::json!({ "ok": true, "report": report }).to_string(),
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
+}
+
+/// Safely extracts a ZIP archive with Zip-bomb, symlink, and path-traversal guards.
+#[no_mangle]
+pub extern "C" fn pak_safe_extract_zip(
+    zip_path_ptr: *const c_char,
+    dest_dir_ptr: *const c_char,
+) -> *mut c_char {
+    let json = if zip_path_ptr.is_null() || dest_dir_ptr.is_null() {
+        "{\"ok\":false,\"error\":\"Null path\"}".to_string()
+    } else {
+        let zp = PathBuf::from(unsafe { CStr::from_ptr(zip_path_ptr) }.to_string_lossy().as_ref());
+        let dd = PathBuf::from(unsafe { CStr::from_ptr(dest_dir_ptr) }.to_string_lossy().as_ref());
+        match safe_extract_zip(&zp, &dd, &ArchiveGuardLimits::default()) {
+            Ok(files) => serde_json::json!({ "ok": true, "count": files.len() }).to_string(),
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
 }

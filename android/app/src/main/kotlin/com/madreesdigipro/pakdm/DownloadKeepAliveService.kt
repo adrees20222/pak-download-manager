@@ -7,16 +7,22 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 
 class DownloadKeepAliveService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         isRunning = true
         ensureChannels(this)
         val activeCount = intent?.getIntExtra("activeCount", 1) ?: 1
@@ -38,6 +44,19 @@ class DownloadKeepAliveService : Service() {
                 acquire(60 * 60 * 1000L) // max 1h safety timeout
             }
         }
+        if (wifiLock == null) {
+            val wm = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(mode, "PakDownloadManager::WifiLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
         return START_STICKY
     }
 
@@ -46,7 +65,11 @@ class DownloadKeepAliveService : Service() {
         try {
             wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Exception) {}
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {}
         wakeLock = null
+        wifiLock = null
         super.onDestroy()
     }
 
@@ -54,6 +77,7 @@ class DownloadKeepAliveService : Service() {
         private const val CHANNEL_ID = "pakdm_bg_downloads"
         private const val EVENTS_CHANNEL_ID = "pakdm_download_events"
         private const val NOTIFICATION_ID = 41788
+        const val ACTION_STOP = "com.madreesdigipro.pakdm.ACTION_STOP_SERVICE"
 
         @Volatile
         var isRunning: Boolean = false
@@ -94,6 +118,17 @@ class DownloadKeepAliveService : Service() {
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
+            val stopIntent = Intent(ctx, DownloadKeepAliveService::class.java).apply {
+                action = ACTION_STOP
+            }
+            val stopPi = PendingIntent.getService(
+                ctx,
+                1,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            @Suppress("DEPRECATION")
+            builder.addAction(0, "Pause / Stop", stopPi)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             }
