@@ -14,7 +14,7 @@
 
 **One open-source, lightweight app to replace IDM, VidMate, SnapTube, TikTok/Instagram/YouTube downloaders, Media Converters, and Torrent clients — 100% Free, Ad-Free, Offline-First.**
 
-[⬇️ Download Latest Release (v1.5.0)](https://github.com/adrees20222/pak-download-manager/releases/latest) • [🌐 Website](https://adrees20222.github.io/pak-download-manager/) • [🎬 Watch Demo Video](#-demo--walkthrough-video) • [🧩 Browser Extension Guide](#-browser-extension-setup-chrome--edge--brave) • [🤝 Support](https://madreesdigipro.blogspot.com/p/support.html) • [☕ Donate](https://madreesdigipro.blogspot.com/p/donate.html)
+[⬇️ Download Latest Release (v1.5.1)](https://github.com/adrees20222/pak-download-manager/releases/latest) • [🌐 Website](https://adrees20222.github.io/pak-download-manager/) • [🎬 Watch Demo Video](#-demo--walkthrough-video) • [🧩 Browser Extension Guide](#-browser-extension-setup-chrome--edge--brave) • [🤝 Support](https://madreesdigipro.blogspot.com/p/support.html) • [☕ Donate](https://madreesdigipro.blogspot.com/p/donate.html)
 
 </div>
 
@@ -44,19 +44,19 @@ Whether you want to accelerate large files with up to **32 parallel connections*
 
 ## ⬇️ Download Installers
 
-Choose the installer for your device from the **[Latest Release (v1.5.0)](https://github.com/adrees20222/pak-download-manager/releases/latest)**:
+Choose the installer for your device from the **[Latest Release (v1.5.1)](https://github.com/adrees20222/pak-download-manager/releases/latest)**:
 
 | Platform | File | Best For |
 | :--- | :--- | :--- |
-| **🪟 Windows (64-bit)** | `PakDownloadManager-Setup-v1.5.0.exe` | Full Windows installer (includes Rust engine, Native Host, System Tray & Browser Extension) |
-| **🤖 Android (Recommended)** | `pakdm-android-arm64-v8a-v1.5.0.apk` | Most modern 64-bit Android phones (smallest download ~22 MB) |
-| **🤖 Android (Universal)** | `pakdm-android-universal-v1.5.0.apk` | All-in-one APK compatible with every Android CPU architecture |
-| **🤖 Android (32-bit)** | `pakdm-android-armeabi-v7a-v1.5.0.apk` | Older 32-bit Android smartphones |
-| **🤖 Android (x86_64)** | `pakdm-android-x86_64-v1.5.0.apk` | Android tablets, Chromebooks & emulators |
+| **🪟 Windows (64-bit)** | `PakDownloadManager-Setup-v1.5.1.exe` | Full Windows installer (includes Rust engine, Native Host, System Tray & Browser Extension) |
+| **🤖 Android (Recommended)** | `pakdm-android-arm64-v8a-v1.5.1.apk` | Most modern 64-bit Android phones (smallest download ~22 MB) |
+| **🤖 Android (Universal)** | `pakdm-android-universal-v1.5.1.apk` | All-in-one APK compatible with every Android CPU architecture |
+| **🤖 Android (32-bit)** | `pakdm-android-armeabi-v7a-v1.5.1.apk` | Older 32-bit Android smartphones |
+| **🤖 Android (x86_64)** | `pakdm-android-x86_64-v1.5.1.apk` | Android tablets, Chromebooks & emulators |
 | **🍎 macOS** | `pakdm-macos-universal.dmg` | Apple Silicon & Intel Macs |
 | **🐧 Linux (64-bit)** | `pakdm-linux-x64.tar.gz` | Ubuntu, Debian, Fedora, Arch & other Linux distributions |
-| **🧩 Browser Extension** | `pakdm-extension-v1.5.0.zip` | Chrome, Microsoft Edge & Brave Companion Extension (also bundled inside Windows Setup) |
-| **🦊 Firefox Extension** | `pakdm-firefox-v1.5.0.zip` | Mozilla Firefox Companion Add-on |
+| **🧩 Browser Extension** | `pakdm-extension-v1.5.1.zip` | Chrome, Microsoft Edge & Brave Companion Extension (also bundled inside Windows Setup) |
+| **🦊 Firefox Extension** | [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) / `pakdm-firefox-v1.5.1.zip` | Mozilla Firefox Companion Add-on |
 
 > **Automatic Updates (OTA):** Both Windows and Android versions include built-in one-click OTA updates that automatically detect your OS and CPU architecture.
 
@@ -100,7 +100,7 @@ Choose the installer for your device from the **[Latest Release (v1.5.0)](https:
 
 Most users have to install **3 to 4 separate apps** — a paid desktop accelerator (like IDM), a torrent client, an ad-heavy mobile video downloader (like SnapTube/VidMate), and a browser ad-blocker. **PakDM replaces all of them in one open-source, zero-ad package:**
 
-| Feature | PakDM (v1.5.0) | IDM | FDM / Motrix | SnapTube / VidMate |
+| Feature | PakDM (v1.5.1) | IDM | FDM / Motrix | SnapTube / VidMate |
 | :--- | :---: | :---: | :---: | :---: |
 | **100% Open Source, Free & Ad-Free** | ✅ MIT License | ❌ Paid ($24.95+) | ✅ / ⚠️ | ❌ Heavy Ads & Trackers |
 | **Cross-Platform (Windows + Android + macOS + Linux)** | ✅ Unified Core | ❌ Windows Only | ⚠️ Desktop / Partial | ❌ Android Only |

@@ -250,6 +250,17 @@ class MediaService {
 
     MediaInspectionResult res;
     Object? instagramErr;
+    if ((Platform.isWindows || Platform.isLinux || Platform.isMacOS) &&
+        isYouTube &&
+        !isYouTubePlaylist) {
+      try {
+        res = await _inspectWithYtDlp(url, cookies: cookies);
+        if (!hasCookies) _cache[url] = (at: DateTime.now(), result: res);
+        return res;
+      } catch (_) {
+        // Fall through to pure-Dart Innertube if yt-dlp fails.
+      }
+    }
     if (isYouTube && !isYouTubePlaylist) {
       try {
         res = await _inspectYouTube(url);
@@ -315,14 +326,17 @@ class MediaService {
     }
 
     File? tmpCookieFile;
-    final ProcessResult proc;
+    ProcessResult proc;
     try {
-      final args = <String>[
+      final isYt = url.contains('youtube.com') || url.contains('youtu.be');
+      final jsRuntime = isYt ? await detectJsRuntimeArg() : null;
+      final baseArgs = <String>[
         '-J',
         '--ignore-config',
         '--no-warnings',
         '--ignore-errors',
         '--flat-playlist',
+        if (jsRuntime != null) ...['--js-runtimes', jsRuntime],
       ];
       final targetUri = Uri.tryParse(url);
       if (cookies != null &&
@@ -336,16 +350,29 @@ class MediaService {
             '${tmpDir.path}${Platform.pathSeparator}pak_ck_${pid}_${DateTime.now().microsecondsSinceEpoch}.txt',
           );
           await tmpCookieFile.writeAsString(content, flush: true);
-          args.addAll(['--cookies', tmpCookieFile.path]);
+          baseArgs.addAll(['--cookies', tmpCookieFile.path]);
         }
       }
-      args.addAll(['--', url]);
 
       proc = await Process.run(
         ytDlp,
-        args,
+        [...baseArgs, '--', url],
         environment: {'PYTHONIOENCODING': 'utf-8'},
       ).timeout(const Duration(seconds: 45));
+
+      if (proc.exitCode != 0 && isYt) {
+        proc = await Process.run(
+          ytDlp,
+          [
+            ...baseArgs,
+            '--extractor-args',
+            'youtube:player_client=android_vr',
+            '--',
+            url,
+          ],
+          environment: {'PYTHONIOENCODING': 'utf-8'},
+        ).timeout(const Duration(seconds: 45));
+      }
     } finally {
       if (tmpCookieFile != null) {
         try {

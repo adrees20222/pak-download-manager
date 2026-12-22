@@ -337,12 +337,12 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                     OutlinedButton.icon(
                       onPressed: () => _openBrowserExtensions(
                         'firefox.exe',
-                        'about:debugging#/runtime/this-firefox',
+                        'https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/',
                         'Firefox Add-ons',
                       ),
                       icon: const Icon(Icons.local_fire_department_outlined,
                           size: 18),
-                      label: const Text('Firefox'),
+                      label: const Text('Firefox Add-on'),
                     ),
                     if (extDir != null)
                       OutlinedButton.icon(

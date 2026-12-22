@@ -39,7 +39,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     if (single_instance_mutex != nullptr &&
         GetLastError() == ERROR_ALREADY_EXISTS) {
       if (!start_minimized) {
-        HWND existing = FindWindowW(nullptr, L"PakDM — Pak Download Manager");
+        HWND existing = FindWindowW(nullptr, L"PakDM - Pak Download Manager");
         if (existing != nullptr) {
           ShowWindow(existing, SW_RESTORE);
           SetForegroundWindow(existing);
@@ -62,7 +62,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                             is_popup ? (sh - h) / 2 : 10);
   Win32Window::Size size(w, h);
   if (!window.Create(
-          is_popup ? L"PakDM — Capture" : L"PakDM — Pak Download Manager",
+          is_popup ? L"PakDM - Capture" : L"PakDM - Pak Download Manager",
           origin, size)) {
     if (single_instance_mutex != nullptr) CloseHandle(single_instance_mutex);
     return EXIT_FAILURE;

@@ -72,6 +72,8 @@ class DownloadController extends ChangeNotifier {
   OnFinishAction onFinishAction = OnFinishAction.none;
 
   int defaultMaxConnections = 8;
+  int maxParallelDownloads = 3;
+  bool queueOnlyMode = false;
   int globalSpeedLimitKbps = 0;
   String defaultSaveDir = '';
   String _pakDmDefaultDir = '';
@@ -161,7 +163,12 @@ class DownloadController extends ChangeNotifier {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(
       const Duration(milliseconds: 250),
-      (_) => _drainEngineEvents(),
+      (_) {
+        _drainEngineEvents();
+        if (!queueOnlyMode) {
+          _promoteQueue();
+        }
+      },
     );
     _schedulerTimer?.cancel();
     _schedulerTimer = Timer.periodic(
@@ -353,6 +360,9 @@ class DownloadController extends ChangeNotifier {
         customSaveDirSet = raw['customSaveDirSet'] as bool? ?? false;
         defaultMaxConnections =
             (raw['defaultMaxConnections'] as num?)?.toInt() ?? 8;
+        maxParallelDownloads =
+            ((raw['maxParallelDownloads'] as num?)?.toInt() ?? 3).clamp(1, 8);
+        queueOnlyMode = raw['queueOnlyMode'] as bool? ?? false;
         globalSpeedLimitKbps =
             (raw['globalSpeedLimitKbps'] as num?)?.toInt() ?? 0;
         final savedDup = raw['duplicateRule']?.toString();
@@ -408,6 +418,8 @@ class DownloadController extends ChangeNotifier {
         'customSaveDirSet': customSaveDirSet,
         'duplicateRule': duplicateRule,
         'defaultMaxConnections': defaultMaxConnections,
+        'maxParallelDownloads': maxParallelDownloads,
+        'queueOnlyMode': queueOnlyMode,
         'globalSpeedLimitKbps': globalSpeedLimitKbps,
         'defaultSaveDir': defaultSaveDir,
         'browserCaptureExts': browserCaptureExts,
@@ -537,8 +549,17 @@ class DownloadController extends ChangeNotifier {
       userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
       referer: referer?.trim().isEmpty == true ? null : referer?.trim(),
       cookies: cookies?.trim().isEmpty == true ? null : cookies?.trim(),
-      status: DownloadItemStatus.running,
+      status: (queueOnlyMode || activeCount >= maxParallelDownloads)
+          ? DownloadItemStatus.queued
+          : DownloadItemStatus.running,
     );
+
+    if (item.status == DownloadItemStatus.queued) {
+      _items.insert(0, item);
+      notifyListeners();
+      _saveState();
+      return item.uiId;
+    }
 
     final isTorrent = trimmedUrl.startsWith('magnet:') ||
         trimmedUrl.toLowerCase().endsWith('.torrent');
@@ -1797,14 +1818,30 @@ class DownloadController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void startAll() {
-    for (final item in _items) {
-      if (item.status == DownloadItemStatus.paused ||
-          item.status == DownloadItemStatus.queued ||
-          item.status == DownloadItemStatus.failed) {
+  void _promoteQueue() {
+    if (activeCount >= maxParallelDownloads) return;
+    for (final item in _items.reversed) {
+      if (activeCount >= maxParallelDownloads) break;
+      if (item.status == DownloadItemStatus.queued) {
         resumeOrRetry(item);
       }
     }
+  }
+
+  void startAll() {
+    for (final item in _items.reversed) {
+      if (item.status == DownloadItemStatus.paused ||
+          item.status == DownloadItemStatus.queued ||
+          item.status == DownloadItemStatus.failed) {
+        if (activeCount < maxParallelDownloads) {
+          resumeOrRetry(item);
+        } else if (item.status != DownloadItemStatus.queued) {
+          item.status = DownloadItemStatus.queued;
+        }
+      }
+    }
+    notifyListeners();
+    _saveState();
   }
 
   void stopAll() {
@@ -1880,6 +1917,8 @@ class DownloadController extends ChangeNotifier {
 
   void updateSettings({
     required int maxConnections,
+    int? maxParallel,
+    bool? queueOnly,
     required int globalLimitKbps,
     required String saveDir,
     bool? wifiOnly,
@@ -1896,6 +1935,12 @@ class DownloadController extends ChangeNotifier {
     String? excludePatterns,
   }) {
     defaultMaxConnections = maxConnections.clamp(1, 32);
+    if (maxParallel != null) {
+      maxParallelDownloads = maxParallel.clamp(1, 8);
+    }
+    if (queueOnly != null) {
+      queueOnlyMode = queueOnly;
+    }
     globalSpeedLimitKbps = globalLimitKbps.clamp(0, 1000000);
     if (wifiOnly != null) wifiOnlyMode = wifiOnly;
     if (batteryGuard != null) batteryGuardEnabled = batteryGuard;
@@ -2126,7 +2171,9 @@ class DownloadController extends ChangeNotifier {
     String pageUrl,
     String formatSelector, {
     bool forceAndroidVrClient = false,
+    bool triedBrowserCookies = false,
   }) async {
+    File? tmpCookieFile;
     try {
       var tools = await MediaService.detectTools();
       if (!tools.hasYtDlp && Platform.isWindows) {
@@ -2158,6 +2205,23 @@ class DownloadController extends ChangeNotifier {
       final jsRuntime =
           isYouTube ? await MediaService.detectJsRuntimeArg() : null;
 
+      final targetUri = Uri.tryParse(pageUrl);
+      if (isYouTube &&
+          item.cookies != null &&
+          item.cookies!.trim().isNotEmpty &&
+          targetUri != null &&
+          targetUri.host.isNotEmpty) {
+        final content =
+            MediaService.buildNetscapeCookieFile(item.cookies!, targetUri);
+        if (content.contains('\t')) {
+          final tmpDir = await getTemporaryDirectory();
+          tmpCookieFile = File(
+            '${tmpDir.path}${Platform.pathSeparator}pak_dl_ck_${pid}_${DateTime.now().microsecondsSinceEpoch}.txt',
+          );
+          await tmpCookieFile.writeAsString(content, flush: true);
+        }
+      }
+
       final args = <String>[
         '--ignore-config',
         '--no-playlist',
@@ -2169,6 +2233,11 @@ class DownloadController extends ChangeNotifier {
         if (isYouTube && (forceAndroidVrClient || jsRuntime == null)) ...[
           '--extractor-args',
           'youtube:player_client=android_vr',
+        ],
+        if (tmpCookieFile != null) ...['--cookies', tmpCookieFile.path],
+        if (triedBrowserCookies && Platform.isWindows) ...[
+          '--cookies-from-browser',
+          'edge',
         ],
         '-f',
         formatSelector,
@@ -2283,6 +2352,20 @@ class DownloadController extends ChangeNotifier {
             pageUrl,
             formatSelector,
             forceAndroidVrClient: true,
+            triedBrowserCookies: triedBrowserCookies,
+          );
+          return;
+        }
+        if (isYouTube &&
+            !triedBrowserCookies &&
+            Platform.isWindows &&
+            (err.contains('Sign in to confirm') || err.contains('not a bot'))) {
+          await _startYtDlpDownload(
+            item,
+            pageUrl,
+            formatSelector,
+            forceAndroidVrClient: forceAndroidVrClient,
+            triedBrowserCookies: true,
           );
           return;
         }
@@ -2301,6 +2384,12 @@ class DownloadController extends ChangeNotifier {
       item.error = e.toString();
       notifyListeners();
       _saveState();
+    } finally {
+      if (tmpCookieFile != null) {
+        try {
+          if (await tmpCookieFile.exists()) await tmpCookieFile.delete();
+        } catch (_) {}
+      }
     }
   }
 

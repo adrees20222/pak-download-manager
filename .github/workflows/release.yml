@@ -85,7 +85,8 @@ jobs:
       - name: Install Linux deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libwpewebkit-1.0-dev libwpebackend-fdo-1.0-dev libsqlite3-dev
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libsqlite3-dev libwebkit2gtk-4.1-dev || \
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libsqlite3-dev libwebkit2gtk-4.0-dev
       - name: Build Rust & Linux App
         run: |
           (cd rust && cargo build --release -p pak-ffi -p pak-nmhost)
@@ -140,11 +141,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob
           TAG="${GITHUB_REF_NAME}"
-          # Keep Android APKs signed with the private release keystore (uploaded separately);
-          # publish CI-built macOS .dmg, Linux .tar.gz, and Windows portable .zip here.
-          gh release create "$TAG" artifacts/pakdm-macos/* artifacts/pakdm-linux-x64/* artifacts/pakdm-windows-x64/* \
+          ASSETS=(artifacts/pakdm-macos/* artifacts/pakdm-linux-x64/* artifacts/pakdm-windows-x64/*)
+          if [ ${#ASSETS[@]} -eq 0 ]; then
+            echo "No desktop artifacts to upload."
+            exit 0
+          fi
+          gh release create "$TAG" "${ASSETS[@]}" \
             --repo "${{ github.repository }}" \
             --title "Pak Download Manager $TAG" \
             --notes "Automated release $TAG" || \
-          gh release upload "$TAG" artifacts/pakdm-macos/* artifacts/pakdm-linux-x64/* artifacts/pakdm-windows-x64/* --clobber --repo "${{ github.repository }}"
+          gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "${{ github.repository }}"

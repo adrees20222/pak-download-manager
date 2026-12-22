@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PakDM — Pak Download Manager Companion",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "PakDM: Catch browser downloads, videos, playlists & torrents with built-in MV3 ad-blocking.",
   "icons": {
     "16": "icon16.png",

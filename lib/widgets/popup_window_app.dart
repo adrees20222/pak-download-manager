@@ -145,6 +145,31 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     }
   }
 
+  Future<void> _openInBuiltInBrowser() async {
+    final url = _urlCtrl.text.trim();
+    if (url.isEmpty) return;
+    try {
+      final token = await LocalIpcServer.readToken();
+      final client = HttpClient();
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${LocalIpcServer.port}/action'),
+      );
+      req.headers.contentType = ContentType.json;
+      if (token.isNotEmpty) {
+        req.headers.set('x-pak-token', token);
+      }
+      req.write(jsonEncode({'action': 'open_browser', 'url': url}));
+      final resp = await req.close();
+      await resp.drain<void>();
+      client.close(force: true);
+    } catch (_) {}
+    if (widget.windowController != null) {
+      await widget.windowController!.hide();
+    } else {
+      exit(0);
+    }
+  }
+
   Future<void> _startDownload() async {
     if (_submitting) return;
     setState(() => _submitting = true);
@@ -318,11 +343,32 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                   color: cs.errorContainer,
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: Text(
-                  _error!,
-                  style: TextStyle(color: cs.onErrorContainer, fontSize: 12),
-                  maxLines: 4,
-                  overflow: TextOverflow.ellipsis,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _error!,
+                      style: TextStyle(color: cs.onErrorContainer, fontSize: 12),
+                      maxLines: 4,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: _loading ? null : _inspectMedia,
+                          icon: const Icon(Icons.refresh, size: 16),
+                          label: const Text('Retry'),
+                        ),
+                        FilledButton.tonalIcon(
+                          onPressed: _openInBuiltInBrowser,
+                          icon: const Icon(Icons.travel_explore_rounded, size: 16),
+                          label: const Text('Open in Browser'),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ] else if (_inspect != null) ...[
@@ -389,7 +435,10 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                 ),
                 const SizedBox(width: 8),
                 FilledButton.icon(
-                  onPressed: _submitting ? null : _startDownload,
+                  onPressed: (_submitting ||
+                          (_kind == 'media' && (_loading || _inspect == null)))
+                      ? null
+                      : _startDownload,
                   icon: _submitting
                       ? const SizedBox(
                           width: 16,

@@ -34,7 +34,10 @@ def main():
     manifest["browser_specific_settings"] = {
         "gecko": {
             "id": "pakdm@madreesdigipro.com",
-            "strict_min_version": "115.0"
+            "strict_min_version": "140.0",
+            "data_collection_permissions": {
+                "required": ["none"]
+            },
         }
     }
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

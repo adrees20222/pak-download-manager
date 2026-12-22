@@ -27,6 +27,8 @@ class _SettingsDialogState extends State<SettingsDialog>
     with SingleTickerProviderStateMixin {
   late final TabController _tabs;
   late int _conns;
+  late int _maxParallel;
+  late bool _queueOnly;
   late TextEditingController _limitCtrl;
   late TextEditingController _dirCtrl;
   late TextEditingController _proxyHostCtrl;
@@ -50,6 +52,8 @@ class _SettingsDialogState extends State<SettingsDialog>
     _tabs = TabController(length: 4, vsync: this);
     final c = widget.controller;
     _conns = c.defaultMaxConnections;
+    _maxParallel = c.maxParallelDownloads;
+    _queueOnly = c.queueOnlyMode;
     _wifiOnly = c.wifiOnlyMode;
     _batteryGuard = c.batteryGuardEnabled;
     _clipboardDetect = c.clipboardAutoDetect;
@@ -87,6 +91,8 @@ class _SettingsDialogState extends State<SettingsDialog>
   Future<void> _save() async {
     widget.controller.updateSettings(
       maxConnections: _conns,
+      maxParallel: _maxParallel,
+      queueOnly: _queueOnly,
       globalLimitKbps: int.tryParse(_limitCtrl.text.trim()) ?? 0,
       saveDir: _dirCtrl.text,
       wifiOnly: _wifiOnly,
@@ -161,6 +167,30 @@ class _SettingsDialogState extends State<SettingsDialog>
                         title: const Text('Confirm before deleting downloads'),
                         value: _confirmDelete,
                         onChanged: (v) => setState(() => _confirmDelete = v),
+                      ),
+                      const Divider(height: 16),
+                      Row(
+                        children: [
+                          Text('Max Parallel Downloads: $_maxParallel'),
+                          Expanded(
+                            child: Slider(
+                              value: _maxParallel.toDouble(),
+                              min: 1,
+                              max: 8,
+                              divisions: 7,
+                              onChanged: (v) =>
+                                  setState(() => _maxParallel = v.round()),
+                            ),
+                          ),
+                        ],
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Add downloads to Queue (manual start)'),
+                        subtitle: const Text(
+                            'New downloads wait in list until Start All or Play'),
+                        value: _queueOnly,
+                        onChanged: (v) => setState(() => _queueOnly = v),
                       ),
                     ],
                   ),

@@ -260,6 +260,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final action = payload['action'] as String? ?? '';
     final uiId = (payload['uiId'] as num?)?.toInt() ?? 0;
     if (!mounted) return;
+    if (action == 'open_browser') {
+      final url = (payload['url'] as String? ?? '').trim();
+      if (Platform.isWindows) {
+        _windowChannel.invokeMethod('showFullWindow').catchError((_) {});
+      }
+      if (url.isNotEmpty) {
+        setState(() {
+          _browserUrl = url;
+          _mobileTabIndex = 1;
+        });
+      }
+      return;
+    }
     if (action == 'showMain') {
       if (Platform.isWindows) {
         _windowChannel.invokeMethod('showFullWindow').catchError((_) {});
@@ -767,7 +780,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 children: [
                   CircularProgressIndicator(),
                   SizedBox(height: 12),
-                  Text('PakDM — Preparing download...'),
+                  Text('PakDM - Preparing download...'),
                 ],
               ),
             ),
@@ -887,7 +900,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       )
                     : null,
             title: Text(isWide
-                ? 'PakDM — Pak Download Manager'
+                ? 'PakDM - Pak Download Manager'
                 : (_mobileTabIndex == 0 && _showMobileDownloads)
                     ? 'Downloads'
                     : const ['Home', 'Browser', 'Settings'][_mobileTabIndex]),
@@ -1383,6 +1396,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   onOpenFolder: _openContainingFolder,
                                   onToggleVault: _toggleItemVault,
                                   onDelete: _controller.removeItem,
+                                  onOpenInBrowser: (item) {
+                                    final targetUrl = item.sourcePageUrl ??
+                                        item.referer ??
+                                        item.url;
+                                    setState(() {
+                                      _browserUrl = targetUrl;
+                                      _mobileTabIndex = 1;
+                                    });
+                                  },
                                 )
                               : ListView.builder(
                               padding: const EdgeInsets.fromLTRB(16, 8, 16, 88),
@@ -1875,6 +1897,7 @@ class _DesktopDownloadTable extends StatelessWidget {
   final ValueChanged<DownloadItem> onOpenFolder;
   final ValueChanged<DownloadItem> onToggleVault;
   final ValueChanged<DownloadItem> onDelete;
+  final ValueChanged<DownloadItem>? onOpenInBrowser;
 
   const _DesktopDownloadTable({
     required this.items,
@@ -1885,6 +1908,7 @@ class _DesktopDownloadTable extends StatelessWidget {
     required this.onOpenFolder,
     required this.onToggleVault,
     required this.onDelete,
+    this.onOpenInBrowser,
   });
 
   String _formatEta(DownloadItem item) {
@@ -2121,7 +2145,16 @@ class _DesktopDownloadTable extends StatelessWidget {
                                     onPressed: () => onOpen(item),
                                     icon: const Icon(Icons.play_circle_outline),
                                   )
-                                else
+                                else ...[
+                                  if (item.status == DownloadItemStatus.failed &&
+                                      onOpenInBrowser != null)
+                                    IconButton(
+                                      tooltip: 'Open in Built-in Browser',
+                                      iconSize: 18,
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () => onOpenInBrowser!(item),
+                                      icon: const Icon(Icons.travel_explore_rounded),
+                                    ),
                                   IconButton(
                                     tooltip: 'Resume / Retry',
                                     iconSize: 18,
@@ -2129,6 +2162,7 @@ class _DesktopDownloadTable extends StatelessWidget {
                                     onPressed: () => onResume(item),
                                     icon: const Icon(Icons.play_arrow_rounded),
                                   ),
+                                ],
                                 IconButton(
                                   tooltip: 'Open Folder',
                                   iconSize: 18,
