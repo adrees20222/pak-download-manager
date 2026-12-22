@@ -14,10 +14,16 @@ constexpr UINT kTrayIconMsg = WM_APP + 101;
 constexpr UINT kTrayId = 1;
 constexpr UINT kMenuOpen = 1001;
 constexpr UINT kMenuExit = 1002;
+constexpr UINT kMenuPauseAll = 1003;
+constexpr UINT kMenuResumeAll = 1004;
 }  // namespace
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project, bool is_popup)
-    : project_(project), is_popup_(is_popup) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             bool is_popup,
+                             bool start_minimized)
+    : project_(project),
+      is_popup_(is_popup),
+      start_minimized_(start_minimized) {}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -39,10 +45,10 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
-  auto channel = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+  window_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "com.pakdm/window",
       &flutter::StandardMethodCodec::GetInstance());
-  channel->SetMethodCallHandler(
+  window_channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
         HWND hwnd = GetHandle();
@@ -197,7 +203,11 @@ bool FlutterWindow::OnCreate() {
       });
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+    if (!start_minimized_ || is_popup_) {
+      this->Show();
+    } else {
+      ShowWindow(GetHandle(), SW_HIDE);
+    }
     if (is_popup_) {
       HWND h = GetHandle();
       int sw = GetSystemMetrics(SM_CXSCREEN);
@@ -221,7 +231,7 @@ bool FlutterWindow::OnCreate() {
     nid.uCallbackMessage = kTrayIconMsg;
     nid.hIcon =
         LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
-    wcscpy_s(nid.szTip, L"Pak Download Manager");
+    wcscpy_s(nid.szTip, L"PakDM — Pak Download Manager");
     Shell_NotifyIconW(NIM_ADD, &nid);
   }
 
@@ -283,7 +293,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         POINT pt;
         GetCursorPos(&pt);
         HMENU menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, kMenuOpen, L"Open Pak Download Manager");
+        AppendMenuW(menu, MF_STRING, kMenuOpen, L"Open PakDM");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kMenuPauseAll, L"Pause All");
+        AppendMenuW(menu, MF_STRING, kMenuResumeAll, L"Resume All");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kMenuExit, L"Exit");
         SetForegroundWindow(hwnd);
@@ -296,6 +309,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           SetWindowPos(hwnd, HWND_TOP, (sw - 1120) / 2, (sh - 700) / 2, 1120, 700, SWP_SHOWWINDOW);
           ShowWindow(hwnd, SW_RESTORE);
           SetForegroundWindow(hwnd);
+        } else if (cmd == kMenuPauseAll && window_channel_) {
+          window_channel_->InvokeMethod("trayPauseAll", nullptr);
+        } else if (cmd == kMenuResumeAll && window_channel_) {
+          window_channel_->InvokeMethod("trayResumeAll", nullptr);
         } else if (cmd == kMenuExit) {
           DestroyWindow(hwnd);
         }

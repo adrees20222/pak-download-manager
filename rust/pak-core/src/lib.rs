@@ -1,6 +1,7 @@
 //! Core download engine for Pak Download Manager.
 //! Strictly safe Rust (`unsafe_code` denied at workspace level).
 
+pub mod adblock_engine;
 pub mod archive_guard;
 pub mod db;
 pub mod diagnostics;

@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
@@ -9,12 +12,16 @@ class MediaDownloadDialog extends StatefulWidget {
   final DownloadController controller;
   final String? initialUrl;
   final DownloadItem? replaceItem;
+  final bool fromShare;
+  final VoidCallback? onFlowFinished;
 
   const MediaDownloadDialog({
     super.key,
     required this.controller,
     this.initialUrl,
     this.replaceItem,
+    this.fromShare = false,
+    this.onFlowFinished,
   });
 
   static Future<void> show(
@@ -22,6 +29,8 @@ class MediaDownloadDialog extends StatefulWidget {
     required DownloadController controller,
     String? initialUrl,
     DownloadItem? replaceItem,
+    bool fromShare = false,
+    VoidCallback? onFlowFinished,
   }) {
     return showDialog<void>(
       context: context,
@@ -29,6 +38,8 @@ class MediaDownloadDialog extends StatefulWidget {
         controller: controller,
         initialUrl: initialUrl,
         replaceItem: replaceItem,
+        fromShare: fromShare,
+        onFlowFinished: onFlowFinished,
       ),
     );
   }
@@ -44,6 +55,11 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
   MediaInspectionResult? _result;
   int _selectedFormatIdx = 0;
   MediaQuality _playlistQuality = MediaQuality.p720;
+  final Set<int> _selectedIndices = <int>{};
+  bool _useSubfolder = true;
+  bool _numberPrefix = true;
+  bool _skipDuplicates = true;
+  int _concurrency = 2;
 
   static const _playlistOptions = [
     MediaQuality.p1080,
@@ -54,20 +70,44 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
     MediaQuality.audioMp3,
   ];
 
-  String _approxPlaylistSize(int count) {
-    final perVideoMb = switch (_playlistQuality) {
-      MediaQuality.p1080 => 45,
-      MediaQuality.p720 => 22,
-      MediaQuality.p480 => 12,
-      MediaQuality.p360 => 7,
-      MediaQuality.audioM4a || MediaQuality.audioMp3 => 4,
-      _ => 22,
-    };
-    final totalMb = count * perVideoMb;
-    if (totalMb >= 1024) {
-      return '~${(totalMb / 1024).toStringAsFixed(1)} GB';
+  bool _isAlreadyDownloaded(PlaylistEntry entry) {
+    if (entry.videoId.isEmpty) return false;
+    return widget.controller.items.any((it) =>
+        it.status == DownloadItemStatus.completed &&
+        (it.videoId == entry.videoId ||
+            it.url.contains(entry.videoId) ||
+            (it.sourcePageUrl?.contains(entry.videoId) ?? false)));
+  }
+
+  void _initPlaylistSelection(MediaInspectionResult res) {
+    _selectedIndices.clear();
+    for (var i = 0; i < res.playlistEntries.length; i++) {
+      final entry = res.playlistEntries[i];
+      if (entry.availability.isConfirmedBlocked) continue;
+      if (_skipDuplicates && _isAlreadyDownloaded(entry)) continue;
+      _selectedIndices.add(i);
     }
-    return '~$totalMb MB';
+  }
+
+  String _formatApproxBytes(int totalBytes) {
+    if (totalBytes <= 0) return 'Unknown';
+    final mb = totalBytes / (1024 * 1024);
+    if (mb >= 1024) {
+      return '~${(mb / 1024).toStringAsFixed(1)} GB';
+    }
+    if (mb >= 1) {
+      return '~${mb.toStringAsFixed(0)} MB';
+    }
+    return '~${(totalBytes / 1024).toStringAsFixed(0)} KB';
+  }
+
+  int _selectedApproxBytes(MediaInspectionResult res) {
+    var total = 0;
+    for (final idx in _selectedIndices) {
+      if (idx < 0 || idx >= res.playlistEntries.length) continue;
+      total += res.playlistEntries[idx].estimateBytes(_playlistQuality) ?? 0;
+    }
+    return total;
   }
 
   @override
@@ -96,6 +136,9 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
       setState(() {
         _loading = false;
         _result = res;
+        if (res.isPlaylist) {
+          _initPlaylistSelection(res);
+        }
       });
     } catch (e) {
       if (!mounted) return;
@@ -111,6 +154,44 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
     if (res == null) return;
 
     if (res.isPlaylist) {
+      final selectedEntries = <PlaylistEntry>[];
+      for (var i = 0; i < res.playlistEntries.length; i++) {
+        if (_selectedIndices.contains(i)) {
+          selectedEntries.add(res.playlistEntries[i]);
+        }
+      }
+      if (selectedEntries.isEmpty) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text('Select at least one video to queue.')),
+        );
+        return;
+      }
+      if (selectedEntries.length > 100) {
+        final approx = _formatApproxBytes(_selectedApproxBytes(res));
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Large Playlist Confirmation'),
+            content: Text(
+              'You are about to queue ${selectedEntries.length} videos '
+              '(Approx. $approx). Make sure you have enough free storage.\n\n'
+              'Continue?',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text('Queue All'),
+              ),
+            ],
+          ),
+        );
+        if (confirmed != true || !mounted) return;
+      }
+
       final audioOnly = _playlistQuality.isAudioOnly;
       final preferMp3 = _playlistQuality == MediaQuality.audioMp3;
       final maxHeight = switch (_playlistQuality) {
@@ -126,17 +207,26 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
         widget.controller.removeItem(widget.replaceItem!);
       }
       widget.controller.queuePlaylist(
-        entries: res.playlistEntries,
+        entries: selectedEntries,
         maxHeight: maxHeight,
         audioOnly: audioOnly,
         preferMp3: preferMp3,
+        formatSelector: _playlistQuality.formatSelector,
+        playlistTitle: res.title,
+        playlistId: res.playlistId,
+        useSubfolder: _useSubfolder,
+        numberPrefix: _numberPrefix,
+        concurrency: _concurrency,
       );
       messenger?.showSnackBar(
-        const SnackBar(
-          content: Text('Playlist queued — tap Downloads icon to view'),
-          duration: Duration(seconds: 3),
+        SnackBar(
+          content: Text(
+            'Queued ${selectedEntries.length} videos — tap Downloads icon to view',
+          ),
+          duration: const Duration(seconds: 3),
         ),
       );
+      widget.onFlowFinished?.call();
       return;
     }
 
@@ -144,8 +234,10 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
     final fmt = res.formats[_selectedFormatIdx];
     final safeTitle = MediaService.sanitizeTitle(res.title);
 
+    final nav = Navigator.of(context);
+    final rootCtx = nav.context;
     final messenger = ScaffoldMessenger.maybeOf(context);
-    Navigator.of(context).pop();
+    nav.pop();
     if (widget.replaceItem != null) {
       widget.controller.removeItem(widget.replaceItem!);
     }
@@ -166,13 +258,17 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
           duration: Duration(seconds: 3),
         ),
       );
-      if (mounted) {
-        DownloadProgressDialog.show(
-          context,
+      if (rootCtx.mounted) {
+        await DownloadProgressDialog.show(
+          rootCtx,
           controller: widget.controller,
           uiId: uiId,
+          fromShare: widget.fromShare,
         );
       }
+      widget.onFlowFinished?.call();
+    } else {
+      widget.onFlowFinished?.call();
     }
   }
 
@@ -255,18 +351,39 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
                 ),
                 const SizedBox(height: 10),
                 if (res.isPlaylist) ...[
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'Playlist: ${res.playlistEntries.length} videos',
-                        style: Theme.of(context).textTheme.bodyMedium,
+                  if (res.channelName != null && res.channelName!.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Text(
+                        'Channel: ${res.channelName}',
+                        style: Theme.of(context).textTheme.bodySmall,
                       ),
+                    ),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
                       Chip(
+                        visualDensity: VisualDensity.compact,
                         label: Text(
-                          'Est. ${_approxPlaylistSize(res.playlistEntries.length)}',
+                          '${_selectedIndices.length}/${res.playlistEntries.length} selected',
                         ),
                       ),
+                      Chip(
+                        visualDensity: VisualDensity.compact,
+                        label: Text(
+                          'Approx. ${_formatApproxBytes(_selectedApproxBytes(res))}',
+                        ),
+                      ),
+                      if (res.playlistEntries
+                          .any((e) => e.availability.isConfirmedBlocked))
+                        Chip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(
+                            '${res.playlistEntries.where((e) => e.availability.isConfirmedBlocked).length} unavailable',
+                          ),
+                        ),
                     ],
                   ),
                   const SizedBox(height: 10),
@@ -274,6 +391,7 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
                     initialValue: _playlistQuality,
                     decoration: const InputDecoration(
                       labelText: 'Playlist Resolution / Format',
+                      isDense: true,
                       border: OutlineInputBorder(),
                     ),
                     items: _playlistOptions
@@ -285,6 +403,142 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
                     onChanged: (v) {
                       if (v != null) setState(() => _playlistQuality = v);
                     },
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      FilterChip(
+                        label: const Text('Subfolder'),
+                        selected: _useSubfolder,
+                        onSelected: (v) => setState(() => _useSubfolder = v),
+                      ),
+                      FilterChip(
+                        label: const Text('01 - Numbering'),
+                        selected: _numberPrefix,
+                        onSelected: (v) => setState(() => _numberPrefix = v),
+                      ),
+                      FilterChip(
+                        label: const Text('Skip downloaded'),
+                        selected: _skipDuplicates,
+                        onSelected: (v) {
+                          setState(() {
+                            _skipDuplicates = v;
+                            _initPlaylistSelection(res);
+                          });
+                        },
+                      ),
+                      ChoiceChip(
+                        label: Text(_concurrency == 1
+                            ? 'Sequential (1)'
+                            : 'Parallel (2)'),
+                        selected: _concurrency == 2,
+                        onSelected: (v) =>
+                            setState(() => _concurrency = v ? 2 : 1),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'Videos in Playlist',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TextButton(
+                            onPressed: () {
+                              setState(() {
+                                _selectedIndices.clear();
+                                for (var i = 0;
+                                    i < res.playlistEntries.length;
+                                    i++) {
+                                  final e = res.playlistEntries[i];
+                                  if (!e.availability.isConfirmedBlocked) {
+                                    _selectedIndices.add(i);
+                                  }
+                                }
+                              });
+                            },
+                            child: const Text('Select All'),
+                          ),
+                          TextButton(
+                            onPressed: () =>
+                                setState(() => _selectedIndices.clear()),
+                            child: const Text('Deselect'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 240),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        border: Border.all(
+                          color: Theme.of(context).dividerColor,
+                        ),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: res.playlistEntries.length,
+                        separatorBuilder: (_, _) => const Divider(height: 1),
+                        itemBuilder: (context, idx) {
+                          final entry = res.playlistEntries[idx];
+                          final blocked = entry.availability.isConfirmedBlocked;
+                          final downloaded = _isAlreadyDownloaded(entry);
+                          final estBytes =
+                              entry.estimateBytes(_playlistQuality) ?? 0;
+                          final isSelected = _selectedIndices.contains(idx);
+                          final subParts = <String>[
+                            if (entry.durationLabel.isNotEmpty)
+                              entry.durationLabel,
+                            'Approx. ${_formatApproxBytes(estBytes)}',
+                            if (entry.availability !=
+                                PlaylistItemAvailability.available)
+                              entry.availability.label,
+                            if (downloaded) 'Downloaded',
+                          ];
+                          return CheckboxListTile(
+                            dense: true,
+                            controlAffinity: ListTileControlAffinity.leading,
+                            value: !blocked && isSelected,
+                            onChanged: blocked
+                                ? null
+                                : (val) {
+                                    setState(() {
+                                      if (val == true) {
+                                        _selectedIndices.add(idx);
+                                      } else {
+                                        _selectedIndices.remove(idx);
+                                      }
+                                    });
+                                  },
+                            title: Text(
+                              '${entry.index > 0 ? '${entry.index}. ' : ''}${entry.title}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: blocked
+                                    ? Theme.of(context).disabledColor
+                                    : null,
+                              ),
+                            ),
+                            subtitle: Text(
+                              subParts.join(' · '),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          );
+                        },
+                      ),
+                    ),
                   ),
                 ] else ...[
                   const Text(
@@ -318,7 +572,15 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: () {
+            Navigator.of(context).pop();
+            if (widget.fromShare && Platform.isAndroid) {
+              const MethodChannel('com.pakdm/share')
+                  .invokeMethod('moveTaskToBack')
+                  .catchError((_) {});
+            }
+            widget.onFlowFinished?.call();
+          },
           child: const Text('Close'),
         ),
         FilledButton.icon(

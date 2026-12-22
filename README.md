@@ -14,7 +14,7 @@
 
 **One open-source, lightweight app to replace IDM, VidMate, SnapTube, TikTok/Instagram/YouTube downloaders, Media Converters, and Torrent clients — 100% Free, Ad-Free, Offline-First.**
 
-[⬇️ Download Latest Release (v1.4.2)](https://github.com/adrees20222/pak-download-manager/releases/latest) • [🌐 Website](https://adrees20222.github.io/pak-download-manager/) • [🎬 Watch Demo Video](#-demo--walkthrough-video) • [🧩 Browser Extension Guide](#-browser-extension-setup-chrome--edge--brave) • [🤝 Support](https://madreesdigipro.blogspot.com/p/support.html) • [☕ Donate](https://madreesdigipro.blogspot.com/p/donate.html)
+[⬇️ Download Latest Release (v1.5.0)](https://github.com/adrees20222/pak-download-manager/releases/latest) • [🌐 Website](https://adrees20222.github.io/pak-download-manager/) • [🎬 Watch Demo Video](#-demo--walkthrough-video) • [🧩 Browser Extension Guide](#-browser-extension-setup-chrome--edge--brave) • [🤝 Support](https://madreesdigipro.blogspot.com/p/support.html) • [☕ Donate](https://madreesdigipro.blogspot.com/p/donate.html)
 
 </div>
 
@@ -44,18 +44,19 @@ Whether you want to accelerate large files with up to **32 parallel connections*
 
 ## ⬇️ Download Installers
 
-Choose the installer for your device from the **[Latest Release (v1.4.2)](https://github.com/adrees20222/pak-download-manager/releases/latest)**:
+Choose the installer for your device from the **[Latest Release (v1.5.0)](https://github.com/adrees20222/pak-download-manager/releases/latest)**:
 
 | Platform | File | Best For |
 | :--- | :--- | :--- |
-| **🪟 Windows (64-bit)** | `PakDownloadManager-Setup-v1.4.2.exe` | Full Windows installer (includes Rust engine, Native Host, System Tray & Browser Extension) |
-| **🤖 Android (Recommended)** | `pakdm-android-arm64-v8a-v1.4.2.apk` | Most modern 64-bit Android phones (smallest download ~21 MB) |
-| **🤖 Android (Universal)** | `pakdm-android-universal-v1.4.2.apk` | All-in-one APK compatible with every Android CPU architecture |
-| **🤖 Android (32-bit)** | `pakdm-android-armeabi-v7a-v1.4.2.apk` | Older 32-bit Android smartphones |
-| **🤖 Android (x86_64)** | `pakdm-android-x86_64-v1.4.2.apk` | Android tablets, Chromebooks & emulators |
+| **🪟 Windows (64-bit)** | `PakDownloadManager-Setup-v1.5.0.exe` | Full Windows installer (includes Rust engine, Native Host, System Tray & Browser Extension) |
+| **🤖 Android (Recommended)** | `pakdm-android-arm64-v8a-v1.5.0.apk` | Most modern 64-bit Android phones (smallest download ~22 MB) |
+| **🤖 Android (Universal)** | `pakdm-android-universal-v1.5.0.apk` | All-in-one APK compatible with every Android CPU architecture |
+| **🤖 Android (32-bit)** | `pakdm-android-armeabi-v7a-v1.5.0.apk` | Older 32-bit Android smartphones |
+| **🤖 Android (x86_64)** | `pakdm-android-x86_64-v1.5.0.apk` | Android tablets, Chromebooks & emulators |
 | **🍎 macOS** | `pakdm-macos-universal.dmg` | Apple Silicon & Intel Macs |
 | **🐧 Linux (64-bit)** | `pakdm-linux-x64.tar.gz` | Ubuntu, Debian, Fedora, Arch & other Linux distributions |
-| **🧩 Browser Extension** | `pakdm-extension-v1.4.2.zip` | Chrome, Microsoft Edge & Brave Companion Extension (also bundled inside Windows Setup) |
+| **🧩 Browser Extension** | `pakdm-extension-v1.5.0.zip` | Chrome, Microsoft Edge & Brave Companion Extension (also bundled inside Windows Setup) |
+| **🦊 Firefox Extension** | `pakdm-firefox-v1.5.0.zip` | Mozilla Firefox Companion Add-on |
 
 > **Automatic Updates (OTA):** Both Windows and Android versions include built-in one-click OTA updates that automatically detect your OS and CPU architecture.
 
@@ -70,19 +71,22 @@ Choose the installer for your device from the **[Latest Release (v1.4.2)](https:
 - **Smart Duplicate Handling & Organized Folders:** Auto-renames duplicates (`video (1).mp4`, `video (2).mp4`), saves cleanly into **`Downloads/PakDM`** on Windows & Android, and refreshes the Android Media Gallery automatically.
 
 ### 🌐 Built-in Multi-Tab Ad-Blocking Browser & Universal Media Sniffer
-- **Real Multi-Tab Browser:** Browse YouTube, Instagram, TikTok, Facebook, X, and any website directly inside PakDM with host-level ad/tracker blocking and centered Quick Sites.
-- **Automatic SPA Video Detection:** Detects URL changes inside single-page apps (YouTube, Instagram) via `onUpdateVisitedHistory` without requiring manual page refreshes, updating the floating download button instantly.
-- **Retry with Resolution & File Size Picker:** Retrying any failed social/video download automatically re-opens the resolution and file-size selector so you can pick a fresh stream or quality without losing control.
+- **Real Multi-Tab Browser with `adblock-rust`:** Powered by Brave's Rust EasyList engine (`adblock-rust`) plus a live `MutationObserver` popunder/ad-banner guard — blocks tracking scripts, popunders, and ad overlays while preserving OAuth/Google/GitHub login popups.
+- **1st-Click Magnet & Torrent Capture:** Clicking any `magnet:` or `.torrent` link inside the built-in browser bypasses site click-hijack scripts and opens the **Torrent File Picker** immediately on the first click.
+- **Automatic SPA Video Detection & Retry Picker:** Detects URL changes inside single-page apps (YouTube, Instagram) without manual refreshes, and retrying any failed video re-opens the resolution & file-size picker.
 
-### 🎬 All-in-One Social Video, Shorts, Reels & Playlist Downloader
-- **YouTube Videos, Shorts & Full Playlists:** Resolution & file-size preview (`2160p`–`360p`), VLC-style codec tags (`H.264`, `VP9`, `AV1`, `AAC`), direct **MP3 / M4A Audio-Only** extraction, and automatic **VISIONOS HLS + `YoutubeExplode` fallback** for `403`/`404` resilience.
-- **TikTok Watermark-Free Downloader:** Instant HD no-watermark MP4 and MP3 audio extraction.
-- **Instagram Reels & Videos:** 1-click public Reels extraction (serverless Polaris GraphQL) + authenticated browser-session support for restricted Reels.
-- **Facebook, X (Twitter), Snapchat & Pixeldrain Bypass:** Built-in extractors plus Pixeldrain speed-limit bypass.
+### 🎬 All-in-One Social Video, Shorts, Reels & Smart Playlist Downloader
+- **YouTube Playlist Preview & Video Selector (Windows & Android):** Inspects playlists before downloading — shows channel name, per-video checkboxes, duration & `Approx.` size estimates, availability badges (`Private`, `Deleted`, `Unavailable`), **Subfolder & `01 - Numbering`**, **Skip Already Downloaded**, and **Sequential (1) / Parallel (2)** concurrency.
+- **Resilient Cross-Platform Pipelines:** Desktop playlists route through `yt-dlp + FFmpeg` (with automatic Node/Deno JS runtime detection), while Android routes through `VISIONOS` HLS + native `MediaMuxer` with `YoutubeExplode` + HTML fallback.
+- **YouTube Videos/Shorts (MP4, MP3, M4A), TikTok (No Watermark), Instagram Reels, Facebook, X & Pixeldrain Bypass.**
 
-### 🪟 Native Windows Multi-Window UX & Smart Browser Extension
-- **Native Multi-Window Desktop Experience:** Separate OS windows for **Capture Popups**, **Pooled Active Transfers**, and the **Floating Drop Bubble**, plus native Windows `MessageBeep` sound alerts and tray balloon notifications.
-- **Smart Browser Companion (Chrome, Edge & Brave):** Floating/draggable "Download with Pak" button, YouTube player-bar integration, live IDM-style auto-capture extension & exclusion rules synced over local IPC, and `magnet:` torrent interception.
+### 🧲 Built-in BitTorrent & Magnet Client (Rust `librqbit`)
+- **Persistent Shared Session & Fast Resume:** Downloads torrents and `magnet:` links with selective file picking (checkboxes + file sizes before starting), sequential streaming mode, configurable seeding ratio (`0.0` no-seed up to `2.0` / unlimited), and **Wi-Fi Only** protection on Android.
+
+### 🪟 Clean Windows Desktop UX, System Tray & MV3 Browser Extension
+- **Clean Home + Dedicated Downloads Tab:** Starts with a clean, distraction-free Home screen (Add URL / Quick Search) and a dedicated **Downloads** tab with full multi-column progress table, filters, and batch controls.
+- **Startup Minimized to Tray & Native Multi-Window:** Launches cleanly into the Windows System Tray (`--minimized`) with separate OS windows for Capture Popups, Active Transfers, and Drop Bubble.
+- **MV3 Browser Companion (Chrome, Edge, Brave & Firefox):** Compiled `declarativeNetRequest` EasyList ad-blocking + cosmetic filtering, floating media detector, Native Messaging IPC, and an interactive visual setup guide (`guide.html`).
 
 ### 🛡️ Verification, Security & Pro Power Tools
 - **BLAKE3 & SHA-256 File Verifier + Zip-Bomb Guard:** Verify downloaded file checksums in-app and inspect/extract `.zip` archives safely with path-traversal and decompression-ratio protection.
@@ -94,20 +98,25 @@ Choose the installer for your device from the **[Latest Release (v1.4.2)](https:
 
 ## 📊 How PakDM Compares
 
-| Feature | Pak Download Manager | IDM | FDM / Motrix | SnapTube / VidMate |
+Most users have to install **3 to 4 separate apps** — a paid desktop accelerator (like IDM), a torrent client, an ad-heavy mobile video downloader (like SnapTube/VidMate), and a browser ad-blocker. **PakDM replaces all of them in one open-source, zero-ad package:**
+
+| Feature | PakDM (v1.5.0) | IDM | FDM / Motrix | SnapTube / VidMate |
 | :--- | :---: | :---: | :---: | :---: |
-| **100% Open Source, Free & Ad-Free** | ✅ | ❌ (Paid) | ✅ | ❌ (Heavy Ads) |
-| **Cross-Platform (Windows + Android + macOS + Linux)** | ✅ | ❌ (Windows only) | ⚠️ (Desktop / partial) | ❌ (Android only) |
-| **Unified Rust Multi-Segment Engine (up to 32x)** | ✅ | ✅ | ✅ (`aria2` / custom) | ❌ |
-| **Crash-Safe SQLite WAL + ETag Identity Guard** | ✅ | ⚠️ | ⚠️ | ❌ |
-| **Built-in Multi-Tab Ad-Blocking Browser + SPA Sniffer** | ✅ | ❌ (Extension only) | ❌ | ⚠️ (Ad-heavy WebView) |
-| **YouTube, TikTok (No Watermark), Reels, FB, X & Playlists** | ✅ | ⚠️ (No watermark removal / playlists) | ❌ | ✅ |
-| **Retry Failed Video with Fresh Resolution & Size Picker** | ✅ | ❌ | ❌ | ⚠️ |
-| **BitTorrent & Magnet Links** | ✅ | ❌ | ✅ | ❌ |
-| **BLAKE3 / SHA-256 Verifier & Zip-Bomb Guard** | ✅ | ❌ | ❌ | ❌ |
-| **Local Web Remote, LAN Cache & Phone ↔ PC Wi-Fi Handoff** | ✅ | ❌ | ❌ | ❌ |
-| **Built-in Media Converter, Remote ZIP & PIN Privacy Vault** | ✅ | ❌ | ❌ | ⚠️ (Vault only) |
-| **100% Offline & Serverless (No External Tracking)** | ✅ | ✅ | ✅ | ❌ |
+| **100% Open Source, Free & Ad-Free** | ✅ MIT License | ❌ Paid ($24.95+) | ✅ / ⚠️ | ❌ Heavy Ads & Trackers |
+| **Cross-Platform (Windows + Android + macOS + Linux)** | ✅ Unified Core | ❌ Windows Only | ⚠️ Desktop / Partial | ❌ Android Only |
+| **Multi-Segment Rust Engine (up to 32x Connections)** | ✅ Dynamic Work-Stealing | ✅ Dynamic | ✅ (`aria2` / Custom) | ❌ Basic |
+| **Crash-Safe SQLite WAL + ETag Identity Guard** | ✅ Verified Resume | ⚠️ | ⚠️ | ❌ |
+| **Built-in Multi-Tab Browser with `adblock-rust`** | ✅ EasyList + Popunder Guard | ❌ Extension Only | ❌ | ⚠️ Ad-Heavy WebView |
+| **YouTube Playlist Preview, Select & Numbering** | ✅ Subfolder + Skip Done + Size Est. | ❌ | ❌ | ⚠️ Basic |
+| **TikTok (No Watermark), Reels, FB, X & MP3/M4A** | ✅ Built-in | ⚠️ No Watermark Removal | ❌ | ✅ Ad-Supported |
+| **Retry Failed Video with Resolution & Size Picker** | ✅ Auto-Refresh Streams | ❌ | ❌ | ⚠️ |
+| **Built-in BitTorrent & Magnet Client** | ✅ Selective Files + Fast Resume + Ratio | ❌ | ✅ | ❌ |
+| **1st-Click Magnet Capture in Browser** | ✅ Click-Hijack Bypass | ❌ | ⚠️ | ❌ |
+| **MV3 Companion Extension (Chrome/Edge/Brave/Firefox)** | ✅ DNR Adblock + Media Sniffer | ✅ Capture Only | ✅ Capture Only | ❌ |
+| **BLAKE3 / SHA-256 Verifier & Zip-Bomb Guard** | ✅ Built-in | ❌ | ❌ | ❌ |
+| **Local Web Remote, LAN Cache & Wi-Fi Handoff** | ✅ 256-bit Token Secured | ❌ | ❌ | ❌ |
+| **Media Converter, Remote ZIP & PIN Privacy Vault** | ✅ Built-in | ❌ | ❌ | ⚠️ Vault Only |
+| **100% Offline & Serverless (Zero Telemetry)** | ✅ Zero Tracking | ✅ | ✅ | ❌ Analytics & Ads |
 
 ---
 

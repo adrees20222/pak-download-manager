@@ -1,5 +1,5 @@
 #define MyAppName "Pak Download Manager"
-#define MyAppVersion "1.4.3"
+#define MyAppVersion "1.5.0"
 #define MyAppPublisher "Muhammad Adrees (madreesdigipro)"
 #define MyAppURL "https://madreesdigipro.blogspot.com/"
 #define MyAppExeName "pak_download_manager.exe"

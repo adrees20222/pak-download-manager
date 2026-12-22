@@ -23,16 +23,37 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       GetCommandLineArguments();
 
   bool is_popup = false;
+  bool start_minimized = false;
   for (const auto& arg : command_line_arguments) {
     if (arg == "--popup") {
       is_popup = true;
-      break;
+    } else if (arg == "--minimized") {
+      start_minimized = true;
+    }
+  }
+
+  HANDLE single_instance_mutex = nullptr;
+  if (!is_popup) {
+    single_instance_mutex =
+        CreateMutexW(nullptr, FALSE, L"Local\\PakDM_SingleInstance_Mutex");
+    if (single_instance_mutex != nullptr &&
+        GetLastError() == ERROR_ALREADY_EXISTS) {
+      if (!start_minimized) {
+        HWND existing = FindWindowW(nullptr, L"PakDM — Pak Download Manager");
+        if (existing != nullptr) {
+          ShowWindow(existing, SW_RESTORE);
+          SetForegroundWindow(existing);
+        }
+      }
+      CloseHandle(single_instance_mutex);
+      ::CoUninitialize();
+      return EXIT_SUCCESS;
     }
   }
 
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  FlutterWindow window(project, is_popup);
+  FlutterWindow window(project, is_popup, start_minimized);
   int sw = GetSystemMetrics(SM_CXSCREEN);
   int sh = GetSystemMetrics(SM_CYSCREEN);
   int w = is_popup ? 560 : 1280;
@@ -41,8 +62,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                             is_popup ? (sh - h) / 2 : 10);
   Win32Window::Size size(w, h);
   if (!window.Create(
-          is_popup ? L"Pak Download Manager - Capture" : L"Pak Download Manager",
+          is_popup ? L"PakDM — Capture" : L"PakDM — Pak Download Manager",
           origin, size)) {
+    if (single_instance_mutex != nullptr) CloseHandle(single_instance_mutex);
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

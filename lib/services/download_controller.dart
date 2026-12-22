@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -451,6 +452,19 @@ class DownloadController extends ChangeNotifier {
     return '$stem (${DateTime.now().millisecondsSinceEpoch})$ext';
   }
 
+  Future<Map<String, dynamic>> inspectTorrent(String source) async {
+    var dir = defaultSaveDir;
+    if (Platform.isAndroid) {
+      final base =
+          await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
+      dir = '${base.path}${Platform.pathSeparator}Torrents';
+    }
+    return Isolate.run(() {
+      final ffi = PakEngineFfi();
+      return ffi.inspectTorrent(source: source, saveDir: dir);
+    });
+  }
+
   int addDownload({
     required String url,
     String? filename,
@@ -464,6 +478,7 @@ class DownloadController extends ChangeNotifier {
     String? userAgent,
     String? referer,
     String? cookies,
+    List<int>? torrentOnlyFiles,
   }) {
     final trimmedUrl = _normalizeDownloadUrl(url.trim());
     if (trimmedUrl.isEmpty) return 0;
@@ -586,8 +601,34 @@ class DownloadController extends ChangeNotifier {
       }
     }
 
+    if (Platform.isAndroid && isTorrent) {
+      bool directWritable = false;
+      try {
+        final testDir = Directory(item.saveDir);
+        if (!testDir.existsSync()) {
+          testDir.createSync(recursive: true);
+        }
+        final probeFile = File('${item.saveDir}${Platform.pathSeparator}.pak_probe');
+        probeFile.writeAsBytesSync(const [0], flush: true);
+        probeFile.deleteSync();
+        directWritable = true;
+      } catch (_) {}
+
+      if (!directWritable) {
+        _items.insert(0, item);
+        notifyListeners();
+        _saveState();
+        _startAndroidTorrent(item, onlyFiles: torrentOnlyFiles);
+        return item.uiId;
+      }
+    }
+
     final engineId = isTorrent
-        ? _ffi.startTorrent(source: item.url, saveDir: item.saveDir)
+        ? _ffi.startTorrent(
+            source: item.url,
+            saveDir: item.saveDir,
+            onlyFiles: torrentOnlyFiles,
+          )
         : _ffi.startDownload(
             url: item.url,
             saveDir: item.saveDir,
@@ -613,6 +654,38 @@ class DownloadController extends ChangeNotifier {
     notifyListeners();
     _saveState();
     return item.uiId;
+  }
+
+  Future<void> _startAndroidTorrent(
+    DownloadItem item, {
+    List<int>? onlyFiles,
+  }) async {
+    try {
+      final base =
+          await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
+      final torrentDir =
+          Directory('${base.path}${Platform.pathSeparator}Torrents');
+      await torrentDir.create(recursive: true);
+      item.saveDir = torrentDir.path;
+      final engineId = _ffi.startTorrent(
+        source: item.url,
+        saveDir: torrentDir.path,
+        onlyFiles: onlyFiles,
+      );
+      if (engineId == 0) {
+        item.status = DownloadItemStatus.failed;
+        item.error = _ffi.isAvailable
+            ? 'Invalid torrent or magnet link.'
+            : 'BitTorrent requires native engine (pak_ffi).';
+      } else {
+        item.engineId = engineId;
+      }
+    } catch (e) {
+      item.status = DownloadItemStatus.failed;
+      item.error = 'Torrent storage error: $e';
+    }
+    notifyListeners();
+    _saveState();
   }
 
   Future<void> _startAndroidScopedDownload(
@@ -669,62 +742,182 @@ class DownloadController extends ChangeNotifier {
     required int maxHeight,
     required bool audioOnly,
     required bool preferMp3,
+    String? formatSelector,
+    String? playlistTitle,
+    String? playlistId,
+    bool useSubfolder = true,
+    bool numberPrefix = true,
+    int concurrency = 2,
   }) async {
-    final queuedItems = <(DownloadItem item, String pageUrl)>[];
+    final isDesktop =
+        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+    final effectiveSelector = formatSelector ??
+        (audioOnly
+            ? 'ba/b'
+            : 'bv*[height<=$maxHeight]+ba/b[height<=$maxHeight]');
+
+    var targetDir = defaultSaveDir;
+    if (useSubfolder &&
+        playlistTitle != null &&
+        playlistTitle.trim().isNotEmpty) {
+      final safeFolder = MediaService.sanitizeTitle(playlistTitle.trim());
+      if (safeFolder.isNotEmpty) {
+        targetDir = '$defaultSaveDir${Platform.pathSeparator}$safeFolder';
+      }
+    }
+    try {
+      await Directory(targetDir).create(recursive: true);
+    } catch (_) {}
+
+    final quality = audioOnly
+        ? (preferMp3 ? MediaQuality.audioMp3 : MediaQuality.audioM4a)
+        : (maxHeight >= 1080
+            ? MediaQuality.p1080
+            : maxHeight >= 720
+                ? MediaQuality.p720
+                : maxHeight >= 480
+                    ? MediaQuality.p480
+                    : MediaQuality.p360);
+
+    final queuedItems = <(DownloadItem item, PlaylistEntry entry)>[];
     for (final entry in entries.reversed) {
       final safeTitle = MediaService.sanitizeTitle(entry.title);
+      final prefix = (numberPrefix && entry.index > 0)
+          ? '${entry.index.toString().padLeft(2, '0')} - '
+          : '';
       final ext = audioOnly ? (preferMp3 ? 'mp3' : 'm4a') : 'mp4';
+      final resolvedName = resolveUniqueFilename(
+        targetDir,
+        '$prefix$safeTitle.$ext',
+      );
+      final estBytes = entry.estimateBytes(quality);
       final item = DownloadItem(
         uiId: _nextUiId++,
         url: entry.url,
-        filename: '$safeTitle.$ext',
-        saveDir: defaultSaveDir,
+        filename: resolvedName,
+        saveDir: targetDir,
         category: audioOnly ? DownloadCategory.music : DownloadCategory.video,
+        totalBytes: (estBytes != null && estBytes > 0) ? estBytes : null,
         maxConnections: defaultMaxConnections,
         speedLimitBps: (globalSpeedLimitKbps * 1024).clamp(0, 1 << 30),
+        sourcePageUrl: entry.url,
+        ytDlpFormat: effectiveSelector,
+        playlistId: playlistId,
+        playlistTitle: playlistTitle,
+        videoId: entry.videoId.isNotEmpty ? entry.videoId : null,
         status: DownloadItemStatus.queued,
       );
       _items.insert(0, item);
-      queuedItems.add((item, entry.url));
+      queuedItems.add((item, entry));
     }
     notifyListeners();
     _saveState();
 
-    // Process 3 playlist items concurrently so downloads start immediately.
-    const concurrency = 3;
-    for (var i = 0; i < queuedItems.length; i += concurrency) {
-      final batch = queuedItems.skip(i).take(concurrency);
+    // Reverse back so playlist downloads in original order (#1, #2, ...).
+    final ordered = queuedItems.reversed.toList();
+    final step = concurrency.clamp(1, 3);
+    for (var i = 0; i < ordered.length; i += step) {
+      final batch = ordered.skip(i).take(step);
       await Future.wait(batch.map((pair) async {
-        final (item, pageUrl) = pair;
+        final (item, entry) = pair;
         if (item.status == DownloadItemStatus.paused) return;
         try {
           item.status = DownloadItemStatus.running;
           notifyListeners();
-          final stream = await MediaService.resolveBestYouTubeStream(
-            pageUrl,
-            maxHeight: maxHeight,
-            audioOnly: audioOnly,
-          );
-          if (stream == null) {
-            item.status = DownloadItemStatus.failed;
-            item.error = 'No matching stream found.';
-            notifyListeners();
+
+          if (isDesktop) {
+            await _startYtDlpDownload(item, entry.url, effectiveSelector);
             return;
           }
-          final ext = (audioOnly && preferMp3) ? 'mp3' : stream.extension;
-          final base = item.filename.replaceFirst(RegExp(r'\.[^.]+$'), '');
-          item.filename = '$base.$ext';
-          item.totalBytes = stream.sizeBytes;
 
-          if (!_ffi.isAvailable) {
-            await _startDartDownloadUrl(item, stream.directUrl);
+          // Android / mobile path: use MediaService.inspectUrl (the same
+          // pipeline that works for single YouTube videos) with fallback to
+          // resolveBestYouTubeStream.
+          MediaFormatOption? chosen;
+          try {
+            final res = await MediaService.inspectUrl(entry.url);
+            if (res.formats.isNotEmpty) {
+              if (audioOnly) {
+                chosen = res.formats.firstWhere(
+                  (f) =>
+                      f.label.toLowerCase().contains('audio') ||
+                      f.extension == 'm4a' ||
+                      f.extension == 'mp3',
+                  orElse: () => res.formats.last,
+                );
+              } else {
+                chosen = res.formats.firstWhere(
+                  (f) => f.label.contains('${maxHeight}p'),
+                  orElse: () => res.formats.first,
+                );
+              }
+            }
+          } catch (_) {}
+
+          if (chosen != null) {
+            final ext = (audioOnly && preferMp3) ? 'mp3' : chosen.extension;
+            final base = item.filename.replaceFirst(RegExp(r'\.[^.]+$'), '');
+            item.filename = '$base.$ext';
+            item.url = chosen.directUrl;
+            item.audioUrl = chosen.audioUrl;
+            item.userAgent = chosen.userAgent;
+            item.referer = chosen.referer;
+            item.cookies = chosen.cookies;
+            if (chosen.sizeBytes != null && chosen.sizeBytes! > 0) {
+              item.totalBytes = chosen.sizeBytes;
+            }
           } else {
+            final stream = await MediaService.resolveBestYouTubeStream(
+              entry.url,
+              maxHeight: maxHeight,
+              audioOnly: audioOnly,
+            );
+            if (stream == null) {
+              item.status = DownloadItemStatus.failed;
+              item.error = 'No matching stream found.';
+              notifyListeners();
+              return;
+            }
+            final ext = (audioOnly && preferMp3) ? 'mp3' : stream.extension;
+            final base = item.filename.replaceFirst(RegExp(r'\.[^.]+$'), '');
+            item.filename = '$base.$ext';
+            item.url = stream.directUrl;
+            item.totalBytes = stream.sizeBytes;
+          }
+
+          final lowerStreamUrl = item.url.toLowerCase();
+          final isHlsOrDash = lowerStreamUrl.contains('.m3u8') ||
+              lowerStreamUrl.contains('.mpd') ||
+              lowerStreamUrl.contains('hls_playlist') ||
+              lowerStreamUrl.contains('manifest/hls');
+
+          if (!_ffi.isAvailable || isHlsOrDash) {
+            await _startDartDownload(item);
+          } else if (Platform.isAndroid) {
+            bool directWritable = false;
+            try {
+              final probeFile =
+                  File('${item.saveDir}${Platform.pathSeparator}.pak_probe');
+              probeFile.writeAsBytesSync(const [0], flush: true);
+              probeFile.deleteSync();
+              directWritable = true;
+            } catch (_) {}
+            if (!directWritable) {
+              await _startAndroidScopedDownload(
+                item,
+                resolvedName: item.filename,
+              );
+              return;
+            }
             final engineId = _ffi.startDownload(
-              url: stream.directUrl,
+              url: item.url,
               saveDir: item.saveDir,
               filename: item.filename,
               maxConnections: item.maxConnections,
               speedLimitBps: item.speedLimitBps,
+              userAgent: item.userAgent,
+              referer: item.referer,
+              cookies: item.cookies,
             );
             if (engineId == 0) {
               item.status = DownloadItemStatus.failed;
@@ -1931,8 +2124,9 @@ class DownloadController extends ChangeNotifier {
   Future<void> _startYtDlpDownload(
     DownloadItem item,
     String pageUrl,
-    String formatSelector,
-  ) async {
+    String formatSelector, {
+    bool forceAndroidVrClient = false,
+  }) async {
     try {
       var tools = await MediaService.detectTools();
       if (!tools.hasYtDlp && Platform.isWindows) {
@@ -1961,6 +2155,8 @@ class DownloadController extends ChangeNotifier {
 
       final isYouTube =
           pageUrl.contains('youtube.com') || pageUrl.contains('youtu.be');
+      final jsRuntime =
+          isYouTube ? await MediaService.detectJsRuntimeArg() : null;
 
       final args = <String>[
         '--ignore-config',
@@ -1969,6 +2165,11 @@ class DownloadController extends ChangeNotifier {
         '--no-warnings',
         '-N',
         '8',
+        if (jsRuntime != null) ...['--js-runtimes', jsRuntime],
+        if (isYouTube && (forceAndroidVrClient || jsRuntime == null)) ...[
+          '--extractor-args',
+          'youtube:player_client=android_vr',
+        ],
         '-f',
         formatSelector,
         if (!isYouTube &&
@@ -2018,9 +2219,11 @@ class DownloadController extends ChangeNotifier {
           };
 
       final stderrBuf = StringBuffer();
-      proc.stderr.transform(utf8.decoder).listen(stderrBuf.write);
-      proc.stdout
-          .transform(utf8.decoder)
+      const utf8Safe = Utf8Decoder(allowMalformed: true);
+      final stderrDone =
+          proc.stderr.transform(utf8Safe).listen(stderrBuf.write).asFuture<void>();
+      final stdoutDone = proc.stdout
+          .transform(utf8Safe)
           .transform(const LineSplitter())
           .listen((line) {
         final pm = progressRe.firstMatch(line);
@@ -2043,9 +2246,10 @@ class DownloadController extends ChangeNotifier {
           }
           notifyListeners();
         }
-      });
+      }).asFuture<void>();
 
       final code = await proc.exitCode;
+      await Future.wait([stderrDone, stdoutDone]);
       _ytDlpProcs.remove(item.uiId);
       if (item.status == DownloadItemStatus.paused) return;
 
@@ -2065,7 +2269,21 @@ class DownloadController extends ChangeNotifier {
         final fallbackSelector = isAudioOnly ? 'ba/b' : 'bv*+ba/b';
         if (err.contains('Requested format is not available') &&
             formatSelector != fallbackSelector) {
-          await _startYtDlpDownload(item, pageUrl, fallbackSelector);
+          await _startYtDlpDownload(
+            item,
+            pageUrl,
+            fallbackSelector,
+            forceAndroidVrClient: forceAndroidVrClient,
+          );
+          return;
+        }
+        if (isYouTube && !forceAndroidVrClient && err.contains('403')) {
+          await _startYtDlpDownload(
+            item,
+            pageUrl,
+            formatSelector,
+            forceAndroidVrClient: true,
+          );
           return;
         }
         item.status = DownloadItemStatus.failed;

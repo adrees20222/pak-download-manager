@@ -4,6 +4,7 @@ import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
+import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 
 class AddDownloadDialog extends StatefulWidget {
   final DownloadController controller;
@@ -63,6 +64,15 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
   void _submit() {
     final url = _urlCtrl.text.trim();
     if (url.isEmpty) return;
+    if (url.startsWith('magnet:') || url.toLowerCase().endsWith('.torrent')) {
+      Navigator.of(context).pop();
+      TorrentPickerDialog.show(
+        context,
+        controller: widget.controller,
+        source: url,
+      );
+      return;
+    }
     if (MediaService.isMediaSiteUrl(url)) {
       Navigator.of(context).pop();
       MediaDownloadDialog.show(
@@ -72,6 +82,8 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       );
       return;
     }
+    final nav = Navigator.of(context);
+    final rootCtx = nav.context;
     final messenger = ScaffoldMessenger.maybeOf(context);
     final uiId = widget.controller.addDownload(
       url: url,
@@ -81,7 +93,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       speedLimitKbps: _limitKbps,
       expectedSha256: _shaCtrl.text,
     );
-    Navigator.of(context).pop();
+    nav.pop();
     if (uiId > 0) {
       messenger?.showSnackBar(
         const SnackBar(
@@ -89,11 +101,13 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
           duration: Duration(seconds: 3),
         ),
       );
-      DownloadProgressDialog.show(
-        context,
-        controller: widget.controller,
-        uiId: uiId,
-      );
+      if (rootCtx.mounted) {
+        DownloadProgressDialog.show(
+          rootCtx,
+          controller: widget.controller,
+          uiId: uiId,
+        );
+      }
     }
   }
 

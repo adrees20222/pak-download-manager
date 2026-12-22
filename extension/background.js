@@ -1,8 +1,10 @@
 const HOST_NAME = "com.pakdm.host";
+const PROTOCOL_VERSION = 2;
+const EXTENSION_CLIENT = "pakdm-extension/1.4.3";
 
 const DEFAULT_CAPTURE_EXTS = [
   "zip", "rar", "7z", "tar", "gz", "xz", "bz2",
-  "exe", "msi", "apk", "dmg", "deb", "appimage", "iso",
+  "exe", "msi", "apk", "dmg", "deb", "appimage", "iso", "torrent",
   "mp4", "mkv", "webm", "avi", "mov", "mp3", "flac", "aac", "m4a",
   "pdf", "docx", "xlsx", "pptx", "epub"
 ];
@@ -47,13 +49,54 @@ syncAppConfig();
 setInterval(syncAppConfig, 60000);
 
 let captureEnabled = true;
-chrome.storage.local.get({ captureEnabled: true }, (res) => {
-  captureEnabled = res.captureEnabled;
-});
+let adblockEnabled = true;
+let whitelistedHosts = [];
+
+function syncAdblockRules() {
+  if (!chrome.declarativeNetRequest) return;
+  chrome.declarativeNetRequest.updateEnabledRulesets({
+    enableRulesetIds: adblockEnabled ? ["pakdm_adblock"] : [],
+    disableRulesetIds: adblockEnabled ? [] : ["pakdm_adblock"]
+  }).catch(() => {});
+
+  chrome.declarativeNetRequest.getDynamicRules((existing) => {
+    const removeRuleIds = (existing || []).map((r) => r.id);
+    const addRules = (whitelistedHosts || []).slice(0, 50).map((host, i) => ({
+      id: 9000 + i,
+      priority: 100,
+      action: { type: "allowAllRequests" },
+      condition: {
+        requestDomains: [host],
+        resourceTypes: ["main_frame", "sub_frame"]
+      }
+    }));
+    chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules }).catch(() => {});
+  });
+}
+
+chrome.storage.local.get(
+  { captureEnabled: true, adblockEnabled: true, whitelistedHosts: [] },
+  (res) => {
+    captureEnabled = res.captureEnabled;
+    adblockEnabled = res.adblockEnabled;
+    whitelistedHosts = Array.isArray(res.whitelistedHosts) ? res.whitelistedHosts : [];
+    syncAdblockRules();
+  }
+);
 
 chrome.storage.onChanged.addListener((changes) => {
   if (changes.captureEnabled) {
     captureEnabled = changes.captureEnabled.newValue;
+  }
+  if (changes.adblockEnabled) {
+    adblockEnabled = changes.adblockEnabled.newValue;
+    syncAdblockRules();
+  }
+  if (changes.whitelistedHosts) {
+    whitelistedHosts = Array.isArray(changes.whitelistedHosts.newValue)
+      ? changes.whitelistedHosts.newValue
+      : [];
+    syncAdblockRules();
   }
 });
 
@@ -64,13 +107,17 @@ const reqHeadersByReqId = new Map(); // requestId -> { referer, ua }
 function classifyMediaResponse(url, headers) {
   const lower = url.toLowerCase();
   let ct = "";
+  let cd = "";
   let len = 0;
   for (const h of headers || []) {
     const n = (h.name || "").toLowerCase();
     if (n === "content-type") ct = (h.value || "").toLowerCase();
+    if (n === "content-disposition") cd = (h.value || "").toLowerCase();
     if (n === "content-length") len = parseInt(h.value || "0", 10) || 0;
   }
 
+  const isTorrent =
+    ct.includes("bittorrent") || /\.torrent(\?|$)/i.test(lower);
   const isHls =
     ct.includes("mpegurl") ||
     /\.m3u8(\?|$)/i.test(lower);
@@ -83,24 +130,35 @@ function classifyMediaResponse(url, headers) {
   const isMediaExt =
     /\.(mp4|webm|m4a|mp3|ts|m4s)(\?|$)/i.test(lower) ||
     lower.includes("videoplayback");
+  const isAttachment = cd.includes("attachment") && len >= 1024 * 1024;
 
-  if (!isHls && !isDash && !isVideoMime && !isMediaExt) return null;
-  if (!isHls && !isDash && len > 0 && len < 65536) return null; // skip tiny ad/beacon probes
+  if (!isTorrent && !isHls && !isDash && !isVideoMime && !isMediaExt && !isAttachment) {
+    return null;
+  }
+  if (!isTorrent && !isHls && !isDash && !isAttachment && len > 0 && len < 65536) {
+    return null; // skip tiny ad/beacon probes
+  }
 
   let ext = "mp4";
-  if (isHls) ext = "m3u8";
+  if (isTorrent) ext = "torrent";
+  else if (isHls) ext = "m3u8";
   else if (isDash) ext = "mpd";
+  else if (isAttachment) ext = "file";
   else if (ct.includes("webm") || lower.includes(".webm")) ext = "webm";
   else if (ct.includes("audio/mp4") || lower.includes(".m4a")) ext = "m4a";
   else if (ct.includes("audio/mpeg") || lower.includes(".mp3")) ext = "mp3";
 
-  const kindLabel = isHls
-    ? "HLS Stream (.m3u8)"
-    : isDash
-      ? "DASH Stream (.mpd)"
-      : ct.startsWith("audio/")
-        ? `Audio (${ext.toUpperCase()})`
-        : `Video (${ext.toUpperCase()})`;
+  const kindLabel = isTorrent
+    ? "Torrent (.torrent)"
+    : isHls
+      ? "HLS Stream (.m3u8)"
+      : isDash
+        ? "DASH Stream (.mpd)"
+        : isAttachment
+          ? "Downloadable File"
+          : ct.startsWith("audio/")
+            ? `Audio (${ext.toUpperCase()})`
+            : `Video (${ext.toUpperCase()})`;
 
   return { ext, kindLabel, size: len };
 }
@@ -182,12 +240,12 @@ async function getCookieHeader(targetUrl) {
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({
     id: "pak-download-link",
-    title: "Download with Pak Download Manager",
+    title: "Download with PakDM",
     contexts: ["link", "video", "audio"]
   });
   chrome.contextMenus.create({
     id: "pak-download-page-video",
-    title: "Download page media with Pak",
+    title: "Download page media with PakDM",
     contexts: ["page"]
   });
 });
@@ -268,6 +326,32 @@ chrome.downloads.onCreated.addListener((item) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.action === "getAdblockState") {
+    const host = (msg.host || "").toLowerCase();
+    sendResponse({
+      adblockEnabled,
+      siteWhitelisted: Boolean(host && whitelistedHosts.includes(host))
+    });
+    return true;
+  }
+  if (msg?.action === "toggleAdblockGlobal") {
+    const next = Boolean(msg.enabled);
+    chrome.storage.local.set({ adblockEnabled: next }, () => {
+      sendResponse({ ok: true, adblockEnabled: next });
+    });
+    return true;
+  }
+  if (msg?.action === "toggleAdblockSite" && msg.host) {
+    const host = String(msg.host).toLowerCase();
+    const exists = whitelistedHosts.includes(host);
+    const nextList = exists
+      ? whitelistedHosts.filter((h) => h !== host)
+      : [...whitelistedHosts, host];
+    chrome.storage.local.set({ whitelistedHosts: nextList }, () => {
+      sendResponse({ ok: true, siteWhitelisted: !exists });
+    });
+    return true;
+  }
   if (msg?.action === "suppressClipboard") {
     sendToPak({ kind: "suppress_clipboard", url: msg.url || "" });
     sendResponse({ ok: true });
@@ -336,32 +420,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 async function sendToPak(payload, cb) {
-  if (payload.kind !== "suppress_clipboard" && !payload.cookies) {
-    let ck = await getCookieHeader(payload.url);
-    if (!ck && payload.referer) {
-      ck = await getCookieHeader(payload.referer);
+  const envelope = {
+    protocolVersion: PROTOCOL_VERSION,
+    client: EXTENSION_CLIENT,
+    ...payload
+  };
+  if (envelope.kind !== "suppress_clipboard" && !envelope.cookies) {
+    let ck = await getCookieHeader(envelope.url);
+    if (!ck && envelope.referer) {
+      ck = await getCookieHeader(envelope.referer);
     }
-    if (ck) payload.cookies = ck;
+    if (ck) envelope.cookies = ck;
   }
 
   fetch("http://127.0.0.1:41788/capture", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(envelope)
   })
     .then((res) => {
       if (res.ok) {
+        chrome.action.setBadgeText({ text: "" });
         if (cb) cb(true);
         return;
       }
       throw new Error("HTTP " + res.status);
     })
     .catch(() => {
-      chrome.runtime.sendNativeMessage(HOST_NAME, payload, (resp) => {
+      chrome.runtime.sendNativeMessage(HOST_NAME, envelope, (resp) => {
         if (chrome.runtime.lastError || !resp?.ok) {
+          chrome.action.setBadgeText({ text: "!" });
+          chrome.action.setBadgeBackgroundColor({ color: "#b91c1c" });
           if (cb) cb(false);
           return;
         }
+        chrome.action.setBadgeText({ text: "" });
         if (cb) cb(true);
       });
     });

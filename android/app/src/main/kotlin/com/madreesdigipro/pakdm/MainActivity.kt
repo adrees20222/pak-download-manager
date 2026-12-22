@@ -5,6 +5,8 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaMuxer
@@ -73,6 +75,25 @@ class MainActivity : FlutterActivity() {
                     } else {
                         result.success(false)
                     }
+                }
+                "moveTaskToBack" -> {
+                    val moved = moveTaskToBack(true)
+                    if (!moved) {
+                        val home = Intent(Intent.ACTION_MAIN).apply {
+                            addCategory(Intent.CATEGORY_HOME)
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        }
+                        startActivity(home)
+                    }
+                    result.success(moved)
+                }
+                "isWifiConnected" -> {
+                    val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    val net = cm?.activeNetwork
+                    val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+                    val wifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                        caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+                    result.success(wifi)
                 }
                 "startBackgroundService" -> {
                     val count = (call.arguments as? Number)?.toInt() ?: 1

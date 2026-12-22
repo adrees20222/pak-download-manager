@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:pak_download_manager/services/browser_sniffer_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
+import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 
 class _BrowserTabState {
   final int id;
@@ -114,11 +116,54 @@ class _BrowserTabViewState extends State<BrowserTabView> {
     });
   }
 
+  String? _lastHandledTorrent;
+  DateTime? _lastHandledTorrentAt;
+
+  void _handleTorrentOrMagnet(String url) {
+    final clean = url.trim();
+    if (clean.isEmpty) return;
+    final now = DateTime.now();
+    if (_lastHandledTorrent == clean &&
+        _lastHandledTorrentAt != null &&
+        now.difference(_lastHandledTorrentAt!) < const Duration(seconds: 2)) {
+      return;
+    }
+    _lastHandledTorrent = clean;
+    _lastHandledTorrentAt = now;
+    TorrentPickerDialog.show(
+      context,
+      controller: widget.controller,
+      source: clean,
+    );
+  }
+
+  String _guessRequestType(String url) {
+    final lower = url.toLowerCase();
+    if (lower.endsWith('.js') || lower.contains('.js?')) return 'script';
+    if (lower.endsWith('.css') || lower.contains('.css?')) return 'stylesheet';
+    if (lower.endsWith('.png') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.gif')) {
+      return 'image';
+    }
+    return 'other';
+  }
+
   void _navigateActive(String raw) {
     var target = raw.trim();
     if (target.isEmpty) return;
+    if (BrowserSnifferService.isTorrentOrMagnet(target)) {
+      _handleTorrentOrMagnet(target);
+      return;
+    }
     if (!target.startsWith('http://') && !target.startsWith('https://')) {
-      target = target.contains('.') && !target.contains(' ')
+      final looksLikeHost = !target.contains(' ') &&
+          (RegExp(r'^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(/.*)?$').hasMatch(target) ||
+              target.startsWith('localhost') ||
+              RegExp(r'^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$').hasMatch(target));
+      target = looksLikeHost
           ? 'https://$target'
           : 'https://www.google.com/search?q=${Uri.encodeComponent(target)}';
     }
@@ -281,6 +326,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
         ),
         const SizedBox(height: 18),
         TextField(
+          textInputAction: TextInputAction.search,
           onSubmitted: _navigateActive,
           decoration: InputDecoration(
             hintText: 'Search Google or enter website URL...',
@@ -400,6 +446,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
               Expanded(
                 child: TextField(
                   controller: _urlCtrl,
+                  textInputAction: TextInputAction.search,
                   decoration: InputDecoration(
                     hintText: 'Search or enter URL...',
                     isDense: true,
@@ -414,7 +461,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                   onSubmitted: _navigateActive,
                 ),
               ),
-              IconButton(
+              PopupMenuButton<String>(
                 tooltip: _adBlockEnabled
                     ? 'Ad-Blocker ON ($_blockedAdsCount blocked)'
                     : 'Ad-Blocker OFF',
@@ -423,8 +470,45 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                   size: 20,
                   color: _adBlockEnabled ? const Color(0xFF0E7C5B) : null,
                 ),
-                onPressed: () =>
-                    setState(() => _adBlockEnabled = !_adBlockEnabled),
+                onSelected: (choice) {
+                  final host = Uri.tryParse(tab.url)?.host.toLowerCase() ?? '';
+                  setState(() {
+                    if (choice == 'toggle_global') {
+                      _adBlockEnabled = !_adBlockEnabled;
+                    } else if (choice == 'toggle_site' && host.isNotEmpty) {
+                      if (BrowserSnifferService.allowedExceptions.contains(host)) {
+                        BrowserSnifferService.allowedExceptions.remove(host);
+                      } else {
+                        BrowserSnifferService.allowedExceptions.add(host);
+                      }
+                    }
+                  });
+                  tab.webCtrl?.reload();
+                },
+                itemBuilder: (_) {
+                  final host = Uri.tryParse(tab.url)?.host.toLowerCase() ?? '';
+                  final siteWhitelisted = host.isNotEmpty &&
+                      BrowserSnifferService.allowedExceptions.contains(host);
+                  return [
+                    PopupMenuItem(
+                      value: 'toggle_global',
+                      child: Text(
+                        _adBlockEnabled
+                            ? 'Disable Ad-Blocker ($_blockedAdsCount blocked)'
+                            : 'Enable Ad-Blocker',
+                      ),
+                    ),
+                    if (host.isNotEmpty)
+                      PopupMenuItem(
+                        value: 'toggle_site',
+                        child: Text(
+                          siteWhitelisted
+                              ? 'Enable Ad-Block on $host'
+                              : 'Allow Ads on $host',
+                        ),
+                      ),
+                  ];
+                },
               ),
               if (tab.url.isNotEmpty)
                 IconButton(
@@ -454,9 +538,23 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                       mediaPlaybackRequiresUserGesture: false,
                       useOnDownloadStart: true,
                       useShouldInterceptRequest: true,
+                      useShouldOverrideUrlLoading: true,
+                      supportMultipleWindows: true,
+                      javaScriptCanOpenWindowsAutomatically: false,
                     ),
                     onWebViewCreated: (ctrl) {
                       t.webCtrl = ctrl;
+                      ctrl.addJavaScriptHandler(
+                        handlerName: 'pakdmMagnet',
+                        callback: (args) {
+                          if (args.isNotEmpty) {
+                            final u = args.first?.toString() ?? '';
+                            if (BrowserSnifferService.isTorrentOrMagnet(u)) {
+                              _handleTorrentOrMagnet(u);
+                            }
+                          }
+                        },
+                      );
                       ctrl.addJavaScriptHandler(
                         handlerName: 'pakdmMedia',
                         callback: (args) {
@@ -473,7 +571,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                         },
                       );
                     },
-                    onLoadStart: (_, url) {
+                    onLoadStart: (ctrl, url) async {
                       setState(() {
                         t.loading = true;
                         t.detected.clear();
@@ -482,6 +580,26 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                           if (t == _activeTab) _urlCtrl.text = t.url;
                         }
                       });
+                      if (_adBlockEnabled && url != null) {
+                        final pageUrl = url.toString();
+                        final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
+                        if (host.isEmpty ||
+                            !BrowserSnifferService.allowedExceptions.contains(host)) {
+                          await ctrl.evaluateJavascript(
+                            source: BrowserSnifferService.antiPopunderJs,
+                          ).catchError((_) => null);
+                        }
+                      }
+                    },
+                    onLaunchingExternalUriScheme: (_, request) async {
+                      final u = request.uri.toString();
+                      if (BrowserSnifferService.isTorrentOrMagnet(u)) {
+                        _handleTorrentOrMagnet(u);
+                        return LaunchingExternalUriSchemeResponse(
+                          cancel: true,
+                        );
+                      }
+                      return null;
                     },
                     onUpdateVisitedHistory: (ctrl, url, androidIsReload) async {
                       final next = url?.toString() ?? '';
@@ -505,14 +623,73 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                     },
                     onLoadStop: (ctrl, url) async {
                       setState(() => t.loading = false);
+                      if (_adBlockEnabled && url != null) {
+                        final pageUrl = url.toString();
+                        final css = BrowserSnifferService.cosmeticCss(pageUrl);
+                        if (css.isNotEmpty) {
+                          await ctrl.injectCSSCode(source: css);
+                        }
+                        final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
+                        if (host.isEmpty ||
+                            !BrowserSnifferService.allowedExceptions.contains(host)) {
+                          await ctrl.evaluateJavascript(
+                            source: BrowserSnifferService.antiPopunderJs,
+                          );
+                        }
+                      }
                       await ctrl.evaluateJavascript(
                         source: BrowserSnifferService.snifferJs,
                       );
                     },
+                    onCreateWindow: (_, createWindowAction) async {
+                      final u = createWindowAction.request.url?.toString() ?? '';
+                      if (BrowserSnifferService.isTorrentOrMagnet(u)) {
+                        _handleTorrentOrMagnet(u);
+                        return false;
+                      }
+                      final pageHost = Uri.tryParse(t.url)?.host.toLowerCase() ?? '';
+                      final targetHost = Uri.tryParse(u)?.host.toLowerCase() ?? '';
+                      final siteWhitelisted = pageHost.isNotEmpty &&
+                          BrowserSnifferService.allowedExceptions.contains(pageHost);
+                      final isOAuthPopup = targetHost.contains('accounts.google.') ||
+                          targetHost.contains('login.microsoftonline.') ||
+                          targetHost.contains('appleid.apple.') ||
+                          u.contains('/oauth') ||
+                          u.contains('dialog/oauth') ||
+                          targetHost == 'github.com' && u.contains('/login');
+                      if (_adBlockEnabled && !siteWhitelisted && !isOAuthPopup) {
+                        final isThirdParty = targetHost.isNotEmpty &&
+                            pageHost.isNotEmpty &&
+                            targetHost != pageHost &&
+                            !targetHost.endsWith('.$pageHost');
+                        if (u.isEmpty ||
+                            isThirdParty ||
+                            BrowserSnifferService.shouldBlockUrl(
+                              u,
+                              sourceUrl: t.url,
+                              requestType: 'popup',
+                            )) {
+                          if (mounted) setState(() => _blockedAdsCount++);
+                          return false;
+                        }
+                      }
+                      if (u.isNotEmpty) {
+                        _navigateActive(u);
+                      }
+                      return false;
+                    },
                     shouldOverrideUrlLoading: (_, navAction) async {
                       final u = navAction.request.url?.toString() ?? '';
+                      if (BrowserSnifferService.isTorrentOrMagnet(u)) {
+                        _handleTorrentOrMagnet(u);
+                        return NavigationActionPolicy.CANCEL;
+                      }
                       if (_adBlockEnabled &&
-                          BrowserSnifferService.shouldBlockUrl(u)) {
+                          BrowserSnifferService.shouldBlockUrl(
+                            u,
+                            sourceUrl: t.url,
+                            requestType: 'document',
+                          )) {
                         setState(() => _blockedAdsCount++);
                         return NavigationActionPolicy.CANCEL;
                       }
@@ -521,10 +698,16 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                     shouldInterceptRequest: (_, req) async {
                       final u = req.url.toString();
                       if (_adBlockEnabled &&
-                          BrowserSnifferService.shouldBlockUrl(u)) {
+                          BrowserSnifferService.shouldBlockUrl(
+                            u,
+                            sourceUrl: t.url,
+                            requestType: _guessRequestType(u),
+                          )) {
                         if (mounted) setState(() => _blockedAdsCount++);
                         return WebResourceResponse(
                           contentType: 'text/plain',
+                          statusCode: 204,
+                          reasonPhrase: 'Blocked',
                           data: Uint8List(0),
                         );
                       }
@@ -538,10 +721,28 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                     },
                     onDownloadStarting: (_, req) async {
                       final u = req.url.toString();
+                      if (BrowserSnifferService.isTorrentOrMagnet(u)) {
+                        _handleTorrentOrMagnet(u);
+                        return DownloadStartResponse(
+                          handled: true,
+                          action: DownloadStartResponseAction.CANCEL,
+                        );
+                      }
+                      String? fname = req.suggestedFilename;
+                      if (fname != null &&
+                          fname.toLowerCase().contains('filename=')) {
+                        final m = RegExp(
+                          r'''filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?''',
+                          caseSensitive: false,
+                        ).firstMatch(fname);
+                        if (m != null) {
+                          fname = Uri.decodeComponent(m.group(1)!.trim());
+                        }
+                      }
                       final cookies = await _readCookiesForUrl(u);
                       widget.controller.addDownload(
                         url: u,
-                        filename: req.suggestedFilename,
+                        filename: fname,
                         referer: t.url,
                         cookies: cookies,
                         userAgent: req.userAgent,
@@ -550,46 +751,46 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                         ScaffoldMessenger.of(this.context).showSnackBar(
                           SnackBar(
                             content: Text(
-                              'Captured download: ${req.suggestedFilename ?? u}',
+                              'Captured download: ${fname ?? u}',
                             ),
                           ),
                         );
                       }
-                      return DownloadStartResponse(handled: true);
+                      return DownloadStartResponse(
+                        handled: true,
+                        action: DownloadStartResponseAction.CANCEL,
+                      );
                     },
                   ),
-                  Positioned(
-                    right: 16,
-                    bottom: 16,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        if (t.detected.isNotEmpty) ...[
-                          FloatingActionButton.extended(
-                            heroTag: 'pakdm_sniff_fab_${t.id}',
-                            onPressed: _showDetectedSheet,
-                            icon: const Icon(Icons.download_for_offline_rounded),
-                            label: Text('${t.detected.length} Media Found'),
-                          ),
-                          const SizedBox(height: 10),
-                        ],
-                        FloatingActionButton.extended(
-                          heroTag: 'pakdm_smart_extract_fab_${t.id}',
-                          onPressed: () {
-                            if (t.url.isEmpty) return;
+                  if (t.detected.isNotEmpty ||
+                      MediaService.isMediaSiteUrl(t.url))
+                    Positioned(
+                      right: 16,
+                      bottom: 16,
+                      child: FloatingActionButton(
+                        heroTag: 'pakdm_dl_fab_${t.id}',
+                        tooltip: t.detected.isNotEmpty
+                            ? '${t.detected.length} Media Detected'
+                            : 'Download Media',
+                        onPressed: () {
+                          if (t.detected.isNotEmpty &&
+                              !MediaService.isMediaSiteUrl(t.url)) {
+                            _showDetectedSheet();
+                          } else {
                             MediaDownloadDialog.show(
                               context,
                               controller: widget.controller,
                               initialUrl: t.url,
                             );
-                          },
-                          icon: const Icon(Icons.auto_awesome_rounded),
-                          label: const Text('Download Page Video'),
+                          }
+                        },
+                        child: Badge(
+                          isLabelVisible: t.detected.isNotEmpty,
+                          label: Text('${t.detected.length}'),
+                          child: const Icon(Icons.download_rounded),
                         ),
-                      ],
+                      ),
                     ),
-                  ),
                 ],
               );
             }).toList(),

@@ -58,8 +58,65 @@ class WelcomeSetupDialog extends StatefulWidget {
 class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
   String? _statusMsg;
 
-  Future<void> _openBrowserExtensions(String browserUrl, String label) async {
-    final extDir = WelcomeSetupDialog.resolveBundledExtensionDir();
+  Future<String?> _findWindowsBrowserExe(String exeName) async {
+    final pf = Platform.environment['ProgramFiles'] ?? r'C:\Program Files';
+    final pf86 =
+        Platform.environment['ProgramFiles(x86)'] ?? r'C:\Program Files (x86)';
+    final local = Platform.environment['LOCALAPPDATA'] ?? '';
+
+    final candidates = <String>[
+      if (exeName == 'chrome.exe') ...[
+        '$pf\\Google\\Chrome\\Application\\chrome.exe',
+        '$pf86\\Google\\Chrome\\Application\\chrome.exe',
+        if (local.isNotEmpty) '$local\\Google\\Chrome\\Application\\chrome.exe',
+      ] else if (exeName == 'msedge.exe') ...[
+        '$pf86\\Microsoft\\Edge\\Application\\msedge.exe',
+        '$pf\\Microsoft\\Edge\\Application\\msedge.exe',
+      ] else if (exeName == 'brave.exe') ...[
+        '$pf\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+        '$pf86\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+        if (local.isNotEmpty)
+          '$local\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+      ] else if (exeName == 'firefox.exe') ...[
+        '$pf\\Mozilla Firefox\\firefox.exe',
+        '$pf86\\Mozilla Firefox\\firefox.exe',
+      ],
+    ];
+    for (final p in candidates) {
+      if (File(p).existsSync()) return p;
+    }
+    for (final root in ['HKLM', 'HKCU']) {
+      try {
+        final res = await Process.run('reg', [
+          'query',
+          '$root\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$exeName',
+          '/ve',
+        ]);
+        if (res.exitCode == 0) {
+          final out = res.stdout.toString();
+          final m = RegExp(r'REG_SZ\s+(.+\.exe)', caseSensitive: false)
+              .firstMatch(out);
+          final found = m?.group(1)?.trim().replaceAll('"', '');
+          if (found != null && File(found).existsSync()) return found;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  Future<void> _openBrowserExtensions(
+    String exeName,
+    String browserUrl,
+    String label,
+  ) async {
+    var extDir = WelcomeSetupDialog.resolveBundledExtensionDir();
+    if (exeName == 'firefox.exe') {
+      final ffDir =
+          '${Directory.current.path}${Platform.pathSeparator}build${Platform.pathSeparator}pakdm-extension-firefox';
+      if (Directory(ffDir).existsSync()) {
+        extDir = ffDir;
+      }
+    }
     if (extDir != null) {
       await Clipboard.setData(ClipboardData(text: extDir));
       if (Platform.isWindows && Directory(extDir).existsSync()) {
@@ -68,15 +125,27 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
         );
       }
     }
+    var launched = false;
     if (Platform.isWindows) {
-      await Process.run('cmd', ['/c', 'start', browserUrl]).catchError(
-        (_) => ProcessResult(0, 1, '', ''),
-      );
+      final exePath = await _findWindowsBrowserExe(exeName);
+      if (exePath != null) {
+        final args = <String>[browserUrl];
+        if (extDir != null) {
+          final guideFile = File('$extDir${Platform.pathSeparator}guide.html');
+          if (guideFile.existsSync()) {
+            args.add(Uri.file(guideFile.path).toString());
+          }
+        }
+        await Process.start(exePath, args, mode: ProcessStartMode.detached)
+            .catchError((_) => throw StateError('launch failed'));
+        launched = true;
+      }
     }
     if (!mounted) return;
     setState(() {
-      _statusMsg =
-          'Opened $label & copied extension path. Enable Developer mode → Load unpacked → press Ctrl+V.';
+      _statusMsg = launched
+          ? 'Opened $label + Visual Guide & copied extension path. Follow the 3 steps (Ctrl+V → Select Folder).'
+          : '$label browser executable not found — copied extension folder path to clipboard.';
     });
   }
 
@@ -240,7 +309,8 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                   children: [
                     FilledButton.icon(
                       onPressed: () => _openBrowserExtensions(
-                        'chrome://extensions',
+                        'chrome.exe',
+                        'chrome://extensions/',
                         'Chrome Extensions',
                       ),
                       icon: const Icon(Icons.open_in_browser_rounded, size: 18),
@@ -248,7 +318,8 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                     ),
                     FilledButton.tonalIcon(
                       onPressed: () => _openBrowserExtensions(
-                        'edge://extensions',
+                        'msedge.exe',
+                        'edge://extensions/',
                         'Microsoft Edge Extensions',
                       ),
                       icon: const Icon(Icons.public_rounded, size: 18),
@@ -256,11 +327,22 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                     ),
                     OutlinedButton.icon(
                       onPressed: () => _openBrowserExtensions(
-                        'brave://extensions',
+                        'brave.exe',
+                        'brave://extensions/',
                         'Brave Extensions',
                       ),
                       icon: const Icon(Icons.shield_outlined, size: 18),
                       label: const Text('Brave'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => _openBrowserExtensions(
+                        'firefox.exe',
+                        'about:debugging#/runtime/this-firefox',
+                        'Firefox Add-ons',
+                      ),
+                      icon: const Icon(Icons.local_fire_department_outlined,
+                          size: 18),
+                      label: const Text('Firefox'),
                     ),
                     if (extDir != null)
                       OutlinedButton.icon(

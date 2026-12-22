@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
@@ -9,17 +10,20 @@ import 'package:pak_download_manager/services/download_controller.dart';
 class DownloadProgressDialog extends StatelessWidget {
   final DownloadController controller;
   final int uiId;
+  final bool fromShare;
 
   const DownloadProgressDialog({
     super.key,
     required this.controller,
     required this.uiId,
+    this.fromShare = false,
   });
 
   static Future<void> show(
     BuildContext context, {
     required DownloadController controller,
     required int uiId,
+    bool fromShare = false,
   }) {
     return showDialog<void>(
       context: context,
@@ -27,6 +31,7 @@ class DownloadProgressDialog extends StatelessWidget {
       builder: (_) => DownloadProgressDialog(
         controller: controller,
         uiId: uiId,
+        fromShare: fromShare,
       ),
     );
   }
@@ -138,7 +143,15 @@ class DownloadProgressDialog extends StatelessWidget {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(context).pop(),
+              onPressed: () {
+                final isDone = item.status == DownloadItemStatus.completed;
+                Navigator.of(context).pop();
+                if (fromShare && !isDone && Platform.isAndroid) {
+                  const MethodChannel('com.pakdm/share')
+                      .invokeMethod('moveTaskToBack')
+                      .catchError((_) {});
+                }
+              },
               child: Text(
                 item.status == DownloadItemStatus.completed
                     ? 'Close'

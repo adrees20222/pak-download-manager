@@ -1,4 +1,6 @@
 const toggle = document.getElementById("toggle");
+const adblockToggle = document.getElementById("adblockToggle");
+const siteWhitelistBtn = document.getElementById("siteWhitelistBtn");
 const grab = document.getElementById("grab");
 const scanBtn = document.getElementById("scan");
 const linksEl = document.getElementById("links");
@@ -102,8 +104,46 @@ function renderSniffedStreams(tab) {
 }
 
 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-  if (tabs[0]) renderSniffedStreams(tabs[0]);
+  const tab = tabs[0];
+  if (!tab) return;
+  renderSniffedStreams(tab);
+  let host = "";
+  try {
+    host = new URL(tab.url || "").hostname.toLowerCase();
+  } catch (_) {}
+  chrome.runtime.sendMessage({ action: "getAdblockState", host }, (res) => {
+    if (!res) return;
+    if (adblockToggle) adblockToggle.checked = Boolean(res.adblockEnabled);
+    if (siteWhitelistBtn && host) {
+      siteWhitelistBtn.style.display = "block";
+      siteWhitelistBtn.textContent = res.siteWhitelisted
+        ? `Enable Ad-Block on ${host}`
+        : `Allow Ads on ${host}`;
+      siteWhitelistBtn.onclick = () => {
+        chrome.runtime.sendMessage(
+          { action: "toggleAdblockSite", host },
+          (r) => {
+            if (r) {
+              siteWhitelistBtn.textContent = r.siteWhitelisted
+                ? `Enable Ad-Block on ${host}`
+                : `Allow Ads on ${host}`;
+              chrome.tabs.reload(tab.id);
+            }
+          }
+        );
+      };
+    }
+  });
 });
+
+if (adblockToggle) {
+  adblockToggle.addEventListener("change", () => {
+    chrome.runtime.sendMessage({
+      action: "toggleAdblockGlobal",
+      enabled: adblockToggle.checked
+    });
+  });
+}
 
 scanBtn.addEventListener("click", () => {
   linksEl.textContent = "Scanning page...";
@@ -114,11 +154,13 @@ scanBtn.addEventListener("click", () => {
       {
         target: { tabId: tab.id },
         func: () => {
-          const exts = /\.(mp4|mkv|webm|mp3|m4a|flac|m3u8|mpd|zip|rar|7z|pdf|apk|exe|msi|iso)(\?|$)/i;
+          const exts = /\.(mp4|mkv|webm|mp3|m4a|flac|m3u8|mpd|torrent|zip|rar|7z|pdf|apk|exe|msi|iso)(\?|$)/i;
           const found = new Set();
           document.querySelectorAll("a[href], video source[src], video[src], audio[src]").forEach((el) => {
             const u = el.href || el.src;
-            if (u && u.startsWith("http") && exts.test(u)) found.add(u);
+            if (u && (u.startsWith("magnet:") || (u.startsWith("http") && exts.test(u)))) {
+              found.add(u);
+            }
           });
           return Array.from(found).slice(0, 30);
         }

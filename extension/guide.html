@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>PakDM Browser Extension — Visual Setup Guide</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: #0d1512;
+      color: #eef5f1;
+      line-height: 1.5;
+      padding: 32px 20px;
+    }
+    .wrap { max-width: 920px; margin: 0 auto; }
+    .hero {
+      display: flex; align-items: center; gap: 16px;
+      background: #14221d; border: 1px solid #223b32; border-radius: 16px;
+      padding: 20px 24px; margin-bottom: 24px;
+    }
+    .hero img { width: 52px; height: 52px; border-radius: 12px; }
+    .hero h1 { margin: 0 0 4px; font-size: 22px; color: #6ee7b7; }
+    .hero p { margin: 0; color: #b7cbc2; font-size: 14px; }
+    .pill {
+      display: inline-block; margin-top: 8px; padding: 4px 10px;
+      background: #0e7c5b; color: #fff; border-radius: 99px; font-size: 12px; font-weight: 600;
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 18px; }
+    .card {
+      background: #14221d; border: 1px solid #223b32; border-radius: 14px; padding: 18px;
+    }
+    .step-num {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 28px; height: 28px; border-radius: 50%;
+      background: #0e7c5b; color: #fff; font-weight: 700; font-size: 14px; margin-right: 8px;
+    }
+    .card h2 { display: flex; align-items: center; margin: 0 0 10px; font-size: 16px; }
+    .card p { margin: 0 0 12px; font-size: 13.5px; color: #c7d8d0; }
+    kbd {
+      background: #1f332c; border: 1px solid #35584b; border-radius: 5px;
+      padding: 2px 7px; font-family: Consolas, monospace; font-size: 12.5px; color: #a7f3d0;
+    }
+    .diagram {
+      width: 100%; border-radius: 10px; background: #0b110f;
+      border: 1px solid #233b32; padding: 8px;
+    }
+    .note {
+      margin-top: 22px; background: #131f1b; border-left: 4px solid #0e7c5b;
+      padding: 14px 18px; border-radius: 8px; font-size: 13.5px; color: #cbd9d2;
+    }
+    .note strong { color: #6ee7b7; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <img src="icon128.png" alt="PakDM" />
+      <div>
+        <h1>PakDM Companion — 3-Step Browser Setup</h1>
+        <p>The <strong>Extensions</strong> tab is already open right next to this guide, and your extension folder path is copied to your clipboard.</p>
+        <span class="pill">Ready to Paste: Ctrl + V</span>
+      </div>
+    </div>
+
+    <div class="grid">
+      <!-- Step 1 -->
+      <div class="card">
+        <h2><span class="step-num">1</span>Enable Developer Mode</h2>
+        <p>Switch to the <strong>Extensions</strong> tab. Turn ON the <strong>Developer mode</strong> toggle (top-right in Chrome/Brave, left sidebar in Edge).</p>
+        <svg class="diagram" viewBox="0 0 320 130" xmlns="http://www.w3.org/2000/svg">
+          <rect width="320" height="130" rx="8" fill="#181c20"/>
+          <rect x="0" y="0" width="320" height="36" rx="8" fill="#232830"/>
+          <text x="14" y="23" fill="#e2e8f0" font-size="12" font-family="Segoe UI" font-weight="600">Extensions</text>
+          <text x="172" y="23" fill="#cbd5e1" font-size="11" font-family="Segoe UI">Developer mode</text>
+          <rect x="260" y="11" width="42" height="18" rx="9" fill="#0e7c5b"/>
+          <circle cx="293" cy="20" r="7" fill="#ffffff"/>
+          <path d="M210 78 C240 78, 276 62, 282 36" stroke="#fbbf24" stroke-width="3" fill="none" stroke-linecap="round"/>
+          <polygon points="282,30 275,41 289,41" fill="#fbbf24"/>
+          <rect x="96" y="76" width="122" height="24" rx="6" fill="#26332e" stroke="#fbbf24"/>
+          <text x="108" y="92" fill="#fde68a" font-size="11" font-family="Segoe UI" font-weight="600">Toggle ON here</text>
+        </svg>
+      </div>
+
+      <!-- Step 2 -->
+      <div class="card">
+        <h2><span class="step-num">2</span>Click "Load unpacked"</h2>
+        <p>Once Developer mode is ON, a toolbar appears at the top-left. Click <strong>Load unpacked</strong>.</p>
+        <svg class="diagram" viewBox="0 0 320 130" xmlns="http://www.w3.org/2000/svg">
+          <rect width="320" height="130" rx="8" fill="#181c20"/>
+          <rect x="0" y="0" width="320" height="42" rx="8" fill="#232830"/>
+          <rect x="12" y="9" width="94" height="24" rx="5" fill="#0e7c5b"/>
+          <text x="22" y="25" fill="#ffffff" font-size="11" font-family="Segoe UI" font-weight="600">Load unpacked</text>
+          <rect x="114" y="9" width="94" height="24" rx="5" fill="#2d333b"/>
+          <text x="124" y="25" fill="#94a3b8" font-size="11" font-family="Segoe UI">Pack extension</text>
+          <path d="M98 92 C72 86, 58 64, 58 42" stroke="#fbbf24" stroke-width="3" fill="none" stroke-linecap="round"/>
+          <polygon points="58,36 51,47 65,47" fill="#fbbf24"/>
+          <rect x="94" y="80" width="128" height="24" rx="6" fill="#26332e" stroke="#fbbf24"/>
+          <text x="106" y="96" fill="#fde68a" font-size="11" font-family="Segoe UI" font-weight="600">Click Load unpacked</text>
+        </svg>
+      </div>
+
+      <!-- Step 3 -->
+      <div class="card">
+        <h2><span class="step-num">3</span>Paste Path &amp; Select Folder</h2>
+        <p>In the folder picker dialog, press <kbd>Ctrl</kbd> + <kbd>V</kbd>, press <kbd>Enter</kbd>, and click <strong>Select Folder</strong>.</p>
+        <svg class="diagram" viewBox="0 0 320 130" xmlns="http://www.w3.org/2000/svg">
+          <rect width="320" height="130" rx="8" fill="#181c20"/>
+          <rect x="16" y="16" width="288" height="28" rx="5" fill="#232830" stroke="#3b4856"/>
+          <text x="26" y="34" fill="#a7f3d0" font-size="10.5" font-family="Consolas">...\Pak Download Manager\extension</text>
+          <rect x="196" y="86" width="108" height="26" rx="5" fill="#0e7c5b"/>
+          <text x="214" y="103" fill="#ffffff" font-size="11" font-family="Segoe UI" font-weight="600">Select Folder</text>
+          <text x="20" y="72" fill="#fde68a" font-size="11.5" font-family="Segoe UI" font-weight="600">1. Press Ctrl + V in Folder box</text>
+          <text x="20" y="94" fill="#6ee7b7" font-size="11.5" font-family="Segoe UI" font-weight="600">2. Click Select Folder</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="note">
+      <strong>Using Firefox?</strong> Open <code>about:debugging#/runtime/this-firefox</code> → click <strong>Load Temporary Add-on...</strong> → select <code>manifest.json</code> inside the <code>pakdm-extension-firefox</code> folder (or install the signed <code>.xpi</code> once published on Mozilla Add-ons).
+    </div>
+  </div>
+</body>
+</html>

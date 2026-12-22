@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Pak Download Manager Companion",
-  "version": "1.4.3",
-  "description": "Catch browser downloads, videos, playlists, and links with Pak Download Manager.",
+  "name": "PakDM — Pak Download Manager Companion",
+  "version": "1.5.0",
+  "description": "PakDM: Catch browser downloads, videos, playlists & torrents with built-in MV3 ad-blocking.",
   "icons": {
     "16": "icon16.png",
     "48": "icon48.png",
@@ -10,6 +10,7 @@
   },
   "permissions": [
     "downloads",
+    "declarativeNetRequest",
     "nativeMessaging",
     "contextMenus",
     "cookies",
@@ -19,6 +20,15 @@
     "webRequest",
     "tabs"
   ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "pakdm_adblock",
+        "enabled": true,
+        "path": "rules/easylist_dnr.json"
+      }
+    ]
+  },
   "host_permissions": [
     "<all_urls>"
   ],
@@ -27,7 +37,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Pak Download Manager",
+    "default_title": "PakDM",
     "default_icon": {
       "16": "icon16.png",
       "48": "icon48.png",
@@ -39,6 +49,11 @@
     "open_in_tab": false
   },
   "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["cosmetic.js"],
+      "run_at": "document_start"
+    },
     {
       "matches": ["<all_urls>"],
       "js": ["content.js"],

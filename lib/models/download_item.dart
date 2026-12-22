@@ -88,6 +88,9 @@ class DownloadItem {
   String? error;
   String? finalPath;
   bool isVaulted;
+  String? playlistId;
+  String? playlistTitle;
+  String? videoId;
   List<SegmentInfo> segments;
   final DateTime createdAt;
 
@@ -115,6 +118,9 @@ class DownloadItem {
     this.error,
     this.finalPath,
     this.isVaulted = false,
+    this.playlistId,
+    this.playlistTitle,
+    this.videoId,
     this.segments = const [],
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
@@ -170,6 +176,9 @@ class DownloadItem {
         'error': error,
         'finalPath': finalPath,
         'isVaulted': isVaulted,
+        'playlistId': playlistId,
+        'playlistTitle': playlistTitle,
+        'videoId': videoId,
         'createdAt': createdAt.toIso8601String(),
       };
 
@@ -210,6 +219,9 @@ class DownloadItem {
       error: json['error']?.toString(),
       finalPath: json['finalPath']?.toString(),
       isVaulted: json['isVaulted'] as bool? ?? false,
+      playlistId: json['playlistId']?.toString(),
+      playlistTitle: json['playlistTitle']?.toString(),
+      videoId: json['videoId']?.toString(),
       createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ??
           DateTime.now(),
     );

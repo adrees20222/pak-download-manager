@@ -4,7 +4,8 @@
 #![allow(unsafe_code)]
 
 use pak_core::{
-    download_file, download_torrent, extract_remote_zip_entry, list_remote_zip, safe_extract_zip,
+    adblock_engine, download_file, extract_remote_zip_entry, list_remote_zip, safe_extract_zip,
+    torrent::{download_torrent_with_options, inspect_torrent},
     verify_file_digests, ArchiveGuardLimits, DownloadConfig, DownloadIdentity, EngineDb,
     InterruptionReason, ProgressSnapshot, RemoteZipEntry, Segment, TorrentProgress,
 };
@@ -280,6 +281,32 @@ pub extern "C" fn pak_extract_remote_zip_entry(json_ptr: *const c_char) -> *mut 
 struct TorrentRequest {
     source: String,
     save_dir: String,
+    only_files: Option<Vec<usize>>,
+    seed_ratio_limit: Option<f64>,
+}
+
+/// Inspects a BitTorrent / Magnet source and returns JSON file list (`name`, `info_hash`, `files`).
+/// Caller must free with `pak_free_string`.
+#[no_mangle]
+pub extern "C" fn pak_inspect_torrent(json_ptr: *const c_char) -> *mut c_char {
+    let json = if json_ptr.is_null() {
+        "{\"ok\":false,\"error\":\"Null payload\"}".to_string()
+    } else {
+        let raw = unsafe { CStr::from_ptr(json_ptr) }.to_string_lossy();
+        match serde_json::from_str::<TorrentRequest>(&raw) {
+            Ok(req) => match host()
+                .rt
+                .block_on(inspect_torrent(req.source, PathBuf::from(req.save_dir)))
+            {
+                Ok(info) => serde_json::json!({ "ok": true, "info": info }).to_string(),
+                Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+            },
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
 }
 
 /// Starts a BitTorrent / Magnet download. Returns assigned job `id` (> 0).
@@ -314,7 +341,15 @@ pub extern "C" fn pak_start_torrent(json_ptr: *const c_char) -> u64 {
             }
         });
 
-        let res = download_torrent(req.source, PathBuf::from(req.save_dir), cancel, Some(tx)).await;
+        let res = download_torrent_with_options(
+            req.source,
+            PathBuf::from(req.save_dir),
+            req.only_files,
+            req.seed_ratio_limit.unwrap_or(0.0),
+            cancel,
+            Some(tx),
+        )
+        .await;
         let _ = forwarder.await;
 
         if let Ok(mut jobs) = host().jobs.lock() {
@@ -450,5 +485,44 @@ pub extern "C" fn pak_safe_extract_zip(
     };
     CString::new(json)
         .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
+}
+
+/// Evaluates whether a network request should be blocked by the native `adblock-rust` engine.
+#[no_mangle]
+pub extern "C" fn pak_adblock_should_block(
+    url_ptr: *const c_char,
+    source_url_ptr: *const c_char,
+    req_type_ptr: *const c_char,
+) -> bool {
+    if url_ptr.is_null() {
+        return false;
+    }
+    let url = unsafe { CStr::from_ptr(url_ptr) }.to_string_lossy();
+    let source_url = if source_url_ptr.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        unsafe { CStr::from_ptr(source_url_ptr) }.to_string_lossy()
+    };
+    let req_type = if req_type_ptr.is_null() {
+        std::borrow::Cow::Borrowed("other")
+    } else {
+        unsafe { CStr::from_ptr(req_type_ptr) }.to_string_lossy()
+    };
+    adblock_engine::should_block(url.as_ref(), source_url.as_ref(), req_type.as_ref())
+}
+
+/// Returns cosmetic CSS hiding rules (`display: none !important`) for the given page URL.
+/// Caller must free with `pak_free_string`.
+#[no_mangle]
+pub extern "C" fn pak_adblock_cosmetic_css(url_ptr: *const c_char) -> *mut c_char {
+    let css = if url_ptr.is_null() {
+        String::new()
+    } else {
+        let url = unsafe { CStr::from_ptr(url_ptr) }.to_string_lossy();
+        adblock_engine::cosmetic_css(url.as_ref())
+    };
+    CString::new(css)
+        .unwrap_or_else(|_| CString::new("").unwrap())
         .into_raw()
 }

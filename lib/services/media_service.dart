@@ -58,20 +58,90 @@ class MediaFormatOption {
   }
 }
 
+enum PlaylistItemAvailability {
+  available('Available'),
+  privateVideo('Private'),
+  deleted('Deleted'),
+  regionRestricted('Region Restricted'),
+  loginRequired('Login Required'),
+  ageRestricted('Age Restricted'),
+  unavailable('Unavailable'),
+  unknown('Unknown');
+
+  final String label;
+  const PlaylistItemAvailability(this.label);
+
+  bool get isConfirmedBlocked =>
+      this == privateVideo ||
+      this == deleted ||
+      this == regionRestricted ||
+      this == unavailable;
+}
+
 class PlaylistEntry {
+  final int index;
+  final String videoId;
   final String title;
   final String url;
-  const PlaylistEntry({required this.title, required this.url});
+  final int? durationSeconds;
+  final String? thumbnailUrl;
+  final PlaylistItemAvailability availability;
+  final int? exactBytes;
+
+  const PlaylistEntry({
+    this.index = 0,
+    this.videoId = '',
+    required this.title,
+    required this.url,
+    this.durationSeconds,
+    this.thumbnailUrl,
+    this.availability = PlaylistItemAvailability.unknown,
+    this.exactBytes,
+  });
+
+  String get durationLabel {
+    final s = durationSeconds;
+    if (s == null || s <= 0) return '--:--';
+    final m = s ~/ 60;
+    final rem = s % 60;
+    if (m >= 60) {
+      final h = m ~/ 60;
+      final mm = (m % 60).toString().padLeft(2, '0');
+      return '$h:$mm:${rem.toString().padLeft(2, '0')}';
+    }
+    return '$m:${rem.toString().padLeft(2, '0')}';
+  }
+
+  /// Returns exact bytes if provided by metadata, else an approximate estimate
+  /// from `durationSeconds * assumedCombinedBitrate / 8`.
+  int? estimateBytes(MediaQuality q) {
+    if (exactBytes != null && exactBytes! > 0) return exactBytes;
+    final secs = durationSeconds;
+    if (secs == null || secs <= 0) return null;
+    final kbps = switch (q) {
+      MediaQuality.p1080 => 3500,
+      MediaQuality.p720 => 1800,
+      MediaQuality.p480 => 900,
+      MediaQuality.p360 => 500,
+      MediaQuality.audioMp3 || MediaQuality.audioM4a => 128,
+      _ => 1800,
+    };
+    return (secs * kbps * 1000) ~/ 8;
+  }
 }
 
 class MediaInspectionResult {
   final String title;
+  final String? channelName;
+  final String? playlistId;
   final bool isPlaylist;
   final List<MediaFormatOption> formats;
   final List<PlaylistEntry> playlistEntries;
 
   const MediaInspectionResult({
     required this.title,
+    this.channelName,
+    this.playlistId,
     this.isPlaylist = false,
     this.formats = const [],
     this.playlistEntries = const [],
@@ -251,6 +321,7 @@ class MediaService {
         '-J',
         '--ignore-config',
         '--no-warnings',
+        '--ignore-errors',
         '--flat-playlist',
       ];
       final targetUri = Uri.tryParse(url);
@@ -295,20 +366,56 @@ class MediaService {
     final title = (json['title'] ?? 'video').toString();
     if (json['_type'] == 'playlist' && json['entries'] is List) {
       final entries = <PlaylistEntry>[];
-      for (final e in (json['entries'] as List).take(50)) {
+      var idx = 1;
+      for (final e in (json['entries'] as List).take(500)) {
         if (e is Map<String, dynamic>) {
-          final eUrl = (e['webpage_url'] ?? e['url'] ?? '').toString();
-          if (eUrl.startsWith('http')) {
-            entries.add(PlaylistEntry(
-              title: (e['title'] ?? 'video').toString(),
-              url: eUrl,
-            ));
+          final eTitle = (e['title'] ?? 'Video $idx').toString();
+          final rawId = (e['id'] ?? '').toString();
+          final eUrl = (e['webpage_url'] ??
+                  e['url'] ??
+                  (rawId.isNotEmpty
+                      ? 'https://www.youtube.com/watch?v=$rawId'
+                      : ''))
+              .toString();
+          final availRaw = (e['availability'] ?? '').toString().toLowerCase();
+          final lowerTitle = eTitle.toLowerCase();
+          PlaylistItemAvailability avail = PlaylistItemAvailability.available;
+          if (lowerTitle == '[private video]' || availRaw == 'private') {
+            avail = PlaylistItemAvailability.privateVideo;
+          } else if (lowerTitle == '[deleted video]') {
+            avail = PlaylistItemAvailability.deleted;
+          } else if (availRaw == 'needs_auth' || availRaw == 'subscriber_only') {
+            avail = PlaylistItemAvailability.loginRequired;
+          } else if (availRaw == 'premium_only') {
+            avail = PlaylistItemAvailability.unavailable;
+          } else if (!eUrl.startsWith('http')) {
+            avail = PlaylistItemAvailability.unavailable;
           }
+          final dur = (e['duration'] as num?)?.round();
+          final exact = (e['filesize_approx'] as num?)?.toInt() ??
+              (e['filesize'] as num?)?.toInt();
+          String? thumb;
+          if (e['thumbnails'] is List && (e['thumbnails'] as List).isNotEmpty) {
+            final last = (e['thumbnails'] as List).last;
+            if (last is Map) thumb = last['url']?.toString();
+          }
+          entries.add(PlaylistEntry(
+            index: idx++,
+            videoId: rawId,
+            title: eTitle,
+            url: eUrl.startsWith('http') ? eUrl : '',
+            durationSeconds: dur,
+            thumbnailUrl: thumb,
+            availability: avail,
+            exactBytes: exact,
+          ));
         }
       }
       if (entries.isNotEmpty) {
         return MediaInspectionResult(
           title: title,
+          channelName: (json['uploader'] ?? json['channel'])?.toString(),
+          playlistId: json['id']?.toString(),
           isPlaylist: true,
           playlistEntries: entries,
         );
@@ -522,13 +629,36 @@ class MediaService {
 
       if (isPlaylist) {
         final playlist = await yt.playlists.get(url);
-        final videos = await yt.playlists.getVideos(url).take(50).toList();
+        final videos = await yt.playlists.getVideos(url).take(250).toList();
+        var idx = 1;
+        var entries = videos.map((v) {
+          final lowerT = v.title.toLowerCase();
+          final avail = lowerT == '[private video]'
+              ? PlaylistItemAvailability.privateVideo
+              : lowerT == '[deleted video]'
+                  ? PlaylistItemAvailability.deleted
+                  : PlaylistItemAvailability.available;
+          return PlaylistEntry(
+            index: idx++,
+            videoId: v.id.value,
+            title: v.title,
+            url: v.url,
+            durationSeconds: v.duration?.inSeconds,
+            thumbnailUrl: v.thumbnails.mediumResUrl,
+            availability: avail,
+          );
+        }).toList();
+
+        if (entries.isEmpty) {
+          entries = await _fetchYouTubePlaylistEntriesViaHtml(playlist.id.value);
+        }
+
         return MediaInspectionResult(
           title: playlist.title,
+          channelName: playlist.author,
+          playlistId: playlist.id.value,
           isPlaylist: true,
-          playlistEntries: videos
-              .map((v) => PlaylistEntry(title: v.title, url: v.url))
-              .toList(),
+          playlistEntries: entries,
         );
       }
 
@@ -1811,6 +1941,161 @@ class MediaService {
     return dir;
   }
 
+  static Future<List<PlaylistEntry>> _fetchYouTubePlaylistEntriesViaHtml(
+    String playlistId,
+  ) async {
+    try {
+      final res = await http.get(
+        Uri.parse('https://www.youtube.com/playlist?list=$playlistId'),
+        headers: const {
+          'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+      ).timeout(const Duration(seconds: 15));
+      if (res.statusCode != 200) return const [];
+
+      final marker = RegExp(r'var ytInitialData\s*=\s*(\{.+?\});\s*</script>',
+          dotAll: true);
+      final match = marker.firstMatch(res.body);
+      if (match == null) return const [];
+
+      final root = jsonDecode(match.group(1)!);
+      final entries = <PlaylistEntry>[];
+      final seen = <String>{};
+
+      int? parseDurationText(String raw) {
+        final parts = raw.trim().split(':').map(int.tryParse).toList();
+        if (parts.any((e) => e == null)) return null;
+        if (parts.length == 2) return parts[0]! * 60 + parts[1]!;
+        if (parts.length == 3) {
+          return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
+        }
+        return null;
+      }
+
+      void addEntry({
+        required String vid,
+        required String title,
+        int? lenSec,
+        bool? isPlayable,
+      }) {
+        if (vid.isEmpty || !seen.add(vid)) return;
+        final lowerT = title.toLowerCase();
+        final avail = lowerT == '[private video]'
+            ? PlaylistItemAvailability.privateVideo
+            : lowerT == '[deleted video]'
+                ? PlaylistItemAvailability.deleted
+                : (isPlayable == false)
+                    ? PlaylistItemAvailability.unavailable
+                    : PlaylistItemAvailability.available;
+        entries.add(PlaylistEntry(
+          index: entries.length + 1,
+          videoId: vid,
+          title: title,
+          url: 'https://www.youtube.com/watch?v=$vid',
+          durationSeconds: lenSec,
+          thumbnailUrl: 'https://i.ytimg.com/vi/$vid/mqdefault.jpg',
+          availability: avail,
+        ));
+      }
+
+      void walk(dynamic node) {
+        if (entries.length >= 250) return;
+        if (node is Map) {
+          final renderer = node['playlistVideoRenderer'];
+          if (renderer is Map) {
+            final vid = (renderer['videoId'] ?? '').toString().trim();
+            String title = 'Video $vid';
+            final titleObj = renderer['title'];
+            if (titleObj is Map) {
+              final runs = titleObj['runs'];
+              if (runs is List && runs.isNotEmpty && runs.first is Map) {
+                title = (runs.first['text'] ?? title).toString();
+              } else if (titleObj['simpleText'] != null) {
+                title = titleObj['simpleText'].toString();
+              }
+            }
+            final lenSec =
+                int.tryParse((renderer['lengthSeconds'] ?? '').toString());
+            addEntry(
+              vid: vid,
+              title: title,
+              lenSec: lenSec,
+              isPlayable: renderer['isPlayable'] as bool?,
+            );
+          }
+
+          final lockup = node['lockupViewModel'];
+          if (lockup is Map &&
+              lockup['contentType'] == 'LOCKUP_CONTENT_TYPE_VIDEO') {
+            final vid = (lockup['contentId'] ?? '').toString().trim();
+            String title = '';
+            final meta = lockup['metadata'];
+            if (meta is Map) {
+              final lm = meta['lockupMetadataViewModel'];
+              if (lm is Map && lm['title'] is Map) {
+                title = (lm['title']['content'] ?? '').toString().trim();
+              }
+            }
+            if (title.isEmpty) {
+              final rc = lockup['rendererContext'];
+              if (rc is Map && rc['accessibilityContext'] is Map) {
+                title = (rc['accessibilityContext']['label'] ?? '')
+                    .toString()
+                    .trim();
+              }
+            }
+            if (title.isEmpty) title = 'Video $vid';
+
+            int? lenSec;
+            final ci = lockup['contentImage'];
+            if (ci is Map && ci['thumbnailViewModel'] is Map) {
+              final overlays = ci['thumbnailViewModel']['overlays'];
+              if (overlays is List) {
+                for (final ov in overlays) {
+                  if (ov is Map &&
+                      ov['thumbnailOverlayBadgeViewModel'] is Map) {
+                    final badges = ov['thumbnailOverlayBadgeViewModel']
+                        ['thumbnailBadges'];
+                    if (badges is List) {
+                      for (final b in badges) {
+                        if (b is Map && b['thumbnailBadgeViewModel'] is Map) {
+                          final txt =
+                              (b['thumbnailBadgeViewModel']['text'] ?? '')
+                                  .toString();
+                          final parsed = parseDurationText(txt);
+                          if (parsed != null) {
+                            lenSec = parsed;
+                            break;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            addEntry(vid: vid, title: title, lenSec: lenSec);
+          }
+
+          for (final v in node.values) {
+            walk(v);
+          }
+        } else if (node is List) {
+          for (final v in node) {
+            walk(v);
+          }
+        }
+      }
+
+      walk(root);
+      return entries;
+    } catch (_) {
+      return const [];
+    }
+  }
+
   static Future<MediaToolStatus> detectTools() async {
     final tools = await toolsDir();
     final ytName = Platform.isWindows ? 'yt-dlp.exe' : 'yt-dlp';
@@ -1820,6 +2105,19 @@ class MediaService {
       ytDlpPath: await _findBinary(ytName, tools),
       ffmpegPath: await _findBinary(ffName, tools),
     );
+  }
+
+  static Future<String?> detectJsRuntimeArg() async {
+    final tools = await toolsDir();
+    final deno = await _findBinary(Platform.isWindows ? 'deno.exe' : 'deno', tools);
+    if (deno != null) return 'deno:$deno';
+    final node = await _findBinary(Platform.isWindows ? 'node.exe' : 'node', tools);
+    if (node != null) return 'node:$node';
+    if (Platform.isWindows) {
+      const winNode = r'C:\Program Files\nodejs\node.exe';
+      if (await File(winNode).exists()) return 'node:$winNode';
+    }
+    return null;
   }
 
   static Future<String?> _findBinary(String name, Directory tools) async {

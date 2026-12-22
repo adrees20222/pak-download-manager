@@ -25,6 +25,9 @@ typedef _ZipExtractDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _TorrentStartNative = Uint64 Function(Pointer<Utf8>);
 typedef _TorrentStartDart = int Function(Pointer<Utf8>);
 
+typedef _TorrentInspectNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _TorrentInspectDart = Pointer<Utf8> Function(Pointer<Utf8>);
+
 typedef _InitDbNative = Bool Function(Pointer<Utf8>, Pointer<Utf8>);
 typedef _InitDbDart = bool Function(Pointer<Utf8>, Pointer<Utf8>);
 
@@ -40,8 +43,17 @@ typedef _VerifyFileDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
 typedef _SafeExtractZipNative = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
 typedef _SafeExtractZipDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
 
+typedef _AdblockShouldBlockNative = Bool Function(
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _AdblockShouldBlockDart = bool Function(
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+
+typedef _AdblockCosmeticCssNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _AdblockCosmeticCssDart = Pointer<Utf8> Function(Pointer<Utf8>);
+
 /// Thin Dart FFI wrapper around `pak_ffi` (`rust/pak-ffi`).
 class PakEngineFfi {
+  static final PakEngineFfi shared = PakEngineFfi();
   DynamicLibrary? _lib;
   _StartDart? _start;
   _CancelDart? _cancel;
@@ -50,11 +62,14 @@ class PakEngineFfi {
   _ZipListDart? _zipList;
   _ZipExtractDart? _zipExtract;
   _TorrentStartDart? _torrentStart;
+  _TorrentInspectDart? _torrentInspect;
   _InitDbDart? _initDb;
   _ListTasksDart? _listTasks;
   _GetDiagDart? _getDiag;
   _VerifyFileDart? _verifyFile;
   _SafeExtractZipDart? _safeExtractZip;
+  _AdblockShouldBlockDart? _adblockShouldBlock;
+  _AdblockCosmeticCssDart? _adblockCosmeticCss;
 
   bool get isAvailable => _lib != null;
 
@@ -91,6 +106,11 @@ class PakEngineFfi {
             'pak_extract_remote_zip_entry');
         _torrentStart = lib.lookupFunction<_TorrentStartNative, _TorrentStartDart>(
             'pak_start_torrent');
+        try {
+          _torrentInspect =
+              lib.lookupFunction<_TorrentInspectNative, _TorrentInspectDart>(
+                  'pak_inspect_torrent');
+        } catch (_) {}
         _initDb = lib.lookupFunction<_InitDbNative, _InitDbDart>('pak_init_db');
         _listTasks =
             lib.lookupFunction<_ListTasksNative, _ListTasksDart>('pak_list_tasks');
@@ -101,6 +121,12 @@ class PakEngineFfi {
         _safeExtractZip =
             lib.lookupFunction<_SafeExtractZipNative, _SafeExtractZipDart>(
                 'pak_safe_extract_zip');
+        try {
+          _adblockShouldBlock = lib.lookupFunction<_AdblockShouldBlockNative,
+              _AdblockShouldBlockDart>('pak_adblock_should_block');
+          _adblockCosmeticCss = lib.lookupFunction<_AdblockCosmeticCssNative,
+              _AdblockCosmeticCssDart>('pak_adblock_cosmetic_css');
+        } catch (_) {}
         _lib = lib;
         return;
       } catch (_) {
@@ -213,9 +239,40 @@ class PakEngineFfi {
     }
   }
 
-  int startTorrent({required String source, required String saveDir}) {
-    if (_torrentStart == null) return 0;
+  Map<String, dynamic> inspectTorrent({
+    required String source,
+    required String saveDir,
+  }) {
+    if (_torrentInspect == null || _free == null) {
+      return {'ok': false, 'error': 'Native torrent inspector not loaded.'};
+    }
     final ptr = jsonEncode({'source': source, 'save_dir': saveDir}).toNativeUtf8();
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _torrentInspect!(ptr);
+      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      malloc.free(ptr);
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  int startTorrent({
+    required String source,
+    required String saveDir,
+    List<int>? onlyFiles,
+    double seedRatioLimit = 0.0,
+  }) {
+    if (_torrentStart == null) return 0;
+    final payload = <String, dynamic>{
+      'source': source,
+      'save_dir': saveDir,
+      'seed_ratio_limit': seedRatioLimit,
+      'only_files': ?onlyFiles,
+    };
+    final ptr = jsonEncode(payload).toNativeUtf8();
     try {
       return _torrentStart!(ptr);
     } finally {
@@ -301,6 +358,41 @@ class PakEngineFfi {
     } finally {
       malloc.free(zPtr);
       malloc.free(dPtr);
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  bool adblockShouldBlock(
+    String url, {
+    String sourceUrl = '',
+    String requestType = 'other',
+  }) {
+    if (_adblockShouldBlock == null) return false;
+    final uPtr = url.toNativeUtf8();
+    final sPtr = sourceUrl.toNativeUtf8();
+    final tPtr = requestType.toNativeUtf8();
+    try {
+      return _adblockShouldBlock!(uPtr, sPtr, tPtr);
+    } catch (_) {
+      return false;
+    } finally {
+      malloc.free(uPtr);
+      malloc.free(sPtr);
+      malloc.free(tPtr);
+    }
+  }
+
+  String adblockCosmeticCss(String url) {
+    if (_adblockCosmeticCss == null || _free == null) return '';
+    final uPtr = url.toNativeUtf8();
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _adblockCosmeticCss!(uPtr);
+      return outPtr.toDartString();
+    } catch (_) {
+      return '';
+    } finally {
+      malloc.free(uPtr);
       if (outPtr != null && outPtr != nullptr) _free!(outPtr);
     }
   }

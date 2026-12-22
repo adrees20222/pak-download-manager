@@ -131,15 +131,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _sidebarCompact = false;
   int _mobileTabIndex = 0; // 0 = Home, 1 = Browser, 2 = Settings
   bool _showMobileDownloads = false;
+  bool _shareOverlayMode = false;
   String _appVersion = '1.4.3';
   String? _browserUrl;
   final TextEditingController _homeQuickUrlCtrl = TextEditingController();
+  final FocusNode _desktopSearchFocus = FocusNode();
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _initControllerAndWelcome();
+    if (Platform.isWindows) {
+      _windowChannel.setMethodCallHandler((call) async {
+        if (call.method == 'trayPauseAll') {
+          _controller.stopAll();
+        } else if (call.method == 'trayResumeAll') {
+          _controller.startAll();
+        }
+      });
+    }
     PackageInfo.fromPlatform().then((info) {
       if (mounted) {
         setState(() => _appVersion = info.version);
@@ -377,14 +388,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _handleSharedUrl(String text) {
-    final match = RegExp(r'https?://\S+').firstMatch(text);
+    final match = RegExp(r'(?:https?://\S+|magnet:\?[^\s]+)').firstMatch(text);
     final url = match?.group(0);
     if (url == null || !mounted) return;
-    MediaDownloadDialog.show(
-      context,
-      controller: _controller,
-      initialUrl: url,
-    );
+    setState(() => _shareOverlayMode = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      MediaDownloadDialog.show(
+        context,
+        controller: _controller,
+        initialUrl: url,
+        fromShare: true,
+        onFlowFinished: () {
+          if (mounted) {
+            setState(() => _shareOverlayMode = false);
+          }
+        },
+      );
+    });
   }
 
   Future<void> _handleBrowserCapture(Map<String, dynamic> payload) async {
@@ -737,6 +758,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
 
         final isWide = MediaQuery.of(context).size.width >= 760;
+        if (_shareOverlayMode && !isWide) {
+          return const Scaffold(
+            backgroundColor: Colors.black87,
+            body: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircularProgressIndicator(),
+                  SizedBox(height: 12),
+                  Text('PakDM — Preparing download...'),
+                ],
+              ),
+            ),
+          );
+        }
         final items = _controller.items;
         final limitLabel = _controller.globalSpeedLimitKbps == 0
             ? 'Speed: Max'
@@ -764,7 +800,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           }
         }
 
-        return Scaffold(
+        return CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.keyN, control: true): () =>
+                AddDownloadDialog.show(context, _controller),
+            const SingleActivator(LogicalKeyboardKey.keyF, control: true): () =>
+                _desktopSearchFocus.requestFocus(),
+          },
+          child: Scaffold(
           drawer: isWide
               ? null
               : Drawer(
@@ -844,25 +887,48 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       )
                     : null,
             title: Text(isWide
-                ? 'Pak Download Manager'
+                ? 'PakDM — Pak Download Manager'
                 : (_mobileTabIndex == 0 && _showMobileDownloads)
                     ? 'Downloads'
                     : const ['Home', 'Browser', 'Settings'][_mobileTabIndex]),
             actions: [
-              if (isWide)
+              if (isWide) ...[
+                Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: FilledButton.tonalIcon(
+                    onPressed: () => setState(() {
+                      _mobileTabIndex = 0;
+                      _showMobileDownloads = false;
+                    }),
+                    icon: const Icon(Icons.home_rounded, size: 18),
+                    label: const Text('Home'),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: FilledButton.tonalIcon(
+                    onPressed: () => setState(() {
+                      _mobileTabIndex = 0;
+                      _showMobileDownloads = true;
+                    }),
+                    icon: Badge(
+                      isLabelVisible: _controller.activeCount > 0,
+                      label: Text('${_controller.activeCount}'),
+                      child: const Icon(Icons.download_rounded, size: 18),
+                    ),
+                    label: Text('Downloads (${_controller.items.length})'),
+                  ),
+                ),
                 Padding(
                   padding: const EdgeInsets.only(right: 4),
                   child: FilledButton.tonalIcon(
                     onPressed: () => setState(
                         () => _mobileTabIndex = _mobileTabIndex == 1 ? 0 : 1),
-                    icon: Icon(
-                        _mobileTabIndex == 1
-                            ? Icons.download_rounded
-                            : Icons.public_rounded,
-                        size: 18),
-                    label: Text(_mobileTabIndex == 1 ? 'Downloads' : 'Browser'),
+                    icon: const Icon(Icons.public_rounded, size: 18),
+                    label: const Text('Browser'),
                   ),
                 ),
+              ],
               if (_controller.totalSpeedBps > 0)
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -959,7 +1025,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 AppSidebar(
                   compact: _sidebarCompact,
                   selectedCategory: _controller.selectedCategory,
-                  onSelectCategory: _controller.setCategory,
+                  onSelectCategory: (cat) {
+                    _controller.setCategory(cat);
+                    setState(() {
+                      _mobileTabIndex = 0;
+                      _showMobileDownloads = true;
+                    });
+                  },
                   categoryCounts: categoryCounts,
                   proMode: _controller.proMode,
                   vaultUnlocked: _controller.vaultUnlocked,
@@ -992,10 +1064,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   children: [
                     Column(
                       children: [
-                        if (!isWide && !_showMobileDownloads)
+                        if (!_showMobileDownloads)
                           Expanded(
                             child: Center(
-                              child: SingleChildScrollView(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 560),
+                                child: SingleChildScrollView(
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 20, vertical: 24),
                                 child: Column(
@@ -1146,7 +1220,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 ),
                               ),
                             ),
-                          )
+                          ),
+                        )
                         else ...[
                     // Action Toolbar
                     SingleChildScrollView(
@@ -1215,6 +1290,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         children: [
                           Expanded(
                             child: TextField(
+                              focusNode: _desktopSearchFocus,
                               onChanged: _controller.setSearchQuery,
                               decoration: InputDecoration(
                                 hintText: 'Filter downloads...',
@@ -1274,7 +1350,41 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               onAdd: () =>
                                   AddDownloadDialog.show(context, _controller),
                             )
-                          : ListView.builder(
+                          : isWide
+                              ? _DesktopDownloadTable(
+                                  items: items,
+                                  proMode: _controller.proMode,
+                                  onPause: _controller.pauseOrCancel,
+                                  onResume: (item) {
+                                    final mediaPage = item.sourcePageUrl ??
+                                        ((item.referer != null &&
+                                                MediaService.isMediaSiteUrl(
+                                                    item.referer!))
+                                            ? item.referer
+                                            : (MediaService.isMediaSiteUrl(
+                                                    item.url)
+                                                ? item.url
+                                                : null));
+                                    if (item.status ==
+                                            DownloadItemStatus.failed &&
+                                        mediaPage != null &&
+                                        mediaPage.isNotEmpty) {
+                                      MediaDownloadDialog.show(
+                                        context,
+                                        controller: _controller,
+                                        initialUrl: mediaPage,
+                                        replaceItem: item,
+                                      );
+                                    } else {
+                                      _controller.resumeOrRetry(item);
+                                    }
+                                  },
+                                  onOpen: _openItem,
+                                  onOpenFolder: _openContainingFolder,
+                                  onToggleVault: _toggleItemVault,
+                                  onDelete: _controller.removeItem,
+                                )
+                              : ListView.builder(
                               padding: const EdgeInsets.fromLTRB(16, 8, 16, 88),
                               itemCount: items.length,
                               itemBuilder: (_, idx) => _DownloadCard(
@@ -1512,6 +1622,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     ),
                   ],
                 ),
+          ),
         );
       },
     );
@@ -1751,6 +1862,313 @@ class _StatusBadge extends StatelessWidget {
         label,
         style: TextStyle(fontSize: 12, color: color, fontWeight: FontWeight.w600),
       ),
+    );
+  }
+}
+
+class _DesktopDownloadTable extends StatelessWidget {
+  final List<DownloadItem> items;
+  final bool proMode;
+  final ValueChanged<DownloadItem> onPause;
+  final ValueChanged<DownloadItem> onResume;
+  final ValueChanged<DownloadItem> onOpen;
+  final ValueChanged<DownloadItem> onOpenFolder;
+  final ValueChanged<DownloadItem> onToggleVault;
+  final ValueChanged<DownloadItem> onDelete;
+
+  const _DesktopDownloadTable({
+    required this.items,
+    required this.proMode,
+    required this.onPause,
+    required this.onResume,
+    required this.onOpen,
+    required this.onOpenFolder,
+    required this.onToggleVault,
+    required this.onDelete,
+  });
+
+  String _formatEta(DownloadItem item) {
+    if (item.status != DownloadItemStatus.running ||
+        item.speedBps <= 0 ||
+        item.totalBytes == null ||
+        item.totalBytes! <= item.downloadedBytes) {
+      return '--';
+    }
+    final secs =
+        ((item.totalBytes! - item.downloadedBytes) / item.speedBps).round();
+    if (secs < 60) return '${secs}s';
+    final mins = secs ~/ 60;
+    final rem = secs % 60;
+    if (mins < 60) return '${mins}m ${rem}s';
+    return '${mins ~/ 60}h ${mins % 60}m';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final w = constraints.maxWidth;
+        final showSize = w >= 660;
+        final showSpeed = w >= 780;
+        final showEta = w >= 900;
+
+        return Column(
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+                border: Border(
+                  bottom: BorderSide(color: Theme.of(context).dividerColor),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Expanded(
+                    flex: 4,
+                    child: Text(
+                      'File Name',
+                      style:
+                          TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+                    ),
+                  ),
+                  if (showSize)
+                    const SizedBox(
+                      width: 110,
+                      child: Text(
+                        'Size',
+                        style: TextStyle(
+                            fontWeight: FontWeight.w600, fontSize: 12),
+                      ),
+                    ),
+                  const SizedBox(
+                    width: 170,
+                    child: Text(
+                      'Status / Progress',
+                      style:
+                          TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+                    ),
+                  ),
+                  if (showSpeed)
+                    const SizedBox(
+                      width: 96,
+                      child: Text(
+                        'Speed',
+                        style: TextStyle(
+                            fontWeight: FontWeight.w600, fontSize: 12),
+                      ),
+                    ),
+                  if (showEta)
+                    const SizedBox(
+                      width: 72,
+                      child: Text(
+                        'ETA',
+                        style: TextStyle(
+                            fontWeight: FontWeight.w600, fontSize: 12),
+                      ),
+                    ),
+                  const SizedBox(
+                    width: 148,
+                    child: Text(
+                      'Actions',
+                      textAlign: TextAlign.right,
+                      style:
+                          TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: ListView.separated(
+                padding: const EdgeInsets.only(bottom: 72),
+                itemCount: items.length,
+                separatorBuilder: (_, _) => Divider(
+                  height: 1,
+                  color: Theme.of(context).dividerColor.withValues(alpha: 0.45),
+                ),
+                itemBuilder: (_, idx) {
+                  final item = items[idx];
+                  final isRunning = item.status == DownloadItemStatus.running;
+                  final isDone = item.status == DownloadItemStatus.completed;
+                  final totalStr = item.totalBytes != null
+                      ? DownloadItem.formatBytes(item.totalBytes!)
+                      : 'Unknown';
+                  final pct = ((item.progress ?? 0) * 100).toStringAsFixed(0);
+                  return InkWell(
+                    onDoubleTap: isDone ? () => onOpen(item) : null,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 8),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            flex: 4,
+                            child: Row(
+                              children: [
+                                Icon(
+                                  isDone
+                                      ? Icons.task_alt_rounded
+                                      : Icons.insert_drive_file_outlined,
+                                  size: 18,
+                                  color: isDone ? cs.primary : cs.onSurfaceVariant,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        item.filename,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            fontWeight: FontWeight.w500,
+                                            fontSize: 13),
+                                      ),
+                                      Text(
+                                        item.error ?? item.url,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: item.error != null
+                                              ? cs.error
+                                              : cs.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (showSize)
+                            SizedBox(
+                              width: 110,
+                              child: Text(
+                                '${DownloadItem.formatBytes(item.downloadedBytes)} / $totalStr',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                          SizedBox(
+                            width: 170,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    _StatusBadge(status: item.status),
+                                    Text(
+                                      '$pct%',
+                                      style: const TextStyle(fontSize: 11),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                LinearProgressIndicator(
+                                  value: item.totalBytes != null
+                                      ? item.progress
+                                      : (isRunning ? null : 0),
+                                  minHeight: 5,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (showSpeed)
+                            SizedBox(
+                              width: 96,
+                              child: Text(
+                                isRunning && item.speedBps > 0
+                                    ? '${DownloadItem.formatBytes(item.speedBps)}/s'
+                                    : '--',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                          if (showEta)
+                            SizedBox(
+                              width: 72,
+                              child: Text(
+                                _formatEta(item),
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                          SizedBox(
+                            width: 148,
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                if (isRunning)
+                                  IconButton(
+                                    tooltip: 'Pause',
+                                    iconSize: 18,
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: () => onPause(item),
+                                    icon: const Icon(Icons.pause_rounded),
+                                  )
+                                else if (isDone)
+                                  IconButton(
+                                    tooltip: 'Open File',
+                                    iconSize: 18,
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: () => onOpen(item),
+                                    icon: const Icon(Icons.play_circle_outline),
+                                  )
+                                else
+                                  IconButton(
+                                    tooltip: 'Resume / Retry',
+                                    iconSize: 18,
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: () => onResume(item),
+                                    icon: const Icon(Icons.play_arrow_rounded),
+                                  ),
+                                IconButton(
+                                  tooltip: 'Open Folder',
+                                  iconSize: 18,
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: () => onOpenFolder(item),
+                                  icon: const Icon(Icons.folder_open_outlined),
+                                ),
+                                IconButton(
+                                  tooltip: item.isVaulted
+                                      ? 'Remove from Vault'
+                                      : 'Move to Vault',
+                                  iconSize: 18,
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: () => onToggleVault(item),
+                                  icon: Icon(
+                                    item.isVaulted
+                                        ? Icons.lock_open_rounded
+                                        : Icons.lock_outline_rounded,
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: 'Delete',
+                                  iconSize: 18,
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: () => onDelete(item),
+                                  icon: const Icon(Icons.delete_outline),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }

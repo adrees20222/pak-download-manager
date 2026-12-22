@@ -1,4 +1,6 @@
 import 'dart:convert';
+
+import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
@@ -41,11 +43,36 @@ class BrowserSnifferService {
 
   static final Set<String> allowedExceptions = <String>{};
 
-  static bool shouldBlockUrl(String rawUrl) {
+  static bool isTorrentOrMagnet(String rawUrl) {
+    final lower = rawUrl.trim().toLowerCase();
+    if (lower.startsWith('magnet:')) return true;
+    final uri = Uri.tryParse(lower);
+    return uri != null && uri.path.endsWith('.torrent');
+  }
+
+  static bool shouldBlockUrl(
+    String rawUrl, {
+    String sourceUrl = '',
+    String requestType = 'other',
+  }) {
     final uri = Uri.tryParse(rawUrl);
     if (uri == null) return false;
     final host = uri.host.toLowerCase();
     if (host.isEmpty || allowedExceptions.contains(host)) return false;
+    if (sourceUrl.isNotEmpty) {
+      final srcHost = Uri.tryParse(sourceUrl)?.host.toLowerCase() ?? '';
+      if (srcHost.isNotEmpty && allowedExceptions.contains(srcHost)) {
+        return false;
+      }
+    }
+    if (PakEngineFfi.shared.isAvailable &&
+        PakEngineFfi.shared.adblockShouldBlock(
+          rawUrl,
+          sourceUrl: sourceUrl,
+          requestType: requestType,
+        )) {
+      return true;
+    }
     for (final blocked in defaultBlockedHosts) {
       if (host == blocked || host.endsWith('.$blocked')) {
         return true;
@@ -53,6 +80,91 @@ class BrowserSnifferService {
     }
     return false;
   }
+
+  static String cosmeticCss(String pageUrl) {
+    final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
+    if (host.isNotEmpty && allowedExceptions.contains(host)) return '';
+    return PakEngineFfi.shared.adblockCosmeticCss(pageUrl);
+  }
+
+  /// Anti-popunder & invisible ad-overlay remover injected when Ad-Blocker is ON.
+  static const String antiPopunderJs = r'''
+(() => {
+  if (window.__pakdmAdShield) return;
+  window.__pakdmAdShield = true;
+  const pageHost = location.hostname;
+  const origOpen = window.open;
+  window.open = function(url, target, features) {
+    try {
+      const s = String(url || '');
+      if (s.startsWith('magnet:')) {
+        location.href = s;
+        return null;
+      }
+      if (!s) return null;
+      const u = new URL(s, location.href);
+      const h = (u.hostname || '').toLowerCase();
+      const isAuthPopup =
+        h.includes('accounts.google.') ||
+        h.includes('login.microsoftonline.') ||
+        h.includes('appleid.apple.') ||
+        s.includes('/oauth') ||
+        s.includes('dialog/oauth') ||
+        (h === 'github.com' && s.includes('/login'));
+      if (!isAuthPopup && h && h !== pageHost && !h.endsWith('.' + pageHost)) {
+        return null;
+      }
+      return origOpen ? origOpen.apply(window, arguments) : null;
+    } catch (_) {
+      return null;
+    }
+  };
+  const cleanOverlays = () => {
+    document.querySelectorAll('div,a,iframe').forEach(el => {
+      const st = getComputedStyle(el);
+      const z = parseInt(st.zIndex || '0', 10);
+      if (z >= 999999 && (st.position === 'fixed' || st.position === 'absolute')) {
+        const txt = (el.innerText || '').trim();
+        if (txt === '' && el.offsetWidth >= window.innerWidth * 0.6 && el.offsetHeight >= window.innerHeight * 0.5) {
+          el.remove();
+        }
+      }
+      if (el.tagName === 'IFRAME') {
+        const src = (el.getAttribute('src') || '').toLowerCase();
+        if (src.includes('ads') || src.includes('pop') || src.includes('banner') || src.includes('doubleclick') || src.includes('googlesyndication')) {
+          el.remove();
+        }
+      }
+    });
+    document.querySelectorAll('ins.adsbygoogle, [id^="div-gpt-ad"], [class*="ad-banner"], [class*="adbanner"], [id*="adbanner"], a[href*="bet"], a[href*="casino"]').forEach(el => {
+      if (el.offsetHeight > 0 && el.offsetHeight <= 350) {
+        el.style.setProperty('display', 'none', 'important');
+      }
+    });
+  };
+  document.addEventListener('click', function(e) {
+    const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    const href = (a.getAttribute('href') || '').trim();
+    const lower = href.toLowerCase();
+    if (lower.startsWith('magnet:') || lower.endsWith('.torrent') || lower.includes('.torrent?')) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
+        window.flutter_inappwebview.callHandler('pakdmMagnet', href);
+      } else {
+        location.href = href;
+      }
+    }
+  }, true);
+  cleanOverlays();
+  if (document.documentElement) {
+    new MutationObserver(cleanOverlays).observe(document.documentElement, { childList: true, subtree: true });
+  }
+  setInterval(cleanOverlays, 1200);
+})();
+''';
 
   /// Classifies a network URL / MIME into a downloadable media type, or null if page asset.
   static SniffedMedia? classifyUrl(

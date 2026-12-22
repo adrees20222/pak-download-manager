@@ -18,6 +18,15 @@ class DownloadKeepAliveService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        ensureChannels(this)
+        startForeground(
+            NOTIFICATION_ID,
+            buildProgressNotification(this, 1, null, -1, null)
+        )
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
