@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
 
@@ -59,6 +60,10 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   int _blockedAdsCount = 0;
   int _blockedTrackersCount = 0;
   int _blockedPopupsCount = 0;
+  int _pendingAdsDelta = 0;
+  int _pendingTrackersDelta = 0;
+  int _pendingPopupsDelta = 0;
+  Timer? _counterFlushTimer;
   bool _webView2Missing = false;
 
   BrowserShieldMode get _shieldMode => _shieldService.globalMode;
@@ -66,6 +71,74 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   bool _isShieldActiveFor(String pageUrl) =>
       BrowserSnifferService.effectiveShieldMode(pageUrl, _shieldMode) !=
       BrowserShieldMode.off;
+
+  /// Batches blocked-counter UI rebuilds (max ~4 Hz) to prevent per-request
+  /// `setState()` storms and Android frame jank during heavy page loads.
+  void _recordBlockedHit({int ads = 0, int trackers = 0, int popups = 0}) {
+    _pendingAdsDelta += ads;
+    _pendingTrackersDelta += trackers;
+    _pendingPopupsDelta += popups;
+    if (_counterFlushTimer != null) return;
+    _counterFlushTimer = Timer(const Duration(milliseconds: 250), () {
+      _counterFlushTimer = null;
+      if (!mounted) return;
+      if (_pendingAdsDelta == 0 &&
+          _pendingTrackersDelta == 0 &&
+          _pendingPopupsDelta == 0) {
+        return;
+      }
+      setState(() {
+        _blockedAdsCount += _pendingAdsDelta;
+        _blockedTrackersCount += _pendingTrackersDelta;
+        _blockedPopupsCount += _pendingPopupsDelta;
+        _pendingAdsDelta = 0;
+        _pendingTrackersDelta = 0;
+        _pendingPopupsDelta = 0;
+      });
+    });
+  }
+
+  /// Synchronizes registered document-start user scripts on an existing WebView
+  /// controller so turning Shield Off (globally or per-site) genuinely removes
+  /// previously registered `AT_DOCUMENT_START` scripts before reload.
+  Future<void> _syncTabShieldScripts(
+    _BrowserTabState tab,
+    String targetUrl,
+  ) async {
+    final ctrl = tab.webCtrl;
+    if (ctrl == null) return;
+    try {
+      await ctrl.removeAllUserScripts();
+    } catch (_) {}
+    if (!tab.isOfflineBundle && _isShieldActiveFor(targetUrl)) {
+      try {
+        await ctrl.addUserScript(
+          userScript: UserScript(
+            source: BrowserSnifferService.buildDocumentStartShieldJs(
+              earlyCss: BrowserSnifferService.cosmeticCss(targetUrl),
+            ),
+            injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+          ),
+        );
+      } catch (_) {}
+    }
+  }
+
+  /// Switches active tab while pausing background Android WebViews to cut
+  /// idle CPU/GPU frame work and memory pressure.
+  void _switchActiveTab(int index) {
+    if (index < 0 || index >= _tabs.length || index == _activeIndex) return;
+    final prev = _tabs[_activeIndex];
+    final next = _tabs[index];
+    if (Platform.isAndroid) {
+      prev.webCtrl?.pause().catchError((_) {});
+      next.webCtrl?.resume().catchError((_) {});
+    }
+    setState(() {
+      _activeIndex = index;
+      _urlCtrl.text = next.url;
+    });
+  }
 
   Future<void> _launchElementPicker() async {
     final ctrl = _activeTab.webCtrl;
@@ -192,6 +265,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
 
   @override
   void dispose() {
+    _counterFlushTimer?.cancel();
     _urlCtrl.dispose();
     super.dispose();
   }
@@ -200,6 +274,9 @@ class _BrowserTabViewState extends State<BrowserTabView> {
 
   void _openInNewTab([String url = '']) {
     final isOffline = url.trim().toLowerCase().startsWith('file://');
+    if (Platform.isAndroid && _tabs.isNotEmpty) {
+      _activeTab.webCtrl?.pause().catchError((_) {});
+    }
     setState(() {
       _tabs.add(_BrowserTabState(
         id: _nextTabId++,
@@ -850,10 +927,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                             style: const TextStyle(fontSize: 12),
                           ),
                         ),
-                        onPressed: () => setState(() {
-                          _activeIndex = i;
-                          _urlCtrl.text = t.url;
-                        }),
+                        onPressed: () => _switchActiveTab(i),
                         onDeleted: () => _closeTab(i),
                       ),
                     );
@@ -910,13 +984,16 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                         if (choice == 'mode_aggressive') {
                           await _shieldService
                               .setGlobalMode(BrowserShieldMode.aggressive);
+                          await _syncTabShieldScripts(tab, tab.url);
                           tab.webCtrl?.reload();
                         } else if (choice == 'mode_off') {
                           await _shieldService
                               .setGlobalMode(BrowserShieldMode.off);
+                          await _syncTabShieldScripts(tab, tab.url);
                           tab.webCtrl?.reload();
                         } else if (choice == 'toggle_site' && host.isNotEmpty) {
                           await _shieldService.toggleHostDisabled(host);
+                          await _syncTabShieldScripts(tab, tab.url);
                           tab.webCtrl?.reload();
                         } else if (choice == 'block_element') {
                           await _launchElementPicker();
@@ -926,7 +1003,10 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                             this.context,
                             service: _shieldService,
                             currentHost: host,
-                            onRulesChanged: () => tab.webCtrl?.reload(),
+                            onRulesChanged: () async {
+                              await _syncTabShieldScripts(tab, tab.url);
+                              tab.webCtrl?.reload();
+                            },
                           );
                         }
                       },
@@ -1331,7 +1411,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                           if (args.isNotEmpty && args.first is Map) {
                             final kind = (args.first as Map)['kind']?.toString();
                             if (kind == 'popup') {
-                              setState(() => _blockedPopupsCount++);
+                              _recordBlockedHit(popups: 1);
                             }
                           }
                         },
@@ -1397,6 +1477,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                       });
                       if (url != null && !t.isOfflineBundle) {
                         final pageUrl = url.toString();
+                        await _syncTabShieldScripts(t, pageUrl);
                         if (_isShieldActiveFor(pageUrl)) {
                           await ctrl
                               .evaluateJavascript(
@@ -1484,7 +1565,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                               sourceUrl: t.url,
                               requestType: 'popup',
                             )) {
-                          if (mounted) setState(() => _blockedPopupsCount++);
+                          _recordBlockedHit(popups: 1);
                           return false;
                         }
                       }
@@ -1505,7 +1586,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                             sourceUrl: t.url,
                             requestType: 'document',
                           )) {
-                        setState(() => _blockedAdsCount++);
+                        _recordBlockedHit(ads: 1);
                         return NavigationActionPolicy.CANCEL;
                       }
                       return NavigationActionPolicy.ALLOW;
@@ -1532,14 +1613,10 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                           requestType: reqType,
                         );
                         if (kind != 0) {
-                          if (mounted) {
-                            setState(() {
-                              if (kind == 2) {
-                                _blockedTrackersCount++;
-                              } else {
-                                _blockedAdsCount++;
-                              }
-                            });
+                          if (kind == 2) {
+                            _recordBlockedHit(trackers: 1);
+                          } else {
+                            _recordBlockedHit(ads: 1);
                           }
                           return _blockedResponseFor(reqType);
                         }

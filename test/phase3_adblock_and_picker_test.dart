@@ -97,5 +97,14 @@ void main() {
     expect(html, contains('id="legit-login-dialog"'));
     expect(html, contains('id="cookie-consent-banner"'));
     expect(html, contains('id="custom-promo-box"'));
+
+    // Phase C: Document-start shield uses incremental WeakSet + rAF-budgeted
+    // scanner rather than full-document querySelectorAll('div,a,iframe').
+    final js = BrowserSnifferService.buildDocumentStartShieldJs();
+    expect(js, contains('new WeakSet()'));
+    expect(js, contains('MAX_NODES_PER_FRAME'));
+    expect(js, contains('document.hidden'));
+    expect(js.contains("document.querySelectorAll('div,a,iframe')"), isFalse);
+    expect(AppProfile.debugLabel, contains('v1.6.3-debug'));
   });
 }

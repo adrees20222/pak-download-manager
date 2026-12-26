@@ -316,87 +316,156 @@ class BrowserSnifferService {
     return false;
   };
 
-  const cleanOverlays = () => {
+  // Incremental, rAF-budgeted, WeakSet-cached DOM overlay cleaner.
+  // Never re-scans the entire document on dynamic mutations and pauses when
+  // the tab is backgrounded (`document.hidden`).
+  const checkedNodes = new WeakSet();
+  const pendingQueue = [];
+  const MAX_NODES_PER_FRAME = 60;
+  const MAX_QUEUE_SIZE = 400;
+  let rafScheduled = false;
+
+  const AD_IFRAME_HINTS = [
+    'doubleclick.net',
+    'googlesyndication',
+    'adsterra',
+    'popads',
+    'rtmark.net',
+    'luugy.com',
+    'exoclick',
+    'hilltopads',
+    'monetag',
+    'propellerads',
+    'adskeeper',
+    'mgid.com',
+    'clickadu',
+    'galaksion',
+  ];
+
+  const inspectCandidate = (el) => {
+    if (!el || el.nodeType !== 1 || !el.isConnected) return;
+    if (el.id === 'pakdm-picker-host') return;
+    if (checkedNodes.has(el)) return;
+    checkedNodes.add(el);
+
+    const tag = el.tagName;
+    if (tag === 'INS' && el.classList && el.classList.contains('adsbygoogle')) {
+      if (!isProtectedLegitDialog(el)) {
+        el.style.setProperty('display', 'none', 'important');
+      }
+      return;
+    }
+
+    const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+    if (
+      (el.id && el.id.toLowerCase().startsWith('div-gpt-ad')) ||
+      idCls.includes('ad-banner') ||
+      idCls.includes('adbanner')
+    ) {
+      if (!isProtectedLegitDialog(el) && el.offsetHeight > 0 && el.offsetHeight <= 400) {
+        el.style.setProperty('display', 'none', 'important');
+        return;
+      }
+    }
+
+    if (tag === 'IFRAME') {
+      const src = (el.getAttribute('src') || '').toLowerCase();
+      for (let i = 0; i < AD_IFRAME_HINTS.length; i++) {
+        if (src.includes(AD_IFRAME_HINTS[i])) {
+          el.remove();
+          return;
+        }
+      }
+    }
+
+    const st = getComputedStyle(el);
+    if (st.display === 'none') return;
+    const pos = st.position;
+    if (pos !== 'fixed' && pos !== 'absolute' && pos !== 'sticky') return;
+
+    const z = parseInt(st.zIndex || '0', 10) || 0;
+    const vw = window.innerWidth || 1;
+    const vh = window.innerHeight || 1;
+
+    if (z >= 99999 && (pos === 'fixed' || pos === 'absolute')) {
+      if (isProtectedLegitDialog(el)) return;
+      const txt = (el.innerText || '').trim();
+      const bg = (st.backgroundColor || '').replace(/\s+/g, '');
+      const isTransparent =
+        parseFloat(st.opacity || '1') <= 0.05 ||
+        bg === 'transparent' ||
+        bg === 'rgba(0,0,0,0)';
+      // Signature 1: Invisible full-viewport click-hijack trap
+      if (
+        txt === '' &&
+        isTransparent &&
+        !el.querySelector('input,button,video,audio,form,canvas') &&
+        el.offsetWidth >= vw * 0.55 &&
+        el.offsetHeight >= vh * 0.45
+      ) {
+        el.remove();
+        return;
+      }
+      // Signature 2: Max-int fixed vignette wrapper with sandboxed srcdoc iframe
+      if (pos === 'fixed' && z >= 2000000000) {
+        const sdFrame = tag === 'IFRAME'
+          ? (el.hasAttribute('srcdoc') ? el : null)
+          : el.querySelector('iframe[srcdoc]');
+        if (sdFrame) {
+          el.remove();
+          return;
+        }
+      }
+    }
+
+    if (pos === 'fixed' || pos === 'sticky') {
+      if (
+        (idCls.includes('popunder') ||
+          idCls.includes('ad-overlay') ||
+          idCls.includes('interstitial-ad')) &&
+        !isProtectedLegitDialog(el)
+      ) {
+        el.remove();
+      }
+    }
+  };
+
+  const enqueueNode = (node) => {
+    if (!node || node.nodeType !== 1 || pendingQueue.length >= MAX_QUEUE_SIZE) return;
+    const tag = node.tagName;
+    if (tag === 'DIV' || tag === 'A' || tag === 'IFRAME' || tag === 'INS') {
+      if (!checkedNodes.has(node)) pendingQueue.push(node);
+    }
+    if (node.querySelectorAll && pendingQueue.length < MAX_QUEUE_SIZE) {
+      const sub = node.querySelectorAll('div,a,iframe,ins.adsbygoogle');
+      const limit = Math.min(sub.length, 48);
+      for (let i = 0; i < limit && pendingQueue.length < MAX_QUEUE_SIZE; i++) {
+        if (!checkedNodes.has(sub[i])) pendingQueue.push(sub[i]);
+      }
+    }
+  };
+
+  const flushPending = () => {
+    rafScheduled = false;
+    if (document.hidden || !document.body) return;
+    let processed = 0;
     try {
-      if (!document.body) return;
-      const vw = window.innerWidth || 1;
-      const vh = window.innerHeight || 1;
-      document.querySelectorAll('div,a,iframe').forEach(el => {
-        if (el.id === 'pakdm-picker-host') return;
-        const st = getComputedStyle(el);
-        if (st.display === 'none') return;
-        const z = parseInt(st.zIndex || '0', 10) || 0;
-
-        if (z >= 99999 && (st.position === 'fixed' || st.position === 'absolute')) {
-          if (isProtectedLegitDialog(el)) return;
-          const txt = (el.innerText || '').trim();
-          const bg = (st.backgroundColor || '').replace(/\s+/g, '');
-          const isTransparent =
-            parseFloat(st.opacity || '1') <= 0.05 ||
-            bg === 'transparent' ||
-            bg === 'rgba(0,0,0,0)';
-          // Signature 1: Invisible full-viewport click-hijack trap
-          if (
-            txt === '' &&
-            isTransparent &&
-            !el.querySelector('input,button,video,audio,form,canvas') &&
-            el.offsetWidth >= vw * 0.55 &&
-            el.offsetHeight >= vh * 0.45
-          ) {
-            el.remove();
-            return;
-          }
-          // Signature 2: Max-int fixed vignette wrapper with sandboxed srcdoc iframe
-          if (st.position === 'fixed' && z >= 2000000000) {
-            const sdFrame = el.tagName === 'IFRAME'
-              ? (el.hasAttribute('srcdoc') ? el : null)
-              : el.querySelector('iframe[srcdoc]');
-            if (sdFrame) {
-              el.remove();
-              return;
-            }
-          }
-        }
-
-        if (el.tagName === 'IFRAME') {
-          const src = (el.getAttribute('src') || '').toLowerCase();
-          if (
-            src.includes('doubleclick.net') ||
-            src.includes('googlesyndication') ||
-            src.includes('adsterra') ||
-            src.includes('popads') ||
-            src.includes('rtmark.net') ||
-            src.includes('luugy.com') ||
-            src.includes('exoclick') ||
-            src.includes('hilltopads') ||
-            src.includes('monetag')
-          ) {
-            el.remove();
-            return;
-          }
-        }
-
-        if (st.position === 'fixed' || st.position === 'sticky') {
-          const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
-          if (
-            (idCls.includes('popunder') ||
-              idCls.includes('ad-overlay') ||
-              idCls.includes('interstitial-ad')) &&
-            !isProtectedLegitDialog(el)
-          ) {
-            el.remove();
-          }
-        }
-      });
-
-      document.querySelectorAll(
-        'ins.adsbygoogle, [id^="div-gpt-ad"], [class*="ad-banner"], [class*="adbanner"], [id*="adbanner"]'
-      ).forEach(el => {
-        if (!isProtectedLegitDialog(el) && el.offsetHeight > 0 && el.offsetHeight <= 400) {
-          el.style.setProperty('display', 'none', 'important');
-        }
-      });
+      while (pendingQueue.length > 0 && processed < MAX_NODES_PER_FRAME) {
+        const el = pendingQueue.shift();
+        inspectCandidate(el);
+        processed++;
+      }
     } catch (_) {}
+    if (pendingQueue.length > 0) {
+      scheduleFlush();
+    }
+  };
+
+  const scheduleFlush = () => {
+    if (rafScheduled || document.hidden) return;
+    rafScheduled = true;
+    const runner = window.requestAnimationFrame || ((fn) => setTimeout(fn, 16));
+    runner(flushPending);
   };
 
   // Capture-phase magnet / .torrent handoff (never replays synthetic clicks)
@@ -418,23 +487,43 @@ class BrowserSnifferService {
     }
   }, true);
 
-  let cleanTimer = null;
-  const scheduleClean = () => {
-    if (cleanTimer) return;
-    cleanTimer = setTimeout(() => {
-      cleanTimer = null;
-      cleanOverlays();
-    }, 140);
-  };
-
+  let shieldObserver = null;
   const attachObserver = () => {
-    cleanOverlays();
+    if (document.body) {
+      const initial = document.querySelectorAll(
+        'iframe, ins.adsbygoogle, [id^="div-gpt-ad"], [class*="ad-banner"], [class*="adbanner"], [id*="adbanner"], div[style*="z-index"], a[style*="z-index"]'
+      );
+      const initCap = Math.min(initial.length, 200);
+      for (let i = 0; i < initCap; i++) {
+        if (!checkedNodes.has(initial[i])) pendingQueue.push(initial[i]);
+      }
+      // Also check direct body children for CSS-classed fixed overlays
+      const bodyKids = document.body.children || [];
+      for (let i = 0; i < Math.min(bodyKids.length, 80); i++) {
+        if (!checkedNodes.has(bodyKids[i])) pendingQueue.push(bodyKids[i]);
+      }
+      scheduleFlush();
+    }
     if (document.documentElement) {
-      new MutationObserver(scheduleClean).observe(document.documentElement, {
+      shieldObserver = new MutationObserver((mutations) => {
+        if (document.hidden) return;
+        for (let m = 0; m < mutations.length; m++) {
+          const added = mutations[m].addedNodes;
+          if (!added || added.length === 0) continue;
+          for (let j = 0; j < added.length; j++) {
+            enqueueNode(added[j]);
+          }
+        }
+        if (pendingQueue.length > 0) scheduleFlush();
+      });
+      shieldObserver.observe(document.documentElement, {
         childList: true,
         subtree: true,
       });
     }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && pendingQueue.length > 0) scheduleFlush();
+    });
   };
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', attachObserver, { once: true });

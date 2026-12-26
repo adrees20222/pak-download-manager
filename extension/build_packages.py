@@ -63,6 +63,19 @@ def build_store_manifest(base_manifest: dict, *, debug_variant: bool = False) ->
     return cws_manifest
 
 
+ALLOWED_STORE_PERMISSIONS = {
+    "nativeMessaging",
+    "downloads",
+    "contextMenus",
+    "activeTab",
+    "storage",
+    "alarms",
+    "webRequest",
+    "cookies",
+    "tabs",
+}
+
+
 def validate_store_dir(store_dir: Path, expected_host: str) -> None:
     manifest = json.loads((store_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest.get("manifest_version") == 3, "Must be MV3"
@@ -70,6 +83,8 @@ def validate_store_dir(store_dir: Path, expected_host: str) -> None:
     perms = set(manifest.get("permissions", []))
     assert "declarativeNetRequest" not in perms, "Store build must have ZERO ad-blocking"
     assert "declarativeNetRequestWithHostAccess" not in perms, "Store build must have ZERO ad-blocking"
+    undocumented = perms - ALLOWED_STORE_PERMISSIONS
+    assert not undocumented, f"Undocumented Store permissions: {sorted(undocumented)}"
     assert not (store_dir / "site_adapters.js").exists(), "Store build must NOT contain site_adapters.js"
     bg_src = (store_dir / "background.js").read_text(encoding="utf-8")
     assert f'const HOST_NAME = "{expected_host}";' in bg_src, f"Expected HOST_NAME={expected_host}"

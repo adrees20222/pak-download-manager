@@ -12,7 +12,7 @@ use std::sync::{OnceLock, RwLock};
 
 static ADBLOCK_ENGINE: OnceLock<RwLock<Engine>> = OnceLock::new();
 
-const ENGINE_CACHE_SCHEMA_VERSION: u32 = 3;
+const ENGINE_CACHE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -248,6 +248,51 @@ const BUILTIN_RULES: &str = r#"
 ||trackwilltrk.com^
 ||tsyndicate.net^
 ||cdn-adn.rayjump.com^
+||adtelligent.com^
+||aniview.com^
+||vdo.ai^
+||primis.tech^
+||connatix.com^
+||revrtb.com^
+||trafficforce.com^
+||adspyglass.net^
+||popmyads.com^
+||popunder.net^
+||clickaine.com^
+||clksite.com^
+||ad-score.com^
+||reklamstore.com^
+||poperblocker.com^$third-party
+||pushcrew.com^
+||onesignal.com^$third-party
+||gravitec.net^
+||sendpulse.com^$third-party
+||subscribers.com^
+||pushnami.com^
+||webpushs.com^
+||propush.me^
+||pushub.net^
+||monetizer101.com^
+||skimresources.com^
+||viglink.com^
+||narrativ.com^
+||adrecover.com^
+||blockthrough.com^
+||btloader.com^
+||admiral.com^$third-party
+||getadmiral.com^
+||adlightning.com^
+||confiant-integrations.net^
+||eyeota.net^
+||bluekai.com^
+||krxd.net^
+||demdex.net^
+||omtrdc.net^
+||2o7.net^
+||chartbeat.com^
+||parsely.com^
+||taboolasyndication.com^
+||outbrainimg.com^
 ! --- Common Ad & Popunder URL Patterns ---
 /ads/banner
 /adserver/
@@ -255,6 +300,9 @@ const BUILTIN_RULES: &str = r#"
 /doubleclick/
 /popunder.js
 /popads.js
+/popunder/
+/ad-overlay
+/interstitial-ad
 /tag.min.js$script,third-party
 /invoke.js$script,third-party
 js_build=iclick
@@ -280,10 +328,18 @@ js_build=iclick
 ##.sponsored-post
 ##.taboola-widget
 ##.outbrain-widget
+##.mgid-widget
+##.sticky-ad
+##.floating-ad
+##.video-ad-overlay
 ##iframe[src*="doubleclick.net"]
 ##iframe[src*="googlesyndication.com"]
 ##iframe[src*="adsterra"]
 ##iframe[src*="popads"]
+##iframe[src*="propellerads"]
+##iframe[src*="exoclick"]
+##iframe[src*="hilltopads"]
+##iframe[src*="monetag"]
 youtube.com##ytd-ad-slot-renderer
 youtube.com##ytd-promoted-sparkles-web-renderer
 youtube.com##.ytp-ad-module
