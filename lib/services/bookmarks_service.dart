@@ -172,8 +172,21 @@ class BookmarksService extends ChangeNotifier {
                 .whereType<Map>()
                 .map((e) =>
                     BrowserBookmark.fromJson(Map<String, dynamic>.from(e))));
+          var migrated = false;
+          for (final bm in _bookmarks) {
+            final cleanUrl = bm.url.replaceFirst(RegExp(r'/+$'), '').toLowerCase();
+            if (bm.id == 'bm_seed_6' && cleanUrl == 'https://github.com') {
+              bm.title = 'PakDM GitHub';
+              bm.url = 'https://github.com/adrees20222/pak-download-manager';
+              bm.updatedAt = DateTime.now();
+              migrated = true;
+            }
+          }
           _ensureDefaultFolder();
           _sortAll();
+          if (migrated) {
+            await _persist();
+          }
           notifyListeners();
           return;
         }
@@ -210,7 +223,7 @@ class BookmarksService extends ChangeNotifier {
       ('Facebook', 'https://m.facebook.com', 'media'),
       ('X', 'https://x.com', 'media'),
       ('Archive.org', 'https://archive.org', 'tools'),
-      ('GitHub', 'https://github.com', 'tools'),
+      ('PakDM GitHub', 'https://github.com/adrees20222/pak-download-manager', 'tools'),
     ];
     _bookmarks.clear();
     for (var i = 0; i < starters.length; i++) {

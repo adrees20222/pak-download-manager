@@ -140,6 +140,9 @@ class PixeldrainService {
     Duration timeout = const Duration(seconds: 6),
     String? apiBaseUrlOverride,
   }) async {
+    if (inspectOverrideForTest != null) {
+      return inspectOverrideForTest!(rawUrl);
+    }
     final id = extractFileId(rawUrl);
     if (id == null) return null;
 
@@ -233,5 +236,95 @@ class PixeldrainService {
     return (raw != null && raw.isNotEmpty) ? raw : null;
   }
 
-  static void clearCacheForTest() => _cache.clear();
+  static String? apiBaseUrlOverrideForTest;
+  static Future<PixeldrainFileInfo?> Function(String url)?
+      inspectOverrideForTest;
+
+  /// Centralized Pixeldrain download preparation used by EVERY entry point
+  /// (Add Download, Capture Popup, silent auto-capture, Built-in Browser
+  /// download interception, detected media, and clipboard/share flows).
+  ///
+  /// Guarantees:
+  /// - Inspects official metadata (`name`, `sizeBytes`, `mimeType`, `sha256`)
+  ///   whenever a Pixeldrain file URL lacks pre-inspected metadata or hash.
+  /// - Defaults to official Pixeldrain (`useFastMirror == false`).
+  /// - Never forwards cookies or auth headers to any optional third-party mirror.
+  static Future<
+      ({
+        String url,
+        String? filename,
+        int? sizeBytes,
+        String? expectedSha256,
+        String? cookies,
+        PixeldrainFileInfo? info,
+      })> prepareDownload({
+    required String rawUrl,
+    String? filename,
+    String? expectedSha256,
+    String? cookies,
+    bool useFastMirror = false,
+    Duration timeout = const Duration(seconds: 6),
+    String? apiBaseUrlOverride,
+  }) async {
+    final trimmedUrl = rawUrl.trim();
+    final id = extractFileId(trimmedUrl);
+    if (id == null) {
+      return (
+        url: trimmedUrl,
+        filename: filename,
+        sizeBytes: null,
+        expectedSha256: expectedSha256,
+        cookies: cookies,
+        info: null,
+      );
+    }
+
+    final cleanName = filename?.trim() ?? '';
+    final cleanSha = expectedSha256?.trim() ?? '';
+    final needsName = cleanName.isEmpty ||
+        cleanName == id ||
+        cleanName.toLowerCase() == 'download' ||
+        cleanName.toLowerCase() == 'download.bin' ||
+        cleanName.toLowerCase() == '$id.bin';
+    final needsSha = !RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(cleanSha);
+
+    PixeldrainFileInfo? info;
+    if (needsName || needsSha) {
+      info = await inspect(
+        trimmedUrl,
+        timeout: timeout,
+        apiBaseUrlOverride: apiBaseUrlOverride ?? apiBaseUrlOverrideForTest,
+      );
+    }
+
+    final resolvedUrl = resolveDownloadUrl(
+      trimmedUrl,
+      useFastMirror: useFastMirror,
+    );
+    final finalName = (!needsName && cleanName.isNotEmpty)
+        ? cleanName
+        : (info != null && info.name.isNotEmpty
+            ? info.name
+            : (cleanName.isNotEmpty ? cleanName : null));
+    final finalSha = !needsSha
+        ? cleanSha.toLowerCase()
+        : (info?.hasSha256 == true ? info!.sha256 : null);
+    final safeCookies =
+        (useFastMirror || isThirdPartyMirrorUrl(resolvedUrl)) ? null : cookies;
+
+    return (
+      url: resolvedUrl,
+      filename: finalName,
+      sizeBytes: info?.sizeBytes,
+      expectedSha256: finalSha,
+      cookies: safeCookies,
+      info: info,
+    );
+  }
+
+  static void clearCacheForTest() {
+    _cache.clear();
+    apiBaseUrlOverrideForTest = null;
+    inspectOverrideForTest = null;
+  }
 }

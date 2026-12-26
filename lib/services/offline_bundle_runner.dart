@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
@@ -145,6 +144,42 @@ class BundleCancelToken {
   }
 }
 
+class _BundleBudgetTracker {
+  final int maxTotalBytes;
+  int _reservedBytes;
+  bool capHit = false;
+
+  _BundleBudgetTracker({
+    required this.maxTotalBytes,
+    int initialBytes = 0,
+  }) : _reservedBytes = initialBytes;
+
+  int get reservedBytes => _reservedBytes;
+  int get remainingBytes => (maxTotalBytes - _reservedBytes).clamp(0, maxTotalBytes);
+
+  /// Synchronously reserves [delta] bytes across concurrent Dart workers.
+  /// Because Dart isolates are single-threaded per event loop, this check-and-add
+  /// is strictly atomic between `await` suspension points.
+  bool tryReserve(int delta) {
+    if (delta <= 0) return true;
+    if (_reservedBytes + delta > maxTotalBytes) {
+      capHit = true;
+      return false;
+    }
+    _reservedBytes += delta;
+    return true;
+  }
+
+  void release(int delta) {
+    if (delta <= 0) return;
+    _reservedBytes = (_reservedBytes - delta).clamp(0, maxTotalBytes);
+  }
+}
+
+class _BudgetExceededException implements Exception {
+  const _BudgetExceededException();
+}
+
 /// Hardened, pausable, resumable, crash-recoverable Offline Study Bundle runner.
 ///
 /// Security guarantees:
@@ -165,6 +200,70 @@ class OfflineBundleRunner {
   static const int defaultConcurrency = 4;
 
   static bool allowLoopbackForTest = false;
+
+  /// Optional test hook to inject available disk free bytes for a target directory.
+  static Future<int?> Function(String dirPath)? freeDiskSpaceProviderForTest;
+
+  static int _effectivePort(Uri uri) {
+    if (uri.hasPort && uri.port > 0) return uri.port;
+    return uri.scheme.toLowerCase() == 'https' ? 443 : 80;
+  }
+
+  /// Strict RFC 6454 origin equality comparing scheme, host, and effective port.
+  static bool isSameOrigin(Uri a, Uri b) {
+    return a.scheme.toLowerCase() == b.scheme.toLowerCase() &&
+        a.host.toLowerCase() == b.host.toLowerCase() &&
+        _effectivePort(a) == _effectivePort(b);
+  }
+
+  /// Enforces `strict-origin-when-cross-origin` for Referer headers:
+  /// - Exact same origin: page URL without fragment
+  /// - HTTPS -> HTTP downgrade: null (omitted completely)
+  /// - Cross-origin without downgrade: origin only (`scheme://host[:port]/`),
+  ///   never leaking path or query string parameters.
+  static String? buildSafeReferer(Uri pageUri, Uri targetUri) {
+    final pageScheme = pageUri.scheme.toLowerCase();
+    final targetScheme = targetUri.scheme.toLowerCase();
+    if (pageScheme == 'https' && targetScheme != 'https') {
+      return null;
+    }
+    if (isSameOrigin(pageUri, targetUri)) {
+      return pageUri.removeFragment().toString();
+    }
+    final defaultPort = pageScheme == 'https' ? 443 : 80;
+    final port = _effectivePort(pageUri);
+    final portSuffix = port == defaultPort ? '' : ':$port';
+    return '$pageScheme://${pageUri.host.toLowerCase()}$portSuffix/';
+  }
+
+  /// Resets only `failed` assets in the bundle manifest back to `pending` so
+  /// the user can retry failed resources without re-downloading completed ones.
+  static Future<int> resetFailedAssets(String bundleDirPath) async {
+    final manifest = await _loadManifest(bundleDirPath);
+    if (manifest == null) return 0;
+    var count = 0;
+    for (final a in manifest.assets) {
+      if (a.status == 'failed') {
+        a.status = 'pending';
+        a.error = null;
+        a.bytes = 0;
+        count++;
+      }
+    }
+    if (count > 0) {
+      await _saveManifest(bundleDirPath, manifest);
+    }
+    return count;
+  }
+
+  /// Best-effort non-blocking free disk space probe (returns null if unavailable
+  /// on the current platform without spawning slow shell processes).
+  static Future<int?> _probeFreeDiskBytes(String dirPath) async {
+    if (freeDiskSpaceProviderForTest != null) {
+      return freeDiskSpaceProviderForTest!(dirPath);
+    }
+    return null;
+  }
 
   /// Validates that [candidatePath] resolves strictly inside [rootDir].
   static bool isPathContained(String rootDir, String candidatePath) {
@@ -397,6 +496,7 @@ class OfflineBundleRunner {
     String? cookies,
     int maxTotalBytes = defaultMaxTotalBytes,
     int concurrency = defaultConcurrency,
+    int minRequiredFreeBytes = 25 * 1024 * 1024,
     ValueChanged<BundleProgressUpdate>? onProgress,
   }) async {
     final manifest = await _loadManifest(bundleDirPath);
@@ -414,65 +514,134 @@ class OfflineBundleRunner {
       );
     }
 
+    final freeBytes = await _probeFreeDiskBytes(bundleDirPath);
+    if (freeBytes != null && freeBytes < minRequiredFreeBytes) {
+      return BundleRunResult(
+        completed: false,
+        paused: false,
+        cancelled: false,
+        indexPath: '',
+        assetsDone: manifest.assets.where((a) => a.status == 'done').length,
+        assetsTotal: manifest.assets.length,
+        assetsFailed: manifest.assets.where((a) => a.status == 'failed').length,
+        totalBytes: manifest.assets
+            .where((a) => a.status == 'done')
+            .fold<int>(0, (acc, a) => acc + a.bytes),
+        error: 'Insufficient free disk space to save Offline Study Bundle.',
+      );
+    }
+
     final assetsDir =
         Directory('$bundleDirPath${Platform.pathSeparator}assets');
     await assetsDir.create(recursive: true);
 
-    // Revalidate previously-done assets on resume: if file is missing or size
-    // differs from recorded bytes, mark pending so it is safely re-fetched.
-    int totalBytes = 0;
+    // Clean up any stray `.tmp` partial files left behind by an abrupt crash.
+    try {
+      await for (final entity in assetsDir.list()) {
+        if (entity is File && entity.path.endsWith('.tmp')) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    // Revalidate existing assets on resume or after force-close recovery:
+    // - If marked `done`, confirm the file exists with matching positive size.
+    // - If marked `pending` (e.g. crash occurred between atomic file rename and
+    //   checkpoint flush), adopt already-finalized non-empty files on disk if
+    //   they fit within the budget so we do not needlessly re-download them.
+    int initialTotalBytes = 0;
     for (final a in manifest.assets) {
+      final f = File('${assetsDir.path}${Platform.pathSeparator}${a.localName}');
+      final exists = await f.exists();
+      final diskLen = exists ? await f.length() : 0;
       if (a.status == 'done') {
-        final f = File('${assetsDir.path}${Platform.pathSeparator}${a.localName}');
-        if (await f.exists() && await f.length() == a.bytes && a.bytes > 0) {
-          totalBytes += a.bytes;
+        if (exists && diskLen == a.bytes && a.bytes > 0) {
+          initialTotalBytes += a.bytes;
         } else {
           a.status = 'pending';
           a.bytes = 0;
         }
+      } else if (a.status == 'pending' &&
+          exists &&
+          diskLen > 0 &&
+          initialTotalBytes + diskLen <= maxTotalBytes) {
+        a.status = 'done';
+        a.bytes = diskLen;
+        a.error = null;
+        initialTotalBytes += diskLen;
       }
     }
+
+    final budget = _BundleBudgetTracker(
+      maxTotalBytes: maxTotalBytes,
+      initialBytes: initialTotalBytes,
+    );
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     token.attachClient(client);
     var lastTick = DateTime.now();
-    var lastBytes = totalBytes;
+    var lastBytes = budget.reservedBytes;
+    var completedSinceCheckpoint = 0;
+    var lastCheckpointAt = DateTime.now();
+    Future<void> manifestSaveChain = Future<void>.value();
+
+    Future<void> checkpointManifest({bool force = false}) {
+      final now = DateTime.now();
+      if (!force &&
+          completedSinceCheckpoint < 3 &&
+          now.difference(lastCheckpointAt).inMilliseconds < 1500) {
+        return Future<void>.value();
+      }
+      completedSinceCheckpoint = 0;
+      lastCheckpointAt = now;
+      manifestSaveChain = manifestSaveChain.then((_) async {
+        try {
+          await _saveManifest(bundleDirPath, manifest);
+        } catch (_) {}
+      });
+      return manifestSaveChain;
+    }
 
     void emitProgress({bool force = false}) {
       if (onProgress == null) return;
       final now = DateTime.now();
       final ms = now.difference(lastTick).inMilliseconds;
       if (!force && ms < 200) return;
-      final speed = ms > 0 ? (((totalBytes - lastBytes) * 1000) / ms).round().clamp(0, 1 << 30) : 0;
+      final curBytes = budget.reservedBytes;
+      final speed = ms > 0
+          ? (((curBytes - lastBytes) * 1000) / ms).round().clamp(0, 1 << 30)
+          : 0;
       lastTick = now;
-      lastBytes = totalBytes;
+      lastBytes = curBytes;
       final done = manifest.assets.where((a) => a.status == 'done').length;
       final failed = manifest.assets.where((a) => a.status == 'failed').length;
       onProgress(BundleProgressUpdate(
         assetsDone: done,
         assetsTotal: manifest.assets.length,
         assetsFailed: failed,
-        bytesDownloaded: totalBytes,
+        bytesDownloaded: curBytes,
         speedBps: speed,
       ));
     }
 
     emitProgress(force: true);
 
-    final pending = manifest.assets
-        .where((a) => a.status != 'done')
-        .toList();
+    final pending = manifest.assets.where((a) => a.status != 'done').toList();
     var cursor = 0;
-    bool hitStorageCap = false;
 
     Future<void> worker() async {
       while (!token.isStopped) {
         if (cursor >= pending.length) break;
         final asset = pending[cursor++];
-        if (totalBytes >= maxTotalBytes) {
-          hitStorageCap = true;
+        if (budget.remainingBytes <= 0) {
+          budget.capHit = true;
           asset.status = 'failed';
           asset.error = 'Bundle storage cap reached';
+          completedSinceCheckpoint++;
+          unawaited(checkpointManifest());
+          emitProgress();
           continue;
         }
         final outPath =
@@ -480,38 +649,41 @@ class OfflineBundleRunner {
         if (!isPathContained(bundleDirPath, outPath)) {
           asset.status = 'failed';
           asset.error = 'Path outside bundle directory rejected';
+          completedSinceCheckpoint++;
+          unawaited(checkpointManifest());
           continue;
         }
         try {
-          final fetched = await _fetchWithValidatedRedirects(
+          final fetched = await _streamWithValidatedRedirects(
             client: client,
             startUrl: asset.resolvedUrl,
-            referer: manifest.pageUrl,
+            pageUrl: manifest.pageUrl,
             cookies: cookies,
             token: token,
-            remainingBudgetBytes: maxTotalBytes - totalBytes,
+            outPath: outPath,
+            budget: budget,
           );
           if (token.isStopped) break;
-          if (fetched != null && fetched.bytes.isNotEmpty) {
-            final tmpOut = File('$outPath.tmp');
-            await tmpOut.writeAsBytes(fetched.bytes, flush: true);
-            final target = File(outPath);
-            if (await target.exists()) await target.delete();
-            await tmpOut.rename(outPath);
+          if (fetched != null && fetched.bytesWritten > 0) {
             asset.status = 'done';
-            asset.bytes = fetched.bytes.length;
+            asset.bytes = fetched.bytesWritten;
             asset.etag = fetched.etag;
             asset.error = null;
-            totalBytes += fetched.bytes.length;
           } else {
             asset.status = 'failed';
             asset.error = 'Empty or rejected resource';
           }
+        } on _BudgetExceededException {
+          if (token.isStopped) break;
+          asset.status = 'failed';
+          asset.error = 'Bundle storage cap reached';
         } catch (e) {
           if (token.isStopped) break;
           asset.status = 'failed';
           asset.error = e.toString();
         }
+        completedSinceCheckpoint++;
+        unawaited(checkpointManifest());
         emitProgress();
       }
     }
@@ -526,10 +698,14 @@ class OfflineBundleRunner {
       client.close(force: true);
     }
 
+    await manifestSaveChain;
     await _saveManifest(bundleDirPath, manifest);
 
     final doneCount = manifest.assets.where((a) => a.status == 'done').length;
     final failedCount = manifest.assets.where((a) => a.status == 'failed').length;
+    final finalTotalBytes = manifest.assets
+        .where((a) => a.status == 'done')
+        .fold<int>(0, (acc, a) => acc + a.bytes);
     emitProgress(force: true);
 
     if (token.isCancelled) {
@@ -542,7 +718,7 @@ class OfflineBundleRunner {
         assetsDone: doneCount,
         assetsTotal: manifest.assets.length,
         assetsFailed: failedCount,
-        totalBytes: totalBytes,
+        totalBytes: finalTotalBytes,
       );
     }
 
@@ -555,7 +731,7 @@ class OfflineBundleRunner {
         assetsDone: doneCount,
         assetsTotal: manifest.assets.length,
         assetsFailed: failedCount,
-        totalBytes: totalBytes,
+        totalBytes: finalTotalBytes,
       );
     }
 
@@ -576,7 +752,7 @@ class OfflineBundleRunner {
         assetsDone: doneCount,
         assetsTotal: manifest.assets.length,
         assetsFailed: failedCount,
-        totalBytes: totalBytes,
+        totalBytes: finalTotalBytes,
         error: 'Invalid bundle output path.',
       );
     }
@@ -590,42 +766,71 @@ class OfflineBundleRunner {
       assetsDone: doneCount,
       assetsTotal: manifest.assets.length,
       assetsFailed: failedCount,
-      totalBytes: totalBytes,
-      error: hitStorageCap
+      totalBytes: finalTotalBytes,
+      error: budget.capHit
           ? 'Completed with storage cap limit ($failedCount skipped).'
           : null,
     );
   }
 
-  static Future<({Uint8List bytes, String? etag})?> _fetchWithValidatedRedirects({
+  /// Streams a remote asset directly to a staging `.tmp` file on disk (no full
+  /// RAM buffering), enforcing shared synchronous byte-budget reservations on
+  /// every chunk and strict origin/cookie/Referer isolation across redirects.
+  static Future<({int bytesWritten, String? etag})?> _streamWithValidatedRedirects({
     required HttpClient client,
     required String startUrl,
-    required String referer,
+    required String pageUrl,
     required String? cookies,
     required BundleCancelToken token,
-    required int remainingBudgetBytes,
+    required String outPath,
+    required _BundleBudgetTracker budget,
   }) async {
     var current = Uri.tryParse(startUrl);
-    final originHost = Uri.tryParse(referer)?.host.toLowerCase() ?? '';
+    final originUri = Uri.tryParse(pageUrl);
+    var crossedOrigin = false;
+
     for (var hop = 0; hop < 5; hop++) {
       if (token.isStopped || current == null) return null;
       if (!await isSafeRemoteUri(current)) return null;
 
-      final req = await client.getUrl(current).timeout(const Duration(seconds: 10));
+      final sameOrigin = originUri != null && isSameOrigin(originUri, current);
+      final downgraded = originUri != null &&
+          originUri.scheme.toLowerCase() == 'https' &&
+          current.scheme.toLowerCase() != 'https';
+      if (!sameOrigin || downgraded) {
+        crossedOrigin = true;
+      }
+
+      final req =
+          await client.getUrl(current).timeout(const Duration(seconds: 10));
       req.followRedirects = false;
-      req.headers.set('referer', referer);
-      // Only send cookies to same-origin hosts (never leak session cookies across domains)
+
+      if (originUri != null) {
+        final safeRef = buildSafeReferer(originUri, current);
+        if (safeRef != null && safeRef.isNotEmpty) {
+          req.headers.set('referer', safeRef);
+        }
+      }
+      // Strictly forward cookies ONLY on exact same-origin (scheme + host +
+      // effective port), with zero HTTPS->HTTP downgrade and zero prior
+      // cross-origin redirect hop.
       if (cookies != null &&
           cookies.isNotEmpty &&
-          originHost.isNotEmpty &&
-          current.host.toLowerCase() == originHost) {
+          !crossedOrigin &&
+          sameOrigin &&
+          !downgraded) {
         req.headers.set('cookie', cookies);
       }
+
       final resp = await req.close().timeout(const Duration(seconds: 12));
       if (resp.isRedirect &&
           resp.headers.value(HttpHeaders.locationHeader) != null) {
         await resp.drain<void>();
-        final next = current.resolve(resp.headers.value(HttpHeaders.locationHeader)!);
+        final next =
+            current.resolve(resp.headers.value(HttpHeaders.locationHeader)!);
+        if (originUri != null && !isSameOrigin(originUri, next)) {
+          crossedOrigin = true;
+        }
         current = next;
         continue;
       }
@@ -633,18 +838,57 @@ class OfflineBundleRunner {
         await resp.drain<void>();
         return null;
       }
-      final builder = BytesBuilder(copy: false);
-      await for (final chunk in resp.timeout(const Duration(seconds: 15))) {
-        if (token.isStopped) return null;
-        if (builder.length + chunk.length > remainingBudgetBytes) {
+
+      // Fast-fail if Content-Length already exceeds remaining shared budget.
+      if (resp.contentLength > 0 && resp.contentLength > budget.remainingBytes) {
+        budget.capHit = true;
+        await resp.drain<void>();
+        throw const _BudgetExceededException();
+      }
+
+      final tmpFile = File('$outPath.tmp');
+      IOSink? sink;
+      var written = 0;
+      var committed = false;
+      try {
+        sink = tmpFile.openWrite();
+        await for (final chunk in resp.timeout(const Duration(seconds: 15))) {
+          if (token.isStopped) return null;
+          if (!budget.tryReserve(chunk.length)) {
+            throw const _BudgetExceededException();
+          }
+          written += chunk.length;
+          sink.add(chunk);
+        }
+        await sink.flush();
+        await sink.close();
+        sink = null;
+        if (token.isStopped || written <= 0) {
           return null;
         }
-        builder.add(chunk);
+        final target = File(outPath);
+        if (await target.exists()) await target.delete();
+        await tmpFile.rename(outPath);
+        committed = true;
+        return (
+          bytesWritten: written,
+          etag: resp.headers.value(HttpHeaders.etagHeader),
+        );
+      } finally {
+        if (sink != null) {
+          try {
+            await sink.close();
+          } catch (_) {}
+        }
+        if (!committed) {
+          if (written > 0) {
+            budget.release(written);
+          }
+          try {
+            if (await tmpFile.exists()) await tmpFile.delete();
+          } catch (_) {}
+        }
       }
-      return (
-        bytes: builder.takeBytes(),
-        etag: resp.headers.value(HttpHeaders.etagHeader),
-      );
     }
     return null;
   }

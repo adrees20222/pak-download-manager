@@ -525,6 +525,26 @@ class _BrowserTabViewState extends State<BrowserTabView> {
     final pageUrl = _activeTab.url;
     final cookies = await _readCookiesForUrl(media.url) ??
         (pageUrl.isNotEmpty ? await _readCookiesForUrl(pageUrl) : null);
+    if (PixeldrainService.isPixeldrainFileUrl(media.url)) {
+      final uiId = await widget.controller.addDownloadDurable(
+        url: media.url,
+        referer: media.referer ?? (pageUrl.isNotEmpty ? pageUrl : null),
+        cookies: cookies,
+      );
+      if (mounted && uiId > 0) {
+        final item = widget.controller.items
+            .where((i) => i.uiId == uiId)
+            .firstOrNull;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Pixeldrain inspected & queued: ${item?.filename ?? media.title}',
+            ),
+          ),
+        );
+      }
+      return;
+    }
     final ext = media.kind == 'audio'
         ? 'm4a'
         : (media.kind == 'hls' || media.kind == 'dash' || media.kind == 'mp4')
@@ -698,14 +718,16 @@ class _BrowserTabViewState extends State<BrowserTabView> {
               ),
             ),
             const SizedBox(height: 22),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+            Wrap(
+              alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 4,
               children: [
                 const Text(
                   'Bookmarks & Quick Access',
                   style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
                 ),
-                const SizedBox(width: 8),
                 TextButton.icon(
                   onPressed: () => BookmarksManagerDialog.show(
                     context,
@@ -846,186 +868,384 @@ class _BrowserTabViewState extends State<BrowserTabView> {
             ],
           ),
         ),
-        // Navigation Bar
+        // Navigation Bar (responsive: compact single-row on Android/narrow screens to prevent overflow)
         Padding(
           padding: const EdgeInsets.fromLTRB(6, 2, 6, 4),
-          child: Row(
-            children: [
-              IconButton(
-                tooltip: 'Browser Home',
-                icon: const Icon(Icons.home_outlined, size: 20),
-                onPressed: _goHome,
-              ),
-              IconButton(
-                tooltip: 'Back',
-                icon: const Icon(Icons.arrow_back, size: 20),
-                onPressed: () => tab.webCtrl?.goBack(),
-              ),
-              IconButton(
-                tooltip: 'Reload',
-                icon: const Icon(Icons.refresh, size: 20),
-                onPressed: () => tab.webCtrl?.reload(),
-              ),
-              Expanded(
-                child: TextField(
-                  controller: _urlCtrl,
-                  textInputAction: TextInputAction.search,
-                  decoration: InputDecoration(
-                    hintText: 'Search or enter URL...',
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(24),
-                    ),
-                  ),
-                  onSubmitted: _navigateActive,
-                ),
-              ),
-              if (tab.url.isNotEmpty && !tab.isOfflineBundle)
-                ListenableBuilder(
-                  listenable: _bookmarksService,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final compact = Platform.isAndroid || constraints.maxWidth < 640;
+              final compactBtnConstraints = const BoxConstraints(
+                minWidth: 36,
+                minHeight: 36,
+              );
+              final compactBtnPadding = const EdgeInsets.all(6);
+
+              Widget buildShieldButton() {
+                return ListenableBuilder(
+                  listenable: _shieldService,
                   builder: (context, _) {
-                    final saved = _bookmarksService.isBookmarked(tab.url);
-                    return IconButton(
-                      tooltip: saved ? 'Remove Bookmark' : 'Bookmark This Page',
+                    final totalBlocked = _blockedAdsCount +
+                        _blockedTrackersCount +
+                        _blockedPopupsCount;
+                    final host =
+                        Uri.tryParse(tab.url)?.host.toLowerCase() ?? '';
+                    final siteOff = _shieldService.isHostDisabled(host);
+                    final active =
+                        _shieldMode == BrowserShieldMode.aggressive && !siteOff;
+                    final siteRulesCount =
+                        _shieldService.allRulesForHost(host).length;
+                    return PopupMenuButton<String>(
+                      padding: compact ? compactBtnPadding : const EdgeInsets.all(8),
+                      constraints: compact ? compactBtnConstraints : null,
+                      tooltip:
+                          'PakDM Shield: ${active ? 'Aggressive' : 'Off'} ($totalBlocked blocked)',
                       icon: Icon(
-                        saved ? Icons.star_rounded : Icons.star_border_rounded,
+                        active
+                            ? Icons.verified_user_rounded
+                            : Icons.shield_outlined,
                         size: 20,
-                        color: saved ? Colors.amber.shade700 : null,
+                        color: active ? const Color(0xFF0E7C5B) : null,
                       ),
-                      onPressed: _toggleCurrentBookmark,
-                    );
-                  },
-                ),
-              IconButton(
-                tooltip: 'Bookmarks Manager',
-                icon: const Icon(Icons.bookmarks_outlined, size: 20),
-                onPressed: () => BookmarksManagerDialog.show(
-                  context,
-                  service: _bookmarksService,
-                  defaultExportDir: widget.controller.defaultSaveDir,
-                  onOpenUrl: _navigateActive,
-                ),
-              ),
-              ListenableBuilder(
-                listenable: _shieldService,
-                builder: (context, _) {
-                  final totalBlocked = _blockedAdsCount +
-                      _blockedTrackersCount +
-                      _blockedPopupsCount;
-                  final host = Uri.tryParse(tab.url)?.host.toLowerCase() ?? '';
-                  final siteOff = _shieldService.isHostDisabled(host);
-                  final active = _shieldMode == BrowserShieldMode.aggressive &&
-                      !siteOff;
-                  final siteRulesCount =
-                      _shieldService.allRulesForHost(host).length;
-                  return PopupMenuButton<String>(
-                    tooltip:
-                        'PakDM Shield: ${active ? 'Aggressive' : 'Off'} ($totalBlocked blocked)',
-                    icon: Icon(
-                      active ? Icons.verified_user_rounded : Icons.shield_outlined,
-                      size: 20,
-                      color: active ? const Color(0xFF0E7C5B) : null,
-                    ),
-                    onSelected: (choice) async {
-                      if (choice == 'mode_aggressive') {
-                        await _shieldService
-                            .setGlobalMode(BrowserShieldMode.aggressive);
-                        tab.webCtrl?.reload();
-                      } else if (choice == 'mode_off') {
-                        await _shieldService.setGlobalMode(BrowserShieldMode.off);
-                        tab.webCtrl?.reload();
-                      } else if (choice == 'toggle_site' && host.isNotEmpty) {
-                        await _shieldService.toggleHostDisabled(host);
-                        tab.webCtrl?.reload();
-                      } else if (choice == 'block_element') {
-                        await _launchElementPicker();
-                      } else if (choice == 'manage_rules') {
-                        if (!mounted) return;
-                        await BlockedElementsDialog.show(
-                          this.context,
-                          service: _shieldService,
-                          currentHost: host,
-                          onRulesChanged: () => tab.webCtrl?.reload(),
-                        );
-                      }
-                    },
-                    itemBuilder: (_) => [
-                      CheckedPopupMenuItem(
-                        value: 'mode_aggressive',
-                        checked: _shieldMode == BrowserShieldMode.aggressive,
-                        child: const Text('PakDM Shield: Aggressive'),
-                      ),
-                      CheckedPopupMenuItem(
-                        value: 'mode_off',
-                        checked: _shieldMode == BrowserShieldMode.off,
-                        child: const Text('PakDM Shield: Off'),
-                      ),
-                      const PopupMenuDivider(),
-                      PopupMenuItem(
-                        enabled: false,
-                        child: Text(
-                          'Ads: $_blockedAdsCount  •  Trackers: $_blockedTrackersCount  •  Popups: $_blockedPopupsCount',
-                          style: const TextStyle(fontSize: 12),
+                      onSelected: (choice) async {
+                        if (choice == 'mode_aggressive') {
+                          await _shieldService
+                              .setGlobalMode(BrowserShieldMode.aggressive);
+                          tab.webCtrl?.reload();
+                        } else if (choice == 'mode_off') {
+                          await _shieldService
+                              .setGlobalMode(BrowserShieldMode.off);
+                          tab.webCtrl?.reload();
+                        } else if (choice == 'toggle_site' && host.isNotEmpty) {
+                          await _shieldService.toggleHostDisabled(host);
+                          tab.webCtrl?.reload();
+                        } else if (choice == 'block_element') {
+                          await _launchElementPicker();
+                        } else if (choice == 'manage_rules') {
+                          if (!mounted) return;
+                          await BlockedElementsDialog.show(
+                            this.context,
+                            service: _shieldService,
+                            currentHost: host,
+                            onRulesChanged: () => tab.webCtrl?.reload(),
+                          );
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        CheckedPopupMenuItem(
+                          value: 'mode_aggressive',
+                          checked: _shieldMode == BrowserShieldMode.aggressive,
+                          child: const Text('PakDM Shield: Aggressive'),
                         ),
-                      ),
-                      const PopupMenuDivider(),
-                      if (tab.url.isNotEmpty && !tab.isOfflineBundle)
-                        const PopupMenuItem(
-                          value: 'block_element',
+                        CheckedPopupMenuItem(
+                          value: 'mode_off',
+                          checked: _shieldMode == BrowserShieldMode.off,
+                          child: const Text('PakDM Shield: Off'),
+                        ),
+                        const PopupMenuDivider(),
+                        PopupMenuItem(
+                          enabled: false,
+                          child: Text(
+                            'Ads: $_blockedAdsCount  •  Trackers: $_blockedTrackersCount  •  Popups: $_blockedPopupsCount',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                        const PopupMenuDivider(),
+                        if (tab.url.isNotEmpty && !tab.isOfflineBundle)
+                          const PopupMenuItem(
+                            value: 'block_element',
+                            child: Row(
+                              children: [
+                                Icon(Icons.ads_click_rounded, size: 18),
+                                SizedBox(width: 8),
+                                Text('Block Element...'),
+                              ],
+                            ),
+                          ),
+                        PopupMenuItem(
+                          value: 'manage_rules',
                           child: Row(
                             children: [
-                              Icon(Icons.ads_click_rounded, size: 18),
-                              SizedBox(width: 8),
-                              Text('Block Element...'),
+                              const Icon(Icons.rule_rounded, size: 18),
+                              const SizedBox(width: 8),
+                              Text(
+                                'Manage Rules${siteRulesCount > 0 ? ' ($siteRulesCount)' : ''}',
+                              ),
                             ],
                           ),
                         ),
-                      PopupMenuItem(
-                        value: 'manage_rules',
-                        child: Row(
-                          children: [
-                            const Icon(Icons.rule_rounded, size: 18),
-                            const SizedBox(width: 8),
-                            Text('Manage Rules${siteRulesCount > 0 ? ' ($siteRulesCount)' : ''}'),
-                          ],
-                        ),
-                      ),
-                      if (host.isNotEmpty)
-                        PopupMenuItem(
-                          value: 'toggle_site',
-                          child: Text(
-                            siteOff
-                                ? 'Enable Shield on $host'
-                                : 'Turn Shield Off for $host',
+                        if (host.isNotEmpty)
+                          PopupMenuItem(
+                            value: 'toggle_site',
+                            child: Text(
+                              siteOff
+                                  ? 'Enable Shield on $host'
+                                  : 'Turn Shield Off for $host',
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                );
+              }
+
+              if (compact) {
+                return Row(
+                  children: [
+                    IconButton(
+                      tooltip: 'Back',
+                      padding: compactBtnPadding,
+                      constraints: compactBtnConstraints,
+                      icon: const Icon(Icons.arrow_back, size: 20),
+                      onPressed: () => tab.webCtrl?.goBack(),
+                    ),
+                    IconButton(
+                      tooltip: 'Reload',
+                      padding: compactBtnPadding,
+                      constraints: compactBtnConstraints,
+                      icon: const Icon(Icons.refresh, size: 20),
+                      onPressed: () => tab.webCtrl?.reload(),
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: TextField(
+                        controller: _urlCtrl,
+                        textInputAction: TextInputAction.search,
+                        style: const TextStyle(fontSize: 13.5),
+                        decoration: InputDecoration(
+                          hintText: 'Search or enter URL...',
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(24),
                           ),
                         ),
-                    ],
-                  );
-                },
-              ),
-              if (tab.url.isNotEmpty && !tab.isOfflineBundle)
-                IconButton(
-                  tooltip: 'Block Element (Picker)',
-                  icon: const Icon(Icons.ads_click_rounded, size: 20),
-                  onPressed: _launchElementPicker,
-                ),
-              if (tab.url.isNotEmpty && !tab.isOfflineBundle)
-                IconButton(
-                  tooltip: 'Hide Blocking Overlay (Zapper)',
-                  icon: const Icon(Icons.layers_clear_outlined, size: 20),
-                  onPressed: _zapBlockingOverlay,
-                ),
-              if (tab.url.isNotEmpty && !tab.isOfflineBundle)
-                IconButton(
-                  tooltip: 'Save Offline Study Bundle',
-                  icon: const Icon(Icons.save_alt_rounded, size: 20),
-                  onPressed: _saveOfflineBundle,
-                ),
-            ],
+                        onSubmitted: _navigateActive,
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    buildShieldButton(),
+                    PopupMenuButton<String>(
+                      tooltip: 'More browser actions',
+                      padding: compactBtnPadding,
+                      constraints: compactBtnConstraints,
+                      icon: const Icon(Icons.more_vert_rounded, size: 20),
+                      onSelected: (choice) async {
+                        switch (choice) {
+                          case 'home':
+                            _goHome();
+                            break;
+                          case 'forward':
+                            await tab.webCtrl?.goForward();
+                            break;
+                          case 'bookmark_toggle':
+                            await _toggleCurrentBookmark();
+                            break;
+                          case 'bookmarks_manager':
+                            if (!mounted) return;
+                            await BookmarksManagerDialog.show(
+                              this.context,
+                              service: _bookmarksService,
+                              defaultExportDir: widget.controller.defaultSaveDir,
+                              onOpenUrl: _navigateActive,
+                            );
+                            break;
+                          case 'block_element':
+                            await _launchElementPicker();
+                            break;
+                          case 'zap_overlay':
+                            await _zapBlockingOverlay();
+                            break;
+                          case 'offline_bundle':
+                            await _saveOfflineBundle();
+                            break;
+                        }
+                      },
+                      itemBuilder: (_) {
+                        final hasLivePage =
+                            tab.url.isNotEmpty && !tab.isOfflineBundle;
+                        final saved = hasLivePage &&
+                            _bookmarksService.isBookmarked(tab.url);
+                        return [
+                          const PopupMenuItem(
+                            value: 'home',
+                            child: Row(
+                              children: [
+                                Icon(Icons.home_outlined, size: 18),
+                                SizedBox(width: 10),
+                                Text('Home'),
+                              ],
+                            ),
+                          ),
+                          const PopupMenuItem(
+                            value: 'forward',
+                            child: Row(
+                              children: [
+                                Icon(Icons.arrow_forward, size: 18),
+                                SizedBox(width: 10),
+                                Text('Forward'),
+                              ],
+                            ),
+                          ),
+                          const PopupMenuDivider(),
+                          if (hasLivePage)
+                            PopupMenuItem(
+                              value: 'bookmark_toggle',
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    saved
+                                        ? Icons.star_rounded
+                                        : Icons.star_border_rounded,
+                                    size: 18,
+                                    color: saved ? Colors.amber.shade700 : null,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Text(saved
+                                      ? 'Remove Bookmark'
+                                      : 'Add Bookmark'),
+                                ],
+                              ),
+                            ),
+                          const PopupMenuItem(
+                            value: 'bookmarks_manager',
+                            child: Row(
+                              children: [
+                                Icon(Icons.bookmarks_outlined, size: 18),
+                                SizedBox(width: 10),
+                                Text('Manage Bookmarks'),
+                              ],
+                            ),
+                          ),
+                          if (hasLivePage) ...[
+                            const PopupMenuDivider(),
+                            const PopupMenuItem(
+                              value: 'block_element',
+                              child: Row(
+                                children: [
+                                  Icon(Icons.ads_click_rounded, size: 18),
+                                  SizedBox(width: 10),
+                                  Text('Block Element'),
+                                ],
+                              ),
+                            ),
+                            const PopupMenuItem(
+                              value: 'zap_overlay',
+                              child: Row(
+                                children: [
+                                  Icon(Icons.layers_clear_outlined, size: 18),
+                                  SizedBox(width: 10),
+                                  Text('Remove Overlay'),
+                                ],
+                              ),
+                            ),
+                            const PopupMenuItem(
+                              value: 'offline_bundle',
+                              child: Row(
+                                children: [
+                                  Icon(Icons.save_alt_rounded, size: 18),
+                                  SizedBox(width: 10),
+                                  Text('Save Offline Study Bundle'),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ];
+                      },
+                    ),
+                  ],
+                );
+              }
+
+              return Row(
+                children: [
+                  IconButton(
+                    tooltip: 'Browser Home',
+                    icon: const Icon(Icons.home_outlined, size: 20),
+                    onPressed: _goHome,
+                  ),
+                  IconButton(
+                    tooltip: 'Back',
+                    icon: const Icon(Icons.arrow_back, size: 20),
+                    onPressed: () => tab.webCtrl?.goBack(),
+                  ),
+                  IconButton(
+                    tooltip: 'Reload',
+                    icon: const Icon(Icons.refresh, size: 20),
+                    onPressed: () => tab.webCtrl?.reload(),
+                  ),
+                  Expanded(
+                    child: TextField(
+                      controller: _urlCtrl,
+                      textInputAction: TextInputAction.search,
+                      decoration: InputDecoration(
+                        hintText: 'Search or enter URL...',
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(24),
+                        ),
+                      ),
+                      onSubmitted: _navigateActive,
+                    ),
+                  ),
+                  if (tab.url.isNotEmpty && !tab.isOfflineBundle)
+                    ListenableBuilder(
+                      listenable: _bookmarksService,
+                      builder: (context, _) {
+                        final saved = _bookmarksService.isBookmarked(tab.url);
+                        return IconButton(
+                          tooltip: saved
+                              ? 'Remove Bookmark'
+                              : 'Bookmark This Page',
+                          icon: Icon(
+                            saved
+                                ? Icons.star_rounded
+                                : Icons.star_border_rounded,
+                            size: 20,
+                            color: saved ? Colors.amber.shade700 : null,
+                          ),
+                          onPressed: _toggleCurrentBookmark,
+                        );
+                      },
+                    ),
+                  IconButton(
+                    tooltip: 'Bookmarks Manager',
+                    icon: const Icon(Icons.bookmarks_outlined, size: 20),
+                    onPressed: () => BookmarksManagerDialog.show(
+                      context,
+                      service: _bookmarksService,
+                      defaultExportDir: widget.controller.defaultSaveDir,
+                      onOpenUrl: _navigateActive,
+                    ),
+                  ),
+                  buildShieldButton(),
+                  if (tab.url.isNotEmpty && !tab.isOfflineBundle)
+                    IconButton(
+                      tooltip: 'Block Element (Picker)',
+                      icon: const Icon(Icons.ads_click_rounded, size: 20),
+                      onPressed: _launchElementPicker,
+                    ),
+                  if (tab.url.isNotEmpty && !tab.isOfflineBundle)
+                    IconButton(
+                      tooltip: 'Hide Blocking Overlay (Zapper)',
+                      icon: const Icon(Icons.layers_clear_outlined, size: 20),
+                      onPressed: _zapBlockingOverlay,
+                    ),
+                  if (tab.url.isNotEmpty && !tab.isOfflineBundle)
+                    IconButton(
+                      tooltip: 'Save Offline Study Bundle',
+                      icon: const Icon(Icons.save_alt_rounded, size: 20),
+                      onPressed: _saveOfflineBundle,
+                    ),
+                ],
+              );
+            },
           ),
         ),
         ListenableBuilder(
@@ -1372,6 +1592,31 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                         }
                       }
                       final cookies = await _readCookiesForUrl(u);
+                      if (PixeldrainService.isPixeldrainFileUrl(u)) {
+                        final uiId = await widget.controller.addDownloadDurable(
+                          url: u,
+                          filename: fname,
+                          referer: t.url,
+                          cookies: cookies,
+                          userAgent: req.userAgent,
+                        );
+                        if (mounted && uiId > 0) {
+                          final item = widget.controller.items
+                              .where((i) => i.uiId == uiId)
+                              .firstOrNull;
+                          ScaffoldMessenger.of(this.context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'Pixeldrain inspected & captured: ${item?.filename ?? fname ?? u}',
+                              ),
+                            ),
+                          );
+                        }
+                        return DownloadStartResponse(
+                          handled: true,
+                          action: DownloadStartResponseAction.CANCEL,
+                        );
+                      }
                       widget.controller.addDownload(
                         url: u,
                         filename: fname,

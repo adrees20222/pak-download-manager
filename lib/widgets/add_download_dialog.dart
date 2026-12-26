@@ -46,6 +46,11 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
   bool _submitting = false;
   bool _inspectingPixeldrain = false;
   bool _usePixeldrainFastMirror = false;
+  bool _userEditedName = false;
+  bool _userEditedSha = false;
+  String _lastAutoName = '';
+  String _lastAutoSha = '';
+  int _inspectSeq = 0;
   String? _lastInspectedPixeldrainId;
   PixeldrainFileInfo? _pixeldrainInfo;
 
@@ -60,11 +65,30 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
     _prefillFromClipboard();
   }
 
+  void _clearAutoFilledMetadata() {
+    if (!_userEditedName &&
+        (_lastAutoName.isNotEmpty && _nameCtrl.text == _lastAutoName)) {
+      _nameCtrl.clear();
+    }
+    if (!_userEditedSha &&
+        (_lastAutoSha.isNotEmpty && _shaCtrl.text == _lastAutoSha)) {
+      _shaCtrl.clear();
+    }
+    _lastAutoName = '';
+    _lastAutoSha = '';
+  }
+
   void _onUrlChanged() {
     final url = _urlCtrl.text.trim();
     final id = PixeldrainService.extractFileId(url);
     if (id == null) {
-      if (_pixeldrainInfo != null || _inspectingPixeldrain) {
+      if (_pixeldrainInfo != null ||
+          _inspectingPixeldrain ||
+          _lastInspectedPixeldrainId != null ||
+          _lastAutoName.isNotEmpty ||
+          _lastAutoSha.isNotEmpty) {
+        _inspectSeq++;
+        _clearAutoFilledMetadata();
         setState(() {
           _pixeldrainInfo = null;
           _inspectingPixeldrain = false;
@@ -75,26 +99,40 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
     }
     if (id != _lastInspectedPixeldrainId) {
       _lastInspectedPixeldrainId = id;
+      _clearAutoFilledMetadata();
       _inspectPixeldrain(url, id);
     }
   }
 
   Future<void> _inspectPixeldrain(String url, String id) async {
+    final seq = ++_inspectSeq;
     setState(() {
       _inspectingPixeldrain = true;
       _pixeldrainInfo = null;
     });
-    final info = await PixeldrainService.inspect(url);
-    if (!mounted || _lastInspectedPixeldrainId != id) return;
+    final info = await PixeldrainService.inspect(
+      url,
+      apiBaseUrlOverride: PixeldrainService.apiBaseUrlOverrideForTest,
+    );
+    if (!mounted || seq != _inspectSeq || _lastInspectedPixeldrainId != id) {
+      return;
+    }
     setState(() {
       _inspectingPixeldrain = false;
       _pixeldrainInfo = info;
       if (info != null) {
-        if (_nameCtrl.text.trim().isEmpty && info.name.isNotEmpty) {
+        if (!_userEditedName && info.name.isNotEmpty) {
           _nameCtrl.text = info.name;
+          _lastAutoName = info.name;
         }
-        if (_shaCtrl.text.trim().isEmpty && info.sha256 != null) {
-          _shaCtrl.text = info.sha256!;
+        if (!_userEditedSha) {
+          if (info.hasSha256) {
+            _shaCtrl.text = info.sha256!;
+            _lastAutoSha = info.sha256!;
+          } else {
+            _shaCtrl.clear();
+            _lastAutoSha = '';
+          }
         }
       }
     });
@@ -255,6 +293,10 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
               const SizedBox(height: 12),
               TextField(
                 controller: _nameCtrl,
+                onChanged: (v) {
+                  _userEditedName =
+                      v.trim().isNotEmpty && v != _lastAutoName;
+                },
                 decoration: const InputDecoration(
                   labelText: 'File name (optional)',
                   hintText: 'Auto-detect from server',
@@ -292,6 +334,10 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
               ),
               TextField(
                 controller: _shaCtrl,
+                onChanged: (v) {
+                  _userEditedSha =
+                      v.trim().isNotEmpty && v != _lastAutoSha;
+                },
                 decoration: const InputDecoration(
                   labelText: 'Expected SHA-256 (optional)',
                   hintText: 'Verify integrity automatically on finish',

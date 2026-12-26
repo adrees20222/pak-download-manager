@@ -653,10 +653,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               action: SnackBarAction(
                 label: 'Download',
                 onPressed: () {
-                  final id = _controller.addDownload(url: raw);
-                  if (id > 0 && mounted) {
-                    _scheduleProgressDialog(id);
-                  }
+                  unawaited(() async {
+                    final id = await _controller.addDownloadDurable(url: raw);
+                    if (id > 0 && mounted) {
+                      _scheduleProgressDialog(id);
+                    }
+                  }());
                 },
               ),
             ),

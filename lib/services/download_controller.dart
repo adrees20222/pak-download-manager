@@ -855,13 +855,37 @@ class DownloadController extends ChangeNotifier {
     bool? usePixeldrainFastMirror,
     bool startPaused = false,
   }) async {
+    var effectiveUrl = url.trim();
+    var effectiveFilename = filename;
+    var effectiveSha256 = expectedSha256;
+    var effectiveCookies = cookies;
+    int? preInspectedTotalBytes;
+
+    // Centralized Pixeldrain preparation across ALL durable entry points
+    // (silent auto-capture, popup capture, browser interception, media capture).
+    if (PixeldrainService.isPixeldrainFileUrl(effectiveUrl)) {
+      final useFast = usePixeldrainFastMirror ?? pixeldrainFastMirror;
+      final prepared = await PixeldrainService.prepareDownload(
+        rawUrl: effectiveUrl,
+        filename: effectiveFilename,
+        expectedSha256: effectiveSha256,
+        cookies: effectiveCookies,
+        useFastMirror: useFast,
+      );
+      effectiveUrl = prepared.url;
+      effectiveFilename = prepared.filename;
+      effectiveSha256 = prepared.expectedSha256;
+      effectiveCookies = prepared.cookies;
+      preInspectedTotalBytes = prepared.sizeBytes;
+    }
+
     final trimmed = _normalizeDownloadUrl(
-      url.trim(),
+      effectiveUrl,
       useFastMirrorOverride: usePixeldrainFastMirror,
     );
     if (trimmed.isEmpty) return -1;
     final stripMirrorAuth = PixeldrainService.isThirdPartyMirrorUrl(trimmed);
-    final safeCookies = stripMirrorAuth ? null : cookies;
+    final safeCookies = stripMirrorAuth ? null : effectiveCookies;
 
     final dir = (saveDir?.trim().isNotEmpty == true)
         ? saveDir!.trim()
@@ -871,8 +895,8 @@ class DownloadController extends ChangeNotifier {
     // aggregate global speed cap managed inside pak-ffi.
     final limitBps = (speedLimitBps ?? 0).clamp(0, 1 << 30);
 
-    final explicitName = filename?.trim().isNotEmpty == true
-        ? filename!.trim()
+    final explicitName = effectiveFilename?.trim().isNotEmpty == true
+        ? effectiveFilename!.trim()
         : null;
     final baseName = explicitName ?? _guessFilename(trimmed);
     final lowerUrl = trimmed.toLowerCase();
@@ -918,12 +942,13 @@ class DownloadController extends ChangeNotifier {
       url: trimmed,
       filename: resolvedName,
       saveDir: dir,
+      totalBytes: preInspectedTotalBytes,
       category: DownloadCategory.fromFilename(resolvedName),
       maxConnections: conns,
       speedLimitBps: limitBps,
-      expectedSha256: expectedSha256?.trim().isEmpty == true
+      expectedSha256: effectiveSha256?.trim().isEmpty == true
           ? null
-          : expectedSha256?.trim(),
+          : effectiveSha256?.trim(),
       audioUrl: audioUrl?.trim().isEmpty == true ? null : audioUrl?.trim(),
       sourcePageUrl: sourcePageUrl?.trim().isEmpty == true
           ? null
