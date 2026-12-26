@@ -3,6 +3,7 @@ import 'dart:ffi';
 import 'dart:io';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart';
 
 typedef _StartNative = Uint64 Function(Pointer<Utf8>);
 typedef _StartDart = int Function(Pointer<Utf8>);
@@ -91,6 +92,11 @@ class PakEngineFfi {
     _tryLoad();
   }
 
+  /// Creates an unavailable FFI handle for hermetic Dart unit tests that should
+  /// not load native DLLs or lock temp SQLite files inside the test VM.
+  @visibleForTesting
+  PakEngineFfi.unavailable();
+
   void _tryLoad() {
     final candidates = <String>[];
     if (Platform.isWindows) {
@@ -100,10 +106,8 @@ class PakEngineFfi {
         'rust${Platform.pathSeparator}target${Platform.pathSeparator}release${Platform.pathSeparator}pak_ffi.dll',
         'pak_ffi.dll',
       ]);
-    } else if (Platform.isAndroid || Platform.isLinux) {
+    } else if (Platform.isAndroid) {
       candidates.add('libpak_ffi.so');
-    } else if (Platform.isMacOS) {
-      candidates.add('libpak_ffi.dylib');
     }
 
     for (final path in candidates) {

@@ -61,7 +61,7 @@ jobs:
           cargo install cargo-ndk
           (cd rust && cargo ndk -t armeabi-v7a -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs build --release -p pak-ffi)
       - name: Build Split-ABI Android APKs
-        run: flutter build apk --release --split-per-abi --android-skip-build-dependency-validation
+        run: flutter build apk --release --split-per-abi --android-skip-build-dependency-validation -PallowUnsignedCiBuild=true
       - uses: actions/upload-artifact@v5
         with:
           name: pakdm-android-apks
@@ -84,7 +84,7 @@ jobs:
       - name: Build Rust FFI & Native Host
         run: |
           cd rust
-          cargo build --release -p pak-ffi -p pak-nmhost
+          cargo build --locked --release -p pak-ffi -p pak-nmhost
       - name: Build Windows App
         run: |
           flutter build windows --release
@@ -96,85 +96,21 @@ jobs:
           name: pakdm-windows-x64
           path: pakdm-windows-x64.zip
 
-  build-linux:
-    needs: [test]
-    # Upstream flutter_inappwebview_linux 6.2.0-beta.3 requires WPEWebKit 2.40+
-    # (WebKitNetworkSession) not packaged in Ubuntu LTS apt; non-blocking until stable.
-    runs-on: ubuntu-22.04
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v5
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust -> target
-          key: linux
-      - name: Install Linux deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libsqlite3-dev libwpewebkit-1.0-dev libwpebackend-fdo-1.0-dev libwebkit2gtk-4.0-dev
-      - name: Build Rust & Linux App
-        run: |
-          (cd rust && cargo build --release -p pak-ffi -p pak-nmhost)
-          flutter build linux --release
-          cp rust/target/release/libpak_ffi.so build/linux/x64/release/bundle/lib/
-          cp rust/target/release/pak-nmhost build/linux/x64/release/bundle/
-          tar -czf pakdm-linux-x64.tar.gz -C build/linux/x64/release/bundle .
-      - uses: actions/upload-artifact@v5
-        with:
-          name: pakdm-linux-x64
-          path: pakdm-linux-x64.tar.gz
-
-  build-macos:
-    needs: [test]
-    runs-on: macos-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v5
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust -> target
-          key: macos
-      - name: Build Rust & macOS App
-        run: |
-          (cd rust && cargo build --release -p pak-ffi -p pak-nmhost)
-          flutter build macos --release
-          APP_DIR="build/macos/Build/Products/Release/pak_download_manager.app"
-          mkdir -p "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/MacOS"
-          cp rust/target/release/libpak_ffi.dylib "$APP_DIR/Contents/Frameworks/"
-          cp rust/target/release/pak-nmhost "$APP_DIR/Contents/MacOS/"
-          mkdir -p dmg_stage
-          cp -R "$APP_DIR" "dmg_stage/Pak Download Manager.app"
-          hdiutil create -volname "Pak Download Manager" -srcfolder dmg_stage -ov -format UDZO pakdm-macos-universal.dmg
-      - uses: actions/upload-artifact@v5
-        with:
-          name: pakdm-macos
-          path: pakdm-macos-universal.dmg
-
   publish-releases:
-    needs: [test, build-android, build-windows, build-linux, build-macos]
-    if: always() && needs.test.result == 'success' && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-macos.result == 'success')
+    needs: [test, build-android, build-windows]
+    if: needs.test.result == 'success' && needs.build-android.result == 'success' && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v5
         with:
           path: artifacts
-      - name: Publish desktop bundles to repo (${{ github.repository }})
+      - name: Publish Windows portable bundle to repo (${{ github.repository }})
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
           TAG="${GITHUB_REF_NAME}"
-          ASSETS=(artifacts/pakdm-macos/* artifacts/pakdm-linux-x64/* artifacts/pakdm-windows-x64/*)
+          ASSETS=(artifacts/pakdm-windows-x64/*)
           if [ ${#ASSETS[@]} -eq 0 ]; then
             echo "No desktop artifacts to upload."
             exit 0

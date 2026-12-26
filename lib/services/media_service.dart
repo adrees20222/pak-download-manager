@@ -527,9 +527,7 @@ class MediaService {
     MediaInspectionResult res;
     Object? instagramErr;
     Object? ytDlpErr;
-    if ((Platform.isWindows || Platform.isLinux || Platform.isMacOS) &&
-        isYouTube &&
-        !shouldExtractPlaylist) {
+    if (Platform.isWindows && isYouTube && !shouldExtractPlaylist) {
       try {
         res = await _inspectWithYtDlp(
           effectiveUrl,
@@ -565,7 +563,7 @@ class MediaService {
       }
     }
 
-    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    if (Platform.isWindows) {
       try {
         res = await _inspectWithYtDlp(
           effectiveUrl,
@@ -885,12 +883,8 @@ class MediaService {
 
   static Future<String> installOrUpdateYtDlp() async {
     final dir = await toolsDir();
-    final assetName = Platform.isWindows
-        ? 'yt-dlp.exe'
-        : Platform.isMacOS
-            ? 'yt-dlp_macos'
-            : 'yt-dlp';
-    final targetName = Platform.isWindows ? 'yt-dlp.exe' : 'yt-dlp';
+    const assetName = 'yt-dlp.exe';
+    const targetName = 'yt-dlp.exe';
     final target = File('${dir.path}${Platform.pathSeparator}$targetName');
     final part = File('${target.path}.part');
 
@@ -1321,7 +1315,7 @@ class MediaService {
       } catch (_) {}
 
       if (isGated) {
-        if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+        if (Platform.isWindows) {
           throw Exception(
             'This Instagram Reel is age-gated or private. Open it while logged into Instagram in Chrome/Edge and click "Download with Pak".',
           );
@@ -2249,7 +2243,7 @@ class MediaService {
     }
   }
 
-  // --- Desktop FFmpeg / yt-dlp helpers (Windows / macOS / Linux) ---
+  // --- Windows FFmpeg / yt-dlp helpers ---
 
   static Future<Directory> toolsDir() async {
     final support = await getApplicationSupportDirectory();

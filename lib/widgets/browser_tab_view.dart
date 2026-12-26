@@ -431,14 +431,13 @@ class _BrowserTabViewState extends State<BrowserTabView> {
 
   @override
   Widget build(BuildContext context) {
-    final supported =
-        !kIsWeb && (Platform.isAndroid || Platform.isWindows || Platform.isMacOS);
+    final supported = !kIsWeb && (Platform.isAndroid || Platform.isWindows);
     if (!supported) {
       return const Center(
         child: Padding(
           padding: EdgeInsets.all(24),
           child: Text(
-            'Built-in Chromium Browser is supported on Windows, Android, and macOS. On Linux, use the Chrome/Firefox extension.',
+            'Built-in Chromium Browser is supported on Windows and Android.',
             textAlign: TextAlign.center,
           ),
         ),

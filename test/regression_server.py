@@ -68,6 +68,13 @@ SHA_ZERO = hashlib.sha256(b"").hexdigest()
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
+    def handle_error(self, request, client_address):
+        import sys
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
 
 class RegressionHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"

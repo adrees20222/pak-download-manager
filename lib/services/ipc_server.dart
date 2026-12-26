@@ -49,7 +49,7 @@ class LocalIpcServer {
   String get token => _token;
 
   Future<void> start({int? listenPort, String? overrideToken}) async {
-    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
+    if (!Platform.isWindows) {
       return;
     }
     _token = overrideToken ?? await _ensureToken();

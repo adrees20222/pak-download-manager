@@ -38,7 +38,7 @@ class WelcomeSetupDialog extends StatefulWidget {
   }
 
   static String? resolveBundledExtensionDir() {
-    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
+    if (!Platform.isWindows) {
       return null;
     }
     final exeDir = File(Platform.resolvedExecutable).parent.path;
@@ -193,8 +193,7 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final isDesktop =
-        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+    final isDesktop = Platform.isWindows;
     final extDir = WelcomeSetupDialog.resolveBundledExtensionDir();
 
     return AlertDialog(

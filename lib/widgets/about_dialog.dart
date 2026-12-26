@@ -74,10 +74,6 @@ class DeveloperAboutDialog extends StatefulWidget {
     try {
       if (Platform.isWindows) {
         await Process.run('explorer', [url]);
-      } else if (Platform.isMacOS) {
-        await Process.run('open', [url]);
-      } else if (Platform.isLinux) {
-        await Process.run('xdg-open', [url]);
       } else if (Platform.isAndroid) {
         await _platformChannel.invokeMethod('openUrl', url);
       }
@@ -179,7 +175,7 @@ class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
                       style: const TextStyle(fontSize: 12),
                     ),
                   ),
-                  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS)
+                  if (Platform.isWindows)
                     Chip(
                       avatar: const Icon(Icons.extension_outlined, size: 16),
                       label: Text(

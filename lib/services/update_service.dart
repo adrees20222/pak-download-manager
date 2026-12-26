@@ -71,8 +71,6 @@ class UpdateService {
   static String currentPlatformName() {
     if (Platform.isWindows) return 'windows';
     if (Platform.isAndroid) return 'android';
-    if (Platform.isMacOS) return 'macos';
-    if (Platform.isLinux) return 'linux';
     return 'unknown';
   }
 
@@ -167,12 +165,8 @@ class UpdateService {
         return lower.endsWith('.exe') || lower.endsWith('.msi');
       case 'android':
         return lower.endsWith('.apk') && lower.contains(arch.toLowerCase());
-      case 'macos':
-        return lower.endsWith('.dmg');
-      case 'linux':
-        return lower.endsWith('.appimage') || lower.endsWith('.tar.gz');
       default:
-        return true;
+        return false;
     }
   }
 

@@ -15,8 +15,6 @@ import 'package:pak_download_manager/services/ipc_server.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/native_host_service.dart';
 import 'package:pak_download_manager/services/update_service.dart';
-import 'package:pak_download_manager/services/vault_service.dart';
-import 'package:pak_download_manager/services/web_remote_service.dart';
 import 'package:pak_download_manager/services/wifi_handoff_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/add_download_dialog.dart';
@@ -24,23 +22,22 @@ import 'package:pak_download_manager/widgets/app_sidebar.dart';
 import 'package:pak_download_manager/widgets/batch_grabber_dialog.dart';
 import 'package:pak_download_manager/widgets/browser_tab_view.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
+import 'package:pak_download_manager/widgets/drop_bubble_window.dart';
 import 'package:pak_download_manager/widgets/handoff_dialog.dart';
 import 'package:pak_download_manager/widgets/import_export_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
 import 'package:pak_download_manager/widgets/popup_window_app.dart';
-import 'package:pak_download_manager/widgets/pooled_progress_window.dart';
 import 'package:pak_download_manager/widgets/remote_zip_dialog.dart';
 import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 import 'package:pak_download_manager/widgets/settings_dialog.dart';
 import 'package:pak_download_manager/widgets/tool_window_app.dart';
 import 'package:pak_download_manager/widgets/update_dialog.dart';
-import 'package:pak_download_manager/widgets/vault_dialog.dart';
 import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
-  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+  if (Platform.isWindows) {
     final popupIdx = args.indexOf('--popup');
     if (popupIdx >= 0 && popupIdx + 1 < args.length) {
       try {
@@ -58,12 +55,16 @@ Future<void> main(List<String> args) async {
         final decoded = jsonDecode(controller.arguments);
         if (decoded is Map<String, dynamic>) {
           final tool = decoded['tool'] as String?;
-          if (tool == 'progress' || tool == 'drop_bubble') {
-            runApp(PooledProgressWindowApp(
+          if (tool == 'drop_bubble') {
+            runApp(DropBubbleWindowApp(
               windowController: controller,
-              title: decoded['title'] as String? ?? 'PakDM Progress',
-              isDropBubble: tool == 'drop_bubble',
+              title: decoded['title'] as String? ?? 'PakDM Drop Bubble',
             ));
+            return;
+          }
+          // Safely ignore obsolete removed pooled progress window requests.
+          if (tool == 'progress') {
+            await controller.hide();
             return;
           }
           if (tool != null && tool.isNotEmpty) {
@@ -123,7 +124,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final ValueNotifier<bool> _extensionConnected = ValueNotifier<bool>(false);
   late final LocalIpcServer _ipc;
   late final WifiHandoffService _handoff;
-  final WebRemoteService _webRemote = WebRemoteService();
   Timer? _clipboardTimer;
   String _lastClipboardUrl = '';
   DateTime? _suppressClipboardUntil;
@@ -226,38 +226,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       defaultSaveDir: _controller.defaultSaveDir,
       extensionConnected: _extensionConnected,
       onDontShowAgain: _controller.markWelcomeShown,
-    );
-  }
-
-  Future<void> _openWebRemoteDialog() async {
-    final url = await _webRemote.start(_controller);
-    if (!mounted) return;
-    await showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Local Web Remote & LAN Cache'),
-        content: SelectableText(
-          'Open this URL on any phone/tablet on your Wi-Fi:\n\n${url ?? 'Unavailable'}\n\nSecured with a 256-bit LAN-only token.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () async {
-              await _webRemote.revokeAndStop();
-              if (ctx.mounted) Navigator.of(ctx).pop();
-            },
-            child: const Text('Revoke & Stop'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (url != null) {
-                Clipboard.setData(ClipboardData(text: url));
-              }
-              Navigator.of(ctx).pop();
-            },
-            child: const Text('Copy URL'),
-          ),
-        ],
-      ),
     );
   }
 
@@ -510,7 +478,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _initClipboardWatcher() {
     _seedInitialClipboard();
-    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    if (Platform.isWindows) {
       _clipboardTimer = Timer.periodic(
         const Duration(milliseconds: 1500),
         (_) => _checkClipboardNow(),
@@ -726,8 +694,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return {'ok': true, 'taskId': '$uiId'};
     }
 
-    // On Desktop, open a true separate OS popup window so the main window stays full-size and usable
-    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    // On Windows Desktop, open a true separate OS popup window so the main window stays full-size and usable
+    if (Platform.isWindows) {
       try {
         final normalized = Map<String, dynamic>.from(payload);
         normalized['saveDir'] ??= _controller.defaultSaveDir;
@@ -874,23 +842,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _openItem(DownloadItem item) async {
     final path =
         item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
-    if (item.isVaulted && item.finalPath != null) {
-      try {
-        final previewPath = await VaultService.openPreviewFromVault(
-          item.finalPath!,
-          item.filename,
-        );
-        await OpenFilex.open(previewPath);
-        return;
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Vault open failed: $e')),
-          );
-        }
-        return;
-      }
-    }
     if (await File(path).exists()) {
       await OpenFilex.open(path);
     } else if (mounted) {
@@ -898,39 +849,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         SnackBar(content: Text('File not found: $path')),
       );
     }
-  }
-
-  Future<void> _toggleItemVault(DownloadItem item) async {
-    if (!item.isVaulted) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          duration: const Duration(seconds: 4),
-          content: const Text(
-            'New Privacy Vault imports are disabled (feature retiring in v1.6.3).',
-          ),
-          action: _controller.vaultedItems.isNotEmpty
-              ? SnackBarAction(
-                  label: 'Safe Export',
-                  onPressed: () =>
-                      VaultDialog.showTransitionExporter(context, _controller),
-                )
-              : null,
-        ),
-      );
-      return;
-    }
-    if (!await VaultService.hasPinConfigured()) {
-      return;
-    }
-    if (!_controller.vaultUnlocked) {
-      if (!mounted) return;
-      final ok = await VaultDialog.prompt(context);
-      if (!ok) return;
-      _controller.toggleVaultLock(true);
-    }
-    if (!mounted) return;
-    await VaultDialog.showTransitionExporter(context, _controller);
   }
 
   Future<void> _openContainingFolder(DownloadItem item) async {
@@ -945,14 +863,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         } else {
           await Process.run('explorer.exe', [winDir]);
         }
-      } else if (Platform.isMacOS) {
-        if (await File(rawPath).exists()) {
-          await Process.run('open', ['-R', rawPath]);
-        } else {
-          await Process.run('open', [item.saveDir]);
-        }
-      } else if (Platform.isLinux) {
-        await Process.run('xdg-open', [item.saveDir]);
       } else {
         await OpenFilex.open(item.saveDir);
       }
@@ -1072,15 +982,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           );
         }
 
-        Future<void> toggleVault() async {
-          if (_controller.vaultUnlocked) {
-            _controller.toggleVaultLock(false);
-          } else {
-            final ok = await VaultDialog.prompt(context);
-            if (ok) _controller.toggleVaultLock(true);
-          }
-        }
-
         return CallbackShortcuts(
           bindings: <ShortcutActivator, VoidCallback>{
             const SingleActivator(LogicalKeyboardKey.keyN, control: true): () =>
@@ -1101,7 +1002,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       },
                       categoryCounts: categoryCounts,
                       proMode: _controller.proMode,
-                      vaultUnlocked: _controller.vaultUnlocked,
                       onOpenMediaDownloader: () {
                         Navigator.of(context).pop();
                         MediaDownloadDialog.show(context, controller: _controller);
@@ -1120,10 +1020,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       onOpenHandoff: () {
                         Navigator.of(context).pop();
                         HandoffDialog.show(context, _handoff);
-                      },
-                      onToggleVault: () {
-                        Navigator.of(context).pop();
-                        toggleVault();
                       },
                       onToggleProMode: () {
                         Navigator.of(context).pop();
@@ -1270,19 +1166,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ),
                 ),
               if (isWide && showInlineTools) ...[
-                if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) ...[
+                if (Platform.isWindows) ...[
                   IconButton(
-                    tooltip: 'Local Web Remote & LAN Cache',
-                    onPressed: _openWebRemoteDialog,
-                    icon: const Icon(Icons.qr_code_2_rounded),
-                  ),
-                  IconButton(
-                    tooltip: 'Pooled Active Progress Window',
-                    onPressed: () => DesktopWindowService.openToolWindow(
-                      toolKey: 'progress',
-                      title: 'PakDM Active Transfers',
-                    ),
-                    icon: const Icon(Icons.picture_in_picture_alt_outlined),
+                    tooltip: 'Wi-Fi Handoff (Phone ↔ PC)',
+                    onPressed: () => HandoffDialog.show(context, _handoff),
+                    icon: const Icon(Icons.wifi_tethering_rounded),
                   ),
                   IconButton(
                     tooltip: 'Floating Drop Bubble',
@@ -1323,13 +1211,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   icon: const Icon(Icons.apps_rounded),
                   onSelected: (choice) {
                     switch (choice) {
-                      case 'remote':
-                        _openWebRemoteDialog();
-                      case 'progress':
-                        DesktopWindowService.openToolWindow(
-                          toolKey: 'progress',
-                          title: 'PakDM Active Transfers',
-                        );
+                      case 'handoff':
+                        HandoffDialog.show(context, _handoff);
                       case 'bubble':
                         DesktopWindowService.openToolWindow(
                           toolKey: 'drop_bubble',
@@ -1347,16 +1230,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     }
                   },
                   itemBuilder: (_) => [
-                    if (Platform.isWindows ||
-                        Platform.isLinux ||
-                        Platform.isMacOS) ...[
+                    if (Platform.isWindows) ...[
                       const PopupMenuItem(
-                        value: 'remote',
-                        child: Text('Local Web Remote & LAN Cache'),
-                      ),
-                      const PopupMenuItem(
-                        value: 'progress',
-                        child: Text('Active Transfers Window'),
+                        value: 'handoff',
+                        child: Text('Wi-Fi Handoff (Phone ↔ PC)'),
                       ),
                       const PopupMenuItem(
                         value: 'bubble',
@@ -1404,7 +1281,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   },
                   categoryCounts: categoryCounts,
                   proMode: _controller.proMode,
-                  vaultUnlocked: _controller.vaultUnlocked,
                   onOpenMediaDownloader: () => MediaDownloadDialog.show(
                     context,
                     controller: _controller,
@@ -1416,7 +1292,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     saveDir: _controller.defaultSaveDir,
                   ),
                   onOpenHandoff: () => HandoffDialog.show(context, _handoff),
-                  onToggleVault: toggleVault,
                   onToggleProMode: _controller.toggleProMode,
                   onOpenSettings: () =>
                       SettingsDialog.show(context, _controller),
@@ -1747,7 +1622,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   },
                                   onOpen: _openItem,
                                   onOpenFolder: _openContainingFolder,
-                                  onToggleVault: _toggleItemVault,
                                   onDelete: _controller.removeItem,
                                   onOpenInBrowser: (item) {
                                     final targetUrl = item.sourcePageUrl ??
@@ -1794,8 +1668,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 onOpen: () => _openItem(items[idx]),
                                 onOpenFolder: () =>
                                     _openContainingFolder(items[idx]),
-                                onToggleVault: () =>
-                                    _toggleItemVault(items[idx]),
                                 onRefreshLink: () {
                                   final target = items[idx].sourcePageUrl ??
                                       items[idx].referer ??
@@ -1854,17 +1726,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             leading: const Icon(Icons.schedule_rounded),
                             title: const Text('Scheduler'),
                             onTap: () => SchedulerDialog.show(context, _controller),
-                          ),
-                          ListTile(
-                            leading: Icon(
-                              _controller.vaultUnlocked
-                                  ? Icons.lock_open_rounded
-                                  : Icons.lock_outline_rounded,
-                            ),
-                            title: Text(_controller.vaultUnlocked
-                                ? 'Lock Privacy Vault'
-                                : 'Open Privacy Vault'),
-                            onTap: toggleVault,
                           ),
                           ListTile(
                             leading: const Icon(Icons.wifi_tethering_rounded),
@@ -2047,7 +1908,6 @@ class _DownloadCard extends StatelessWidget {
   final VoidCallback onResume;
   final VoidCallback onOpen;
   final VoidCallback onOpenFolder;
-  final VoidCallback onToggleVault;
   final VoidCallback onRefreshLink;
   final VoidCallback onDelete;
 
@@ -2058,7 +1918,6 @@ class _DownloadCard extends StatelessWidget {
     required this.onResume,
     required this.onOpen,
     required this.onOpenFolder,
-    required this.onToggleVault,
     required this.onRefreshLink,
     required this.onDelete,
   });
@@ -2163,21 +2022,10 @@ class _DownloadCard extends StatelessWidget {
                     onPressed: onOpen,
                     icon: const Icon(Icons.play_circle_outline_rounded),
                   ),
-                  if (!item.isVaulted)
-                    IconButton(
-                      tooltip: 'Open folder',
-                      onPressed: onOpenFolder,
-                      icon: const Icon(Icons.folder_open_rounded),
-                    ),
                   IconButton(
-                    tooltip:
-                        item.isVaulted ? 'Restore from Vault' : 'Move to Vault',
-                    onPressed: onToggleVault,
-                    icon: Icon(
-                      item.isVaulted
-                          ? Icons.lock_open_rounded
-                          : Icons.lock_outline_rounded,
-                    ),
+                    tooltip: 'Open folder',
+                    onPressed: onOpenFolder,
+                    icon: const Icon(Icons.folder_open_rounded),
                   ),
                 ] else ...[
                   if (item.status == DownloadItemStatus.failed)
@@ -2240,7 +2088,6 @@ class _DesktopDownloadTable extends StatelessWidget {
   final ValueChanged<DownloadItem> onResume;
   final ValueChanged<DownloadItem> onOpen;
   final ValueChanged<DownloadItem> onOpenFolder;
-  final ValueChanged<DownloadItem> onToggleVault;
   final ValueChanged<DownloadItem> onDelete;
   final ValueChanged<DownloadItem>? onOpenInBrowser;
 
@@ -2251,7 +2098,6 @@ class _DesktopDownloadTable extends StatelessWidget {
     required this.onResume,
     required this.onOpen,
     required this.onOpenFolder,
-    required this.onToggleVault,
     required this.onDelete,
     this.onOpenInBrowser,
   });
@@ -2514,19 +2360,6 @@ class _DesktopDownloadTable extends StatelessWidget {
                                   visualDensity: VisualDensity.compact,
                                   onPressed: () => onOpenFolder(item),
                                   icon: const Icon(Icons.folder_open_outlined),
-                                ),
-                                IconButton(
-                                  tooltip: item.isVaulted
-                                      ? 'Remove from Vault'
-                                      : 'Move to Vault',
-                                  iconSize: 18,
-                                  visualDensity: VisualDensity.compact,
-                                  onPressed: () => onToggleVault(item),
-                                  icon: Icon(
-                                    item.isVaulted
-                                        ? Icons.lock_open_rounded
-                                        : Icons.lock_outline_rounded,
-                                  ),
                                 ),
                                 IconButton(
                                   tooltip: 'Delete',

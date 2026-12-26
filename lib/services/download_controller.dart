@@ -11,7 +11,6 @@ import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
-import 'package:pak_download_manager/services/vault_service.dart';
 import 'package:path_provider/path_provider.dart';
 
 enum StatusFilter {
@@ -38,6 +37,10 @@ enum OnFinishAction {
 class DownloadController extends ChangeNotifier {
   final PakEngineFfi _ffi;
   final List<DownloadItem> _items = [];
+  /// Raw records from any legacy pre-v1.6.3 Privacy Vault items preserved
+  /// verbatim outside the active download list on upgrade so user metadata is
+  /// never shown as broken ordinary downloads and never discarded on save.
+  final List<Map<String, dynamic>> _legacyVaultItems = [];
   final Map<int, bool> _dartCancelFlags = {};
   final Map<int, Process> _ytDlpProcs = {};
   final Set<int> _muxingIds = {};
@@ -49,7 +52,6 @@ class DownloadController extends ChangeNotifier {
   bool proMode = true;
   bool wifiOnlyMode = false;
   bool batteryGuardEnabled = true;
-  bool vaultUnlocked = false;
   bool clipboardAutoDetect = true;
   bool minimizeToTray = true;
   bool confirmDelete = false;
@@ -96,10 +98,11 @@ class DownloadController extends ChangeNotifier {
 
   bool get engineReady => _ffi.isAvailable;
 
+  int get legacyVaultItemCount => _legacyVaultItems.length;
+
   int countForCategory(DownloadCategory c) {
-    final visible = _items.where((i) => !i.isVaulted || vaultUnlocked);
-    if (c == DownloadCategory.all) return visible.length;
-    return visible.where((i) => i.category == c).length;
+    if (c == DownloadCategory.all) return _items.length;
+    return _items.where((i) => i.category == c).length;
   }
 
   DownloadItem? findByUiId(int uiId) {
@@ -111,9 +114,6 @@ class DownloadController extends ChangeNotifier {
 
   List<DownloadItem> get items {
     return _items.where((item) {
-      if (item.isVaulted && !vaultUnlocked) {
-        return false;
-      }
       if (selectedStatus != StatusFilter.all) {
         final match = switch (selectedStatus) {
           StatusFilter.inProgress => item.status == DownloadItemStatus.running,
@@ -341,6 +341,9 @@ class DownloadController extends ChangeNotifier {
   @visibleForTesting
   int get persistedRevisionForTest => _persistedRevision;
 
+  @visibleForTesting
+  Future<void> loadStateForTest() => _loadState();
+
   Future<File> _stateFile() async {
     final support = await AppProfile.supportDirectory();
     return File('${support.path}${Platform.pathSeparator}downloads_ui.json');
@@ -366,7 +369,6 @@ class DownloadController extends ChangeNotifier {
     try {
       final support = await AppProfile.supportDirectory();
       await _cleanupOrphanStateTemps(support);
-      unawaited(VaultService.cleanupPreviewDirectory());
       if (_ffi.isAvailable) {
         final dbPath = '${support.path}${Platform.pathSeparator}pakdm_engine.db';
         final legacyPath = '${support.path}${Platform.pathSeparator}rust_state.json';
@@ -376,15 +378,31 @@ class DownloadController extends ChangeNotifier {
       if (!await file.exists()) return;
       final raw = jsonDecode(await file.readAsString());
       if (raw is Map<String, dynamic>) {
+        _legacyVaultItems.clear();
+        final priorLegacy = raw['legacyVaultItems'];
+        if (priorLegacy is List) {
+          for (final entry in priorLegacy.whereType<Map>()) {
+            _legacyVaultItems.add(Map<String, dynamic>.from(entry));
+          }
+        }
         final list = raw['items'];
         if (list is List) {
-          _items
-            ..clear()
-            ..addAll(list
-                .whereType<Map<String, dynamic>>()
-                .map(DownloadItem.fromJson));
-          final maxId =
+          _items.clear();
+          for (final entry in list.whereType<Map>()) {
+            final map = Map<String, dynamic>.from(entry);
+            // Segregate any pre-v1.6.3 vaulted items without mutating or deleting them.
+            if (map['isVaulted'] == true) {
+              _legacyVaultItems.add(map);
+            } else {
+              _items.add(DownloadItem.fromJson(map));
+            }
+          }
+          var maxId =
               _items.fold<int>(0, (m, i) => i.uiId > m ? i.uiId : m);
+          for (final legacy in _legacyVaultItems) {
+            final lid = (legacy['uiId'] as num?)?.toInt() ?? 0;
+            if (lid > maxId) maxId = lid;
+          }
           _nextUiId = maxId + 1;
           for (final it in _items) {
             if (it.status == DownloadItemStatus.completed ||
@@ -465,6 +483,7 @@ class DownloadController extends ChangeNotifier {
       'browserCaptureExts': browserCaptureExts,
       'browserExcludePatterns': browserExcludePatterns,
       'items': _items.map((e) => e.toJson()).toList(),
+      if (_legacyVaultItems.isNotEmpty) 'legacyVaultItems': _legacyVaultItems,
     });
   }
 
@@ -855,8 +874,7 @@ class DownloadController extends ChangeNotifier {
 
   /// Unified task lifecycle dispatcher used by both `addDownload` and `resumeOrRetry`.
   void _dispatchTask(DownloadItem item, {bool explicitFilename = true}) {
-    final isDesktop =
-        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+    final isDesktop = Platform.isWindows;
     final lowerUrl = item.url.toLowerCase();
     final isTorrent = item.taskKind == TaskKind.torrent ||
         lowerUrl.startsWith('magnet:') ||
@@ -1088,8 +1106,7 @@ class DownloadController extends ChangeNotifier {
     bool numberPrefix = true,
     int concurrency = 2,
   }) async {
-    final isDesktop =
-        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+    final isDesktop = Platform.isWindows;
     final effectiveSelector = formatSelector ??
         (audioOnly
             ? 'ba/b'
@@ -2016,103 +2033,10 @@ class DownloadController extends ChangeNotifier {
     if (item.status == DownloadItemStatus.running && item.engineId != null) {
       _ffi.cancelDownload(item.engineId!);
     }
-    if (item.isVaulted && item.finalPath != null) {
-      try {
-        File(item.finalPath!).deleteSync();
-      } catch (_) {}
-    }
     _ffi.deleteTask(item.uiId);
     _items.removeWhere((e) => e.uiId == item.uiId);
     notifyListeners();
     _saveState();
-  }
-
-  List<DownloadItem> get vaultedItems =>
-      _items.where((i) => i.isVaulted).toList(growable: false);
-
-  /// New Vault imports are disabled in v1.6.2 (transition build prior to v1.6.3 removal).
-  Future<bool> moveToVault(DownloadItem item) async {
-    return false;
-  }
-
-  /// Safely exports a single vaulted item non-destructively with read-back
-  /// SHA-256 verification and commits the updated path only after success.
-  /// Original `.pakv` backup is NEVER deleted.
-  Future<bool> restoreFromVault(
-    DownloadItem item, {
-    String? destDir,
-  }) async {
-    if (!item.isVaulted || item.finalPath == null) return false;
-    final targetDir = (destDir != null && destDir.trim().isNotEmpty)
-        ? destDir.trim()
-        : item.saveDir;
-    try {
-      final res = await VaultService.safeExportFileNonDestructive(
-        vaultPath: item.finalPath!,
-        destDir: targetDir,
-        filename: item.filename,
-        expectedOriginalSha256: item.expectedSha256,
-      );
-      item.finalPath = res.exportedPath;
-      item.saveDir = targetDir;
-      item.isVaulted = false;
-      _notifyAndroidGallery(res.exportedPath);
-      notifyListeners();
-      await flushStateNow();
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  /// Exports all currently vaulted items non-destructively to [destDir].
-  Future<({
-    int exportedCount,
-    int failedCount,
-    int verifiedOriginalCount,
-    int legacyNoChecksumCount,
-  })> exportAllVaultedItems({required String destDir}) async {
-    var exported = 0;
-    var failed = 0;
-    var verifiedOriginal = 0;
-    var legacyNoChecksum = 0;
-
-    for (final item in List<DownloadItem>.from(vaultedItems)) {
-      if (item.finalPath == null) {
-        failed++;
-        continue;
-      }
-      try {
-        final res = await VaultService.safeExportFileNonDestructive(
-          vaultPath: item.finalPath!,
-          destDir: destDir,
-          filename: item.filename,
-          expectedOriginalSha256: item.expectedSha256,
-        );
-        item.finalPath = res.exportedPath;
-        item.saveDir = destDir;
-        item.isVaulted = false;
-        _notifyAndroidGallery(res.exportedPath);
-        exported++;
-        if (res.verifiedAgainstOriginalChecksum) {
-          verifiedOriginal++;
-        } else {
-          legacyNoChecksum++;
-        }
-      } catch (_) {
-        failed++;
-      }
-    }
-    if (exported > 0) {
-      notifyListeners();
-      await flushStateNow();
-    }
-    return (
-      exportedCount: exported,
-      failedCount: failed,
-      verifiedOriginalCount: verifiedOriginal,
-      legacyNoChecksumCount: legacyNoChecksum,
-    );
   }
 
   void setCategory(DownloadCategory cat) {
@@ -2207,17 +2131,6 @@ class DownloadController extends ChangeNotifier {
 
   void toggleProMode() {
     proMode = !proMode;
-    notifyListeners();
-    _saveState();
-  }
-
-  void toggleVaultLock(bool unlocked) {
-    vaultUnlocked = unlocked;
-    notifyListeners();
-  }
-
-  void toggleItemVault(DownloadItem item) {
-    item.isVaulted = !item.isVaulted;
     notifyListeners();
     _saveState();
   }
@@ -2426,8 +2339,7 @@ class DownloadController extends ChangeNotifier {
       return;
     }
     if (!Platform.isWindows &&
-        !Platform.isLinux &&
-        !Platform.isMacOS &&
+        Platform.isWindows &&
         !Platform.isAndroid) {
       return;
     }
@@ -2763,7 +2675,6 @@ class DownloadController extends ChangeNotifier {
     _pollTimer?.cancel();
     _schedulerTimer?.cancel();
     _stateCoalesceTimer?.cancel();
-    unawaited(VaultService.cleanupPreviewDirectory());
     unawaited(flushStateNow());
     super.dispose();
   }

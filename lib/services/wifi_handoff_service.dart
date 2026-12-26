@@ -4,7 +4,7 @@ import 'dart:math';
 
 import 'package:http/http.dart' as http;
 
-/// Offline local Wi-Fi handoff between Android phone and Windows/Mac/Linux PC.
+/// Offline local Wi-Fi handoff between Android phone and Windows PC.
 /// Uses a 6-digit pairing PIN (`X-Pak-Pin`) over local LAN — zero cloud server needed.
 class WifiHandoffService {
   static const int port = 41789;

@@ -26,12 +26,12 @@ class NativeHostService {
   static Future<Directory> configDir() => AppProfile.configDirectory();
 
   static String? resolveHostBinaryPath() {
-    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
+    if (!Platform.isWindows) {
       return null;
     }
     final isDbg = AppProfile.isDebugProfile;
-    final binName = Platform.isWindows ? 'pak-nmhost.exe' : 'pak-nmhost';
-    final dbgName = Platform.isWindows ? 'pak-nmhost-debug.exe' : 'pak-nmhost-debug';
+    const binName = 'pak-nmhost.exe';
+    const dbgName = 'pak-nmhost-debug.exe';
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final candidates = [
       if (isDbg) '$exeDir${Platform.pathSeparator}$dbgName',

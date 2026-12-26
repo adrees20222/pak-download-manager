@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:pak_download_manager/services/autostart_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
-import 'package:pak_download_manager/widgets/vault_dialog.dart';
 import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
 
 class SettingsDialog extends StatefulWidget {
@@ -141,7 +140,7 @@ class _SettingsDialogState extends State<SettingsDialog>
                 Tab(text: 'General'),
                 Tab(text: 'Connection'),
                 Tab(text: 'Save & Browser'),
-                Tab(text: 'Mobile & Privacy'),
+                Tab(text: 'Mobile'),
               ],
             ),
             const SizedBox(height: 12),
@@ -428,7 +427,7 @@ class _SettingsDialogState extends State<SettingsDialog>
                       ],
                     ],
                   ),
-                  // 4. Mobile & Privacy
+                  // 4. Mobile
                   ListView(
                     children: [
                       SwitchListTile(
@@ -444,12 +443,6 @@ class _SettingsDialogState extends State<SettingsDialog>
                         subtitle: const Text('Auto-pause when battery is critically low'),
                         value: _batteryGuard,
                         onChanged: (v) => setState(() => _batteryGuard = v),
-                      ),
-                      const SizedBox(height: 12),
-                      OutlinedButton.icon(
-                        onPressed: () => VaultDialog.prompt(context),
-                        icon: const Icon(Icons.lock_outline),
-                        label: const Text('Unlock / Configure Privacy Vault PIN'),
                       ),
                     ],
                   ),

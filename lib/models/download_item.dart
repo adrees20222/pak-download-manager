@@ -101,7 +101,6 @@ class DownloadItem {
   DownloadItemStatus status;
   String? error;
   String? finalPath;
-  bool isVaulted;
   String? playlistId;
   String? playlistTitle;
   String? videoId;
@@ -138,7 +137,6 @@ class DownloadItem {
     this.status = DownloadItemStatus.queued,
     this.error,
     this.finalPath,
-    this.isVaulted = false,
     this.playlistId,
     this.playlistTitle,
     this.videoId,
@@ -203,7 +201,6 @@ class DownloadItem {
         'status': status.name,
         'error': error,
         'finalPath': finalPath,
-        'isVaulted': isVaulted,
         'playlistId': playlistId,
         'playlistTitle': playlistTitle,
         'videoId': videoId,
@@ -254,7 +251,6 @@ class DownloadItem {
       status: parsedStatus,
       error: json['error']?.toString(),
       finalPath: json['finalPath']?.toString(),
-      isVaulted: json['isVaulted'] as bool? ?? false,
       playlistId: json['playlistId']?.toString(),
       playlistTitle: json['playlistTitle']?.toString(),
       videoId: json['videoId']?.toString(),

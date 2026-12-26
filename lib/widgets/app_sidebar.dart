@@ -8,12 +8,10 @@ class AppSidebar extends StatelessWidget {
     required this.onSelectCategory,
     required this.categoryCounts,
     required this.proMode,
-    required this.vaultUnlocked,
     required this.onOpenMediaDownloader,
     required this.onOpenSniffer,
     required this.onOpenRemoteZip,
     required this.onOpenHandoff,
-    required this.onToggleVault,
     required this.onToggleProMode,
     required this.onOpenSettings,
     required this.onOpenAbout,
@@ -24,12 +22,10 @@ class AppSidebar extends StatelessWidget {
   final ValueChanged<DownloadCategory> onSelectCategory;
   final Map<DownloadCategory, int> categoryCounts;
   final bool proMode;
-  final bool vaultUnlocked;
   final VoidCallback onOpenMediaDownloader;
   final VoidCallback onOpenSniffer;
   final VoidCallback onOpenRemoteZip;
   final VoidCallback onOpenHandoff;
-  final VoidCallback onToggleVault;
   final VoidCallback onToggleProMode;
   final VoidCallback onOpenSettings;
   final VoidCallback onOpenAbout;
@@ -110,12 +106,16 @@ class AppSidebar extends StatelessWidget {
             onTap: onOpenMediaDownloader,
           ),
           _SidebarItem(
-            icon: vaultUnlocked
-                ? Icons.lock_open_rounded
-                : Icons.lock_outline_rounded,
-            label: vaultUnlocked ? 'Lock Vault' : 'Privacy Vault',
+            icon: Icons.wifi_tethering_rounded,
+            label: 'Wi-Fi Handoff',
             compact: compact,
-            onTap: onToggleVault,
+            onTap: onOpenHandoff,
+          ),
+          _SidebarItem(
+            icon: Icons.folder_zip_outlined,
+            label: 'Remote ZIP Explorer',
+            compact: compact,
+            onTap: onOpenRemoteZip,
           ),
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 8),

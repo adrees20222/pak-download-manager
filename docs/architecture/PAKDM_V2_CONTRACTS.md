@@ -86,7 +86,7 @@ All network layers must read from one `NetworkConfig` (`System`, `Http`, `Socks5
 ## 6. Security & Threat Model Summary
 
 1. **Redacted Diagnostics:** Exported logs strip `Cookie`, `Authorization`, `Set-Cookie`, and sensitive query parameters (`token`, `sig`, `key`, `auth`, `expires`, `X-Amz-*`) by default.
-2. **Local Web Remote & QR Pairing:** LAN-bound only (`192.168.x.x` / `10.x.x.x`), 256-bit cryptographically random pairing tokens (never a default PIN), strict `Origin` & `Host` header validation, per-IP rate limiting, device revocation list, separate explicit authorization for `Shutdown/Sleep`, and zero access to cookies or arbitrary filesystem paths.
+2. **Loopback Local IPC & Wi-Fi Handoff:** Browser IPC binds strictly to `127.0.0.1` with constant-time 256-bit `X-Pak-Token` validation and strict `Origin` rejection. Explicit Wi-Fi Handoff serves only the user-selected file over a temporary random token URL when triggered.
 3. **Declarative Ed25519 Rules:** Site rules contain only declarative JSON (URL patterns, MIME filters, CSS/JSON selectors) — **zero executable JS/DEX** — validated with Ed25519 signature, schema check, and monotonic version counter (anti-rollback).
 4. **Archive Auto-Extract Guard:** Enforce max uncompressed size, max file count, Zip-bomb ratio limit, path-traversal (`..`) rejection, and symlink rejection before writing any file.
 
@@ -94,11 +94,11 @@ All network layers must read from one `NetworkConfig` (`System`, `Http`, `Socks5
 
 ## 7. OS Feature Compatibility Matrix
 
-| Capability | Windows | macOS | Linux | Android |
-| :--- | :--- | :--- | :--- | :--- |
-| Rust `pak-core` Multi-Segment + Torrents | Yes | Yes | Yes | Yes (Phase 1) |
-| True Separate OS Windows | Yes | Yes | Yes | Mobile Single-Screen |
-| Native Alerts + Sound (`MessageBeep` / Toast) | Yes | Native Notification | Native Notification | Foreground Notification |
-| Built-In Browser + Network Sniffer | `WebView2` (CDP) | `WKWebView` | Extension Recommended | `Chromium WebView` (`shouldInterceptRequest`) |
-| External Browser Extension (`MV3` + `pak-nmhost`) | Yes | Yes | Yes | N/A (Share Sheet + Browser) |
-| Media Muxing & Conversion | `ffmpeg` + `yt-dlp` | `ffmpeg` + `yt-dlp` | `ffmpeg` + `yt-dlp` | Minimal Native Muxer + Audio Converter |
+| Capability | Windows | Android |
+| :--- | :--- | :--- |
+| Rust `pak-core` Multi-Segment + Torrents | Yes | Yes |
+| True Separate OS Windows (Capture Popup, Drop Bubble) | Yes | Mobile Single-Screen |
+| Native Alerts + Sound (`MessageBeep` / Toast) | Yes | Foreground Notification |
+| Built-In Browser + Network Sniffer | `WebView2` (CDP) | `Chromium WebView` (`shouldInterceptRequest`) |
+| External Browser Extension (`MV3` + `pak-nmhost`) | Yes | N/A (Share Sheet + Browser) |
+| Media Muxing & Conversion | `ffmpeg` + `yt-dlp` | Minimal Native Muxer + Audio Converter |
