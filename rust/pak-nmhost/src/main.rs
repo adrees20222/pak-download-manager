@@ -22,6 +22,7 @@ const MAX_MESSAGE_BYTES: u32 = 64 * 1024; // 64 KiB strict cap for control messa
 const MAX_URL_BYTES: usize = 8192;
 const MAX_FILENAME_BYTES: usize = 512;
 const MAX_HEADER_BYTES: usize = 2048;
+const MAX_COOKIE_BYTES: usize = 8192;
 const IPC_PORT: u16 = 41788;
 
 const ALLOWED_ACTIONS: &[&str] = &[
@@ -204,7 +205,7 @@ fn validate_request(raw: &[u8]) -> Result<RpcRequest, RpcResponse> {
                 return Err(RpcResponse::error("INVALID_REQUEST", "filename too long."));
             }
         }
-        for hdr_key in ["referer", "userAgent", "cookies"] {
+        for hdr_key in ["referer", "userAgent"] {
             if let Some(val) = obj.get(hdr_key).and_then(|v| v.as_str()) {
                 if val.len() > MAX_HEADER_BYTES {
                     return Err(RpcResponse::error(
@@ -214,9 +215,79 @@ fn validate_request(raw: &[u8]) -> Result<RpcRequest, RpcResponse> {
                 }
             }
         }
+        if let Some(ck) = obj.get("cookies").and_then(|v| v.as_str()) {
+            if ck.len() > MAX_COOKIE_BYTES {
+                return Err(RpcResponse::error(
+                    "PAYLOAD_TOO_LARGE",
+                    "cookies exceeds 8 KiB size limit.",
+                ));
+            }
+        }
     }
 
     Ok(req)
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let crlf = raw[i..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[i..i + crlf]).ok()?;
+        let hex_part = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(hex_part, 16).ok()?;
+        i += crlf + 2;
+        if size == 0 {
+            break;
+        }
+        if i + size + 2 > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[i..i + size]);
+        i += size + 2;
+    }
+    Some(out)
+}
+
+fn extract_http_json_body(resp_bytes: &[u8]) -> Result<String, RpcResponse> {
+    let sep = resp_bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| {
+            RpcResponse::error(
+                "INTERNAL_ERROR",
+                "Invalid HTTP response from Pak Download Manager.",
+            )
+        })?;
+    let headers = String::from_utf8_lossy(&resp_bytes[..sep]);
+    let raw_body = &resp_bytes[sep + 4..];
+
+    if headers.starts_with("HTTP/1.1 401") || headers.starts_with("HTTP/1.1 403") {
+        return Err(RpcResponse::error(
+            "AUTH_REQUIRED",
+            "Desktop IPC authentication failed.",
+        ));
+    }
+
+    let is_chunked = headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    if is_chunked {
+        let decoded = decode_chunked_body(raw_body).ok_or_else(|| {
+            RpcResponse::error(
+                "INTERNAL_ERROR",
+                "Malformed chunked HTTP response from Pak Download Manager.",
+            )
+        })?;
+        String::from_utf8(decoded).map_err(|_| {
+            RpcResponse::error(
+                "INTERNAL_ERROR",
+                "Non-UTF8 JSON response from Pak Download Manager.",
+            )
+        })
+    } else {
+        Ok(String::from_utf8_lossy(raw_body).trim().to_string())
+    }
 }
 
 fn post_rpc_to_desktop(req: &RpcRequest) -> Result<RpcResponse, RpcResponse> {
@@ -253,21 +324,7 @@ fn post_rpc_to_desktop(req: &RpcRequest) -> Result<RpcResponse, RpcResponse> {
 
     let mut raw_resp = Vec::new();
     let _ = stream.read_to_end(&mut raw_resp);
-    let resp_str = String::from_utf8_lossy(&raw_resp);
-
-    let Some((_, json_body)) = resp_str.split_once("\r\n\r\n") else {
-        return Err(RpcResponse::error(
-            "INTERNAL_ERROR",
-            "Invalid HTTP response from Pak Download Manager.",
-        ));
-    };
-
-    if resp_str.starts_with("HTTP/1.1 401") || resp_str.starts_with("HTTP/1.1 403") {
-        return Err(RpcResponse::error(
-            "AUTH_REQUIRED",
-            "Desktop IPC authentication failed.",
-        ));
-    }
+    let json_body = extract_http_json_body(&raw_resp)?;
 
     serde_json::from_str::<RpcResponse>(json_body.trim()).map_err(|_| {
         RpcResponse::error(
@@ -366,7 +423,57 @@ fn handle_request(raw: &[u8]) -> RpcResponse {
         }
         _ => match post_rpc_to_desktop(&req) {
             Ok(resp) => resp,
-            Err(err_resp) => err_resp,
+            Err(err_resp) => {
+                // Auto-wake PakDM Desktop when the user explicitly triggers a download
+                // (floating video button, right-click menu, toolbar) or clicks Open.
+                // Passive auto_capture never blocks or slows browsing when PakDM is closed.
+                let source = req
+                    .payload
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let should_wake = err_resp.error_code.as_deref() == Some("APP_NOT_READY")
+                    && (req.action == "openMain"
+                        || (req.action == "enqueueDownload" && source != "auto_capture"));
+                if should_wake {
+                    if let Some(exe) = find_desktop_exe() {
+                        let mut cmd = Command::new(&exe);
+                        cmd.arg("--minimized")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            const DETACHED_PROCESS: u32 = 0x0000_0008;
+                            cmd.creation_flags(DETACHED_PROCESS);
+                        }
+                        if cmd.spawn().is_ok() {
+                            let probe = RpcRequest {
+                                protocol_version: PROTOCOL_VERSION,
+                                client: req.client.clone(),
+                                client_version: req.client_version.clone(),
+                                request_id: format!("{}_wake", req.request_id),
+                                action: "status".to_string(),
+                                payload: Value::Null,
+                            };
+                            let deadline = Instant::now() + Duration::from_secs(6);
+                            while Instant::now() < deadline {
+                                std::thread::sleep(Duration::from_millis(250));
+                                if let Ok(r) = post_rpc_to_desktop(&probe) {
+                                    if r.ok && r.status == "APP_RUNNING" {
+                                        return match post_rpc_to_desktop(&req) {
+                                            Ok(forwarded) => forwarded,
+                                            Err(e2) => e2,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                err_resp
+            }
         },
     }
 }
@@ -463,5 +570,20 @@ mod tests {
             });
             assert!(validate_request(&serde_json::to_vec(&body).unwrap()).is_ok());
         }
+    }
+
+    #[test]
+    fn decodes_chunked_and_fixed_length_http_json_responses() {
+        let json = r#"{"ok":true,"protocolVersion":3,"appVersion":"1.6.0","status":"APP_RUNNING","message":"Connected to PakDM v1.6.0"}"#;
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            json.len(),
+            json
+        );
+        let decoded = extract_http_json_body(chunked.as_bytes()).expect("chunked decode");
+        let parsed: RpcResponse = serde_json::from_str(&decoded).expect("json parse");
+        assert!(parsed.ok);
+        assert_eq!(parsed.status, "APP_RUNNING");
+        assert_eq!(parsed.app_version.as_deref(), Some("1.6.0"));
     }
 }

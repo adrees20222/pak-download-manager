@@ -127,9 +127,11 @@ class LocalIpcServer {
     int statusCode,
     Map<String, dynamic> body,
   ) async {
+    final encoded = utf8.encode(jsonEncode(body));
     res.statusCode = statusCode;
     res.headers.contentType = ContentType.json;
-    res.write(jsonEncode(body));
+    res.contentLength = encoded.length;
+    res.add(encoded);
     await res.close();
   }
 

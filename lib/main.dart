@@ -132,7 +132,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _mobileTabIndex = 0; // 0 = Home, 1 = Browser, 2 = Settings
   bool _showMobileDownloads = false;
   bool _shareOverlayMode = false;
-  String _appVersion = '1.6.0';
+  String _appVersion = '1.6.1';
   String? _browserUrl;
   final TextEditingController _homeQuickUrlCtrl = TextEditingController();
   final FocusNode _desktopSearchFocus = FocusNode();
@@ -335,16 +335,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         final filename = (payload['filename'] ?? '').toString().trim();
         final referer = (payload['referer'] ?? '').toString().trim();
         final ua = (payload['userAgent'] ?? '').toString().trim();
+        final cookies = (payload['cookies'] ?? '').toString().trim();
+        final kind = (payload['kind'] ?? '').toString().trim();
+        final fileSize = payload['fileSize'] is num
+            ? (payload['fileSize'] as num).toInt()
+            : null;
 
-        // For browser auto-capture, durably enqueue into PakDM's task store
-        // synchronously BEFORE replying TASK_ACCEPTED so the browser never
-        // cancels a download unless it is safely recorded in PakDM.
-        if (source == 'auto_capture') {
+        // If the user disabled the IDM Capture Popup in Settings, silently
+        // enqueue auto_capture downloads directly into PakDM's durable queue.
+        if (source == 'auto_capture' && !_controller.showCapturePopup) {
           final uiId = _controller.addDownload(
             url: url,
             filename: filename.isNotEmpty ? filename : null,
             referer: referer.isNotEmpty ? referer : null,
             userAgent: ua.isNotEmpty ? ua : null,
+            cookies: cookies.isNotEmpty ? cookies : null,
           );
           if (uiId <= 0) {
             return errResp(
@@ -359,18 +364,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           );
         }
 
-        // For explicit user-triggered actions (right-click or toolbar button),
-        // open the native PakDM capture window so the user can review options.
+        // Default IDM-style behavior: immediately open the native PakDM
+        // Capture Popup (Filename, Size, Save Folder, Start Download / Download Later).
         unawaited(_handleBrowserCapture({
           'url': url,
+          'saveDir': _controller.defaultSaveDir,
+          if (kind.isNotEmpty) 'kind': kind,
           if (filename.isNotEmpty) 'filename': filename,
+          if (fileSize != null && fileSize > 0) 'fileSize': fileSize,
           if (referer.isNotEmpty) 'referer': referer,
           if (ua.isNotEmpty) 'ua': ua,
+          if (cookies.isNotEmpty) 'cookies': cookies,
         }));
         return okResp(
           'TASK_ACCEPTED',
           taskId: 'capture_${DateTime.now().millisecondsSinceEpoch}',
-          message: 'Opened in PakDM Desktop',
+          message: 'Opened in PakDM Capture Popup',
         );
 
       default:
@@ -567,6 +576,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               await _windowChannel.invokeMethod<bool>('isHidden') ?? false;
         } catch (_) {}
       }
+      final queueOnly = payload['queueOnly'] == true;
+      final customSaveDir = payload['saveDir']?.toString();
       if (payload['kind'] == 'media_playlist' && payload['entries'] is List) {
         final entries = payload['entries'] as List;
         int firstId = 0;
@@ -577,15 +588,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             if (entryUrl.isNotEmpty) {
               final id = _controller.addDownload(
                 url: entryUrl,
+                saveDir: customSaveDir,
                 filename: title.isNotEmpty
                     ? '${MediaService.sanitizeTitle(title)}.mp4'
                     : null,
+                sourcePageUrl: entryUrl,
+                ytDlpFormat: 'bv*+ba/b',
+                startPaused: queueOnly,
               );
               if (firstId == 0 && id > 0) firstId = id;
             }
           }
         }
-        if (firstId > 0 && mounted && !windowHidden) {
+        if (firstId > 0 && mounted && !windowHidden && !queueOnly) {
           await DownloadProgressDialog.show(
             context,
             controller: _controller,
@@ -598,14 +613,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final uiId = _controller.addDownload(
         url: url,
         filename: payload['filename']?.toString(),
+        saveDir: customSaveDir,
         audioUrl: payload['audioUrl']?.toString(),
         sourcePageUrl: payload['sourcePageUrl']?.toString(),
         ytDlpFormat: payload['ytDlpFormat']?.toString(),
         userAgent: (payload['ua'] ?? payload['userAgent'])?.toString(),
         referer: payload['referer']?.toString(),
         cookies: payload['cookies']?.toString(),
+        startPaused: queueOnly,
       );
-      if (uiId > 0 && mounted && !windowHidden) {
+      if (uiId > 0 && mounted && !windowHidden && !queueOnly) {
         await DownloadProgressDialog.show(
           context,
           controller: _controller,
@@ -619,6 +636,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       try {
         final normalized = Map<String, dynamic>.from(payload);
+        normalized['saveDir'] ??= _controller.defaultSaveDir;
         if (!normalized.containsKey('kind')) {
           if (url.startsWith('magnet:') || url.toLowerCase().contains('.torrent')) {
             normalized['kind'] = 'torrent';

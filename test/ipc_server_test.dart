@@ -150,9 +150,45 @@ void main() {
       );
       expect(huge.status, HttpStatus.requestEntityTooLarge);
     });
+
+    test('responds with explicit Content-Length (never chunked) for native host compatibility', () async {
+      final client = HttpClient();
+      try {
+        final req = await client.postUrl(
+          Uri.parse('http://127.0.0.1:${server.boundPort}/v3/rpc'),
+        );
+        req.headers.contentType = ContentType.json;
+        req.headers.set('x-pak-token', server.token);
+        req.write(jsonEncode({
+          'protocolVersion': 3,
+          'requestId': 'cl-check',
+          'action': 'status',
+        }));
+        final resp = await req.close();
+        expect(resp.statusCode, HttpStatus.ok);
+        expect(resp.contentLength, greaterThan(0));
+        expect(resp.headers.value(HttpHeaders.transferEncodingHeader), isNull);
+      } finally {
+        client.close(force: true);
+      }
+    });
   });
 
   test('NativeHostService validates Chromium 32-char a-p Extension IDs strictly', () {
+    expect(
+      NativeHostService.bundledChromiumExtId,
+      'kcjjckkgkokekimlblhlkkenahlifnpk',
+    );
+    expect(
+      NativeHostService.isValidChromiumExtensionId(
+        NativeHostService.bundledChromiumExtId,
+      ),
+      isTrue,
+    );
+    expect(
+      NativeHostService.officialChromiumStoreIds,
+      contains(NativeHostService.bundledChromiumExtId),
+    );
     expect(
       NativeHostService.isValidChromiumExtensionId('abcdefghijklmnopabcdefghijklmnop'),
       isTrue,

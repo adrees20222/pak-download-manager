@@ -1,10 +1,12 @@
 #define MyAppName "Pak Download Manager"
-#define MyAppVersion "1.6.0"
+#define MyAppVersion "1.6.1"
 #define MyAppPublisher "Muhammad Adrees (madreesdigipro)"
 #define MyAppURL "https://madreesdigipro.blogspot.com/"
 #define MyAppExeName "pak_download_manager.exe"
+; Deterministic Extension ID for bundled Full Power Chromium extension (zero manual pairing):
+#define BundledFullExtId "kcjjckkgkokekimlblhlkkenahlifnpk"
 ; Paste your 32-char Store Extension IDs here once approved on Chrome Web Store /
-; Microsoft Edge Add-ons Store to enable IDM-style automatic "Enable extension" popups:
+; Microsoft Edge Add-ons Store so both Bundled and Store installs auto-connect:
 #define ChromeStoreExtId ""
 #define EdgeStoreExtId ""
 
@@ -40,7 +42,7 @@ Name: "autostart"; Description: "Start Pak Download Manager automatically when W
 
 [Files]
 Source: "..\..\build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.WebView2*,*.pdb,*.log"
-Source: "..\..\extension\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "build_firefox.py"
+Source: "..\..\extension\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "build_firefox.py,build_packages.py"
 #if FileExists("vc_redist.x64.exe")
 Source: "vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsVCRedist
 #endif
@@ -56,14 +58,10 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PakDownloadManager"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
-Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.firefox.json"; Flags: uninsdeletekey
-#if ChromeStoreExtId != ""
 Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
-#endif
-#if EdgeStoreExtId != ""
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
-#endif
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.firefox.json"; Flags: uninsdeletekey
 
 [Run]
 #if FileExists("vc_redist.x64.exe")
@@ -138,26 +136,22 @@ begin
     '}' + #13#10;
   SaveStringToFile(ExpandConstant('{app}\com.pakdm.host.firefox.json'), FirefoxJson, False);
 
-  Origins := '';
+  Origins := '"chrome-extension://{#BundledFullExtId}/"';
 #if ChromeStoreExtId != ""
-  Origins := '"chrome-extension://{#ChromeStoreExtId}/"';
+  Origins := Origins + ', "chrome-extension://{#ChromeStoreExtId}/"';
 #endif
 #if EdgeStoreExtId != ""
-  if Origins <> '' then Origins := Origins + ', ';
-  Origins := Origins + '"chrome-extension://{#EdgeStoreExtId}/"';
+  Origins := Origins + ', "chrome-extension://{#EdgeStoreExtId}/"';
 #endif
-  if Origins <> '' then
-  begin
-    ChromiumJson :=
-      '{' + #13#10 +
-      '  "name": "com.pakdm.host",' + #13#10 +
-      '  "description": "Pak Download Manager Native Messaging Host (Chromium)",' + #13#10 +
-      '  "path": "' + HostPathEsc + '",' + #13#10 +
-      '  "type": "stdio",' + #13#10 +
-      '  "allowed_origins": [' + Origins + ']' + #13#10 +
-      '}' + #13#10;
-    SaveStringToFile(ExpandConstant('{app}\com.pakdm.host.chromium.json'), ChromiumJson, False);
-  end;
+  ChromiumJson :=
+    '{' + #13#10 +
+    '  "name": "com.pakdm.host",' + #13#10 +
+    '  "description": "Pak Download Manager Native Messaging Host (Chromium)",' + #13#10 +
+    '  "path": "' + HostPathEsc + '",' + #13#10 +
+    '  "type": "stdio",' + #13#10 +
+    '  "allowed_origins": [' + Origins + ']' + #13#10 +
+    '}' + #13#10;
+  SaveStringToFile(ExpandConstant('{app}\com.pakdm.host.chromium.json'), ChromiumJson, False);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

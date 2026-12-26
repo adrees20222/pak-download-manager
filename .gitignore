@@ -6,6 +6,7 @@
 key.properties
 *ed25519*.hex
 *.seed.hex
+*extension_key*.pem
 
 # Rust
 target/

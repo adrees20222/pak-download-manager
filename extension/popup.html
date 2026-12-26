@@ -7,7 +7,7 @@
     * { box-sizing: border-box; }
     body {
       font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      width: 310px;
+      width: 325px;
       padding: 14px;
       margin: 0;
       background: #101815;
@@ -44,6 +44,14 @@
       color: #cbd9d2;
       line-height: 1.45;
     }
+    .box-title {
+      font-size: 11px;
+      font-weight: 700;
+      color: #6ee7b7;
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
     button, a.btn {
       display: block;
       width: 100%;
@@ -65,17 +73,48 @@
     button.sec:hover { background: #273731; }
     label.toggle-row {
       display: flex;
-      align-items: flex-start;
+      align-items: center;
       gap: 8px;
       font-size: 12.5px;
       cursor: pointer;
-      margin: 4px 0 8px;
+      margin: 4px 0;
       color: #d9e6e0;
     }
-    .hint {
+    .radio-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      margin-bottom: 5px;
+      cursor: pointer;
+    }
+    #streams {
+      max-height: 155px;
+      overflow-y: auto;
+      margin-bottom: 8px;
+    }
+    .stream-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 0;
       font-size: 11.5px;
-      color: #94aba0;
-      margin: 0 0 8px;
+      border-bottom: 1px solid #1d2d27;
+    }
+    .stream-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      color: #d4e4dc;
+    }
+    .dl-btn {
+      width: auto;
+      padding: 4px 9px;
+      margin: 0;
+      font-size: 11px;
+      border-radius: 5px;
     }
     .code-box {
       font-family: Consolas, monospace;
@@ -108,23 +147,42 @@
 
   <!-- State 1: Connected -->
   <div id="stateConnected" class="panel">
-    <button id="sendPageBtn">Send Current Page Link to PakDM</button>
+    <button id="sendPageBtn">Download Current Page / Video</button>
     <button id="openAppBtn" class="sec">Open PakDM Desktop</button>
+
+    <div id="streamsBox" class="card" style="display:none;">
+      <div class="box-title" id="streamsTitle">Detected Media Streams</div>
+      <div id="streams"></div>
+    </div>
+
     <div class="card">
       <label class="toggle-row">
-        <input type="checkbox" id="autoCaptureToggle" />
-        <span>Automatically capture supported browser downloads</span>
+        <input type="checkbox" id="autoCaptureToggle" checked />
+        <span>Auto-capture browser downloads (IDM Popup)</span>
       </label>
-      <p class="hint" style="margin-bottom:0;">
-        Optional (OFF by default). Browser downloads are never cancelled unless PakDM durably accepts the task.
-      </p>
+    </div>
+
+    <div id="ytControlsBox" class="card">
+      <div class="box-title">Video Player Button Placement</div>
+      <label class="radio-row">
+        <input type="radio" name="ytMode" value="player" />
+        Inside video player controls
+      </label>
+      <label class="radio-row">
+        <input type="radio" name="ytMode" value="bar" />
+        Action bar below video player
+      </label>
+      <label class="radio-row">
+        <input type="radio" name="ytMode" value="floating" />
+        Floating draggable button
+      </label>
     </div>
   </div>
 
   <!-- State 2: Desktop Installed, Currently Closed -->
   <div id="stateClosed" class="panel">
     <div class="card">
-      PakDM Desktop is installed on this PC, but not running right now. Normal browser downloads remain completely unaffected.
+      PakDM Desktop is installed on this PC, currently closed. Clicking Download on any video automatically wakes PakDM, or start it below.
     </div>
     <button id="startAppBtn">Start PakDM Desktop</button>
   </div>
@@ -132,11 +190,11 @@
   <!-- State 3: Desktop Not Installed / Pairing Needed -->
   <div id="stateMissing" class="panel">
     <div id="missingMsg" class="card">
-      PakDM Desktop companion host was not detected. Install Pak Download Manager to connect this browser bridge.
+      PakDM Desktop companion host was not detected. Install Pak Download Manager to connect automatically.
     </div>
     <div id="pairBox" style="display:none;">
       <div class="code-box" id="extIdText"></div>
-      <button id="copyExtIdBtn" class="sec">Copy Extension ID for PakDM Setup</button>
+      <button id="copyExtIdBtn" class="sec">Copy Extension ID</button>
     </div>
     <a class="btn" id="getDesktopLink" href="https://github.com/adrees20222/pak-download-manager/releases/latest" target="_blank" rel="noopener noreferrer">
       Get PakDM Desktop

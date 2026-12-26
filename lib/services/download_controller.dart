@@ -74,6 +74,7 @@ class DownloadController extends ChangeNotifier {
   int defaultMaxConnections = 8;
   int maxParallelDownloads = 3;
   bool queueOnlyMode = false;
+  bool showCapturePopup = true;
   int globalSpeedLimitKbps = 0;
   String defaultSaveDir = '';
   String _pakDmDefaultDir = '';
@@ -400,6 +401,9 @@ class DownloadController extends ChangeNotifier {
         if (excl != null) {
           browserExcludePatterns = excl.trim();
         }
+        if (raw['showCapturePopup'] is bool) {
+          showCapturePopup = raw['showCapturePopup'] as bool;
+        }
         notifyListeners();
       }
     } catch (_) {
@@ -420,6 +424,7 @@ class DownloadController extends ChangeNotifier {
         'defaultMaxConnections': defaultMaxConnections,
         'maxParallelDownloads': maxParallelDownloads,
         'queueOnlyMode': queueOnlyMode,
+        'showCapturePopup': showCapturePopup,
         'globalSpeedLimitKbps': globalSpeedLimitKbps,
         'defaultSaveDir': defaultSaveDir,
         'browserCaptureExts': browserCaptureExts,
@@ -491,6 +496,7 @@ class DownloadController extends ChangeNotifier {
     String? referer,
     String? cookies,
     List<int>? torrentOnlyFiles,
+    bool startPaused = false,
   }) {
     final trimmedUrl = _normalizeDownloadUrl(url.trim());
     if (trimmedUrl.isEmpty) return 0;
@@ -569,13 +575,16 @@ class DownloadController extends ChangeNotifier {
       cookies: cookies?.trim().isEmpty == true ? null : cookies?.trim(),
       taskKind: inferredKind,
       torrentOnlyFiles: torrentOnlyFiles != null ? List<int>.from(torrentOnlyFiles) : null,
-      status: (queueOnlyMode || activeCount >= maxParallelDownloads)
-          ? DownloadItemStatus.queued
-          : DownloadItemStatus.running,
+      status: startPaused
+          ? DownloadItemStatus.paused
+          : (queueOnlyMode || activeCount >= maxParallelDownloads)
+              ? DownloadItemStatus.queued
+              : DownloadItemStatus.running,
     );
 
     _items.insert(0, item);
-    if (item.status == DownloadItemStatus.queued) {
+    if (item.status == DownloadItemStatus.queued ||
+        item.status == DownloadItemStatus.paused) {
       notifyListeners();
       _saveState();
       return item.uiId;
@@ -1936,6 +1945,7 @@ class DownloadController extends ChangeNotifier {
     int? pPort,
     String? captureExts,
     String? excludePatterns,
+    bool? capturePopup,
   }) {
     defaultMaxConnections = maxConnections.clamp(1, 32);
     if (maxParallel != null) {
@@ -1954,6 +1964,9 @@ class DownloadController extends ChangeNotifier {
     if (dupRule != null) duplicateRule = dupRule;
     if (captureExts != null && captureExts.trim().isNotEmpty) {
       browserCaptureExts = captureExts.trim();
+    }
+    if (capturePopup != null) {
+      showCapturePopup = capturePopup;
     }
     if (excludePatterns != null) {
       browserExcludePatterns = excludePatterns.trim();

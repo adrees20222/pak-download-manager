@@ -324,7 +324,7 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                 _stepRow(
                   cs,
                   '3',
-                  'Click "Load unpacked" → press Ctrl + V → Select Folder. Then open the PakDM Companion icon, copy its Extension ID, and paste it below to authorize Native Messaging.',
+                  'Click "Load unpacked" → press Ctrl + V → Select Folder. PakDM Companion auto-connects immediately via Native Messaging with zero manual pairing!',
                 ),
                 const SizedBox(height: 12),
                 Wrap(
@@ -414,7 +414,7 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                 ],
                 const SizedBox(height: 10),
                 Text(
-                  'Firefox connects automatically via pakdm@madreesdigipro.com. Chrome / Edge extensions installed from official Web Stores will pair automatically once published.',
+                  'Both bundled Chrome/Edge/Brave extensions (fixed ID) and Firefox (pakdm@madreesdigipro.com) auto-connect automatically. Use Pair below only for custom dev builds.',
                   style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
                 ),
               ] else ...[

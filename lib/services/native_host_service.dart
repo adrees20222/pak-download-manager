@@ -7,8 +7,13 @@ class NativeHostService {
   static const String hostName = 'com.pakdm.host';
   static const String firefoxAddonId = 'pakdm@madreesdigipro.com';
 
-  /// Official published store IDs (populate once approved on Chrome/Edge Stores).
-  static const List<String> officialChromiumStoreIds = <String>[];
+  /// Permanent deterministic Full/Bundled Chromium Extension ID (derived from
+  /// RSA public key in `extension/manifest.json`) + published Chrome/Edge Store IDs.
+  static const String bundledChromiumExtId = 'kcjjckkgkokekimlblhlkkenahlifnpk';
+
+  static const List<String> officialChromiumStoreIds = <String>[
+    bundledChromiumExtId,
+  ];
 
   static final RegExp _chromiumIdRe = RegExp(r'^[a-p]{32}$');
 

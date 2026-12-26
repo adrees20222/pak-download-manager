@@ -56,24 +56,49 @@ class _PopupCapturePage extends StatefulWidget {
 class _PopupCapturePageState extends State<_PopupCapturePage> {
   late final TextEditingController _urlCtrl;
   late final TextEditingController _nameCtrl;
+  late final TextEditingController _saveDirCtrl;
 
   String get _kind => (widget.payload['kind'] ?? 'download').toString();
 
   bool _loading = false;
   bool _submitting = false;
   String? _error;
+  int? _fileSizeBytes;
   MediaInspectionResult? _inspect;
   MediaFormatOption? _selectedFormat;
+
+  bool get _isPixeldrain =>
+      _urlCtrl.text.trim().toLowerCase().contains('pixeldrain.com/');
+
+  String _formatSize(int bytes) {
+    if (bytes <= 0) return 'Unknown';
+    if (bytes >= 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+    }
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    if (bytes >= 1024) {
+      return '${(bytes / 1024).toStringAsFixed(0)} KB';
+    }
+    return '$bytes B';
+  }
 
   @override
   void initState() {
     super.initState();
     final url = (widget.payload['url'] ?? '').toString();
     final filename = (widget.payload['filename'] ?? '').toString();
+    final saveDir = (widget.payload['saveDir'] ?? '').toString();
+    final rawSize = widget.payload['fileSize'];
+    if (rawSize is num && rawSize > 0) {
+      _fileSizeBytes = rawSize.toInt();
+    }
     _urlCtrl = TextEditingController(text: url);
     _nameCtrl = TextEditingController(
       text: filename.isNotEmpty ? filename : _deriveFallbackName(url),
     );
+    _saveDirCtrl = TextEditingController(text: saveDir);
 
     if (widget.windowController != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -83,6 +108,34 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
 
     if (_kind == 'media' && url.isNotEmpty) {
       _inspectMedia();
+    } else if (_kind == 'download' &&
+        _fileSizeBytes == null &&
+        url.startsWith('http')) {
+      _probeDirectSize(url);
+    }
+  }
+
+  Future<void> _probeDirectSize(String url) async {
+    final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 4);
+    try {
+      final uri = Uri.tryParse(url);
+      if (uri == null) return;
+      final req = await client.headUrl(uri);
+      final ua = (widget.payload['ua'] ?? widget.payload['userAgent'])?.toString();
+      if (ua != null && ua.isNotEmpty) req.headers.set('user-agent', ua);
+      final ref = widget.payload['referer']?.toString();
+      if (ref != null && ref.isNotEmpty) req.headers.set('referer', ref);
+      final ck = widget.payload['cookies']?.toString();
+      if (ck != null && ck.isNotEmpty) req.headers.set('cookie', ck);
+      final resp = await req.close().timeout(const Duration(seconds: 4));
+      await resp.drain<void>();
+      if (resp.contentLength > 0 && mounted) {
+        setState(() => _fileSizeBytes = resp.contentLength);
+      }
+    } catch (_) {
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -90,6 +143,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
   void dispose() {
     _urlCtrl.dispose();
     _nameCtrl.dispose();
+    _saveDirCtrl.dispose();
     super.dispose();
   }
 
@@ -170,7 +224,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     }
   }
 
-  Future<void> _startDownload() async {
+  Future<void> _startDownload({bool queueOnly = false}) async {
     if (_submitting) return;
     setState(() => _submitting = true);
     try {
@@ -188,6 +242,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           filename = '$safeTitle.$ext';
         }
       }
+      final saveDir = _saveDirCtrl.text.trim();
 
       final token = await LocalIpcServer.readToken();
       final client = HttpClient();
@@ -206,6 +261,8 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           'confirmed': true,
           'kind': 'media_playlist',
           'url': _urlCtrl.text.trim(),
+          'saveDir': saveDir.isNotEmpty ? saveDir : null,
+          'queueOnly': queueOnly,
           'entries': _inspect!.playlistEntries
               .map((e) => {'title': e.title, 'url': e.url})
               .toList(),
@@ -218,6 +275,8 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           'kind': _kind == 'torrent' ? 'torrent' : 'download',
           'url': targetUrl,
           'filename': filename.isNotEmpty ? filename : null,
+          'saveDir': saveDir.isNotEmpty ? saveDir : null,
+          'queueOnly': queueOnly,
           'audioUrl': _selectedFormat?.audioUrl,
           'sourcePageUrl': _kind == 'media' ? _urlCtrl.text.trim() : null,
           'ytDlpFormat': _selectedFormat?.formatSelector,
@@ -331,7 +390,37 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                 isDense: true,
               ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _saveDirCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Save To Folder',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            if (_fileSizeBytes != null || _isPixeldrain) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  if (_fileSizeBytes != null)
+                    Chip(
+                      visualDensity: VisualDensity.compact,
+                      avatar: const Icon(Icons.data_usage_rounded, size: 16),
+                      label: Text('Size: ${_formatSize(_fileSizeBytes!)}'),
+                    ),
+                  if (_isPixeldrain)
+                    const Chip(
+                      visualDensity: VisualDensity.compact,
+                      avatar: Icon(Icons.bolt_rounded, size: 16),
+                      label: Text('Pixeldrain Fast Mirror'),
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 10),
             if (_loading) ...[
               const LinearProgressIndicator(),
               const SizedBox(height: 8),
@@ -434,11 +523,20 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                   child: const Text('Cancel'),
                 ),
                 const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: (_submitting ||
+                          (_kind == 'media' && (_loading || _inspect == null)))
+                      ? null
+                      : () => _startDownload(queueOnly: true),
+                  icon: const Icon(Icons.schedule_rounded, size: 17),
+                  label: const Text('Download Later'),
+                ),
+                const SizedBox(width: 8),
                 FilledButton.icon(
                   onPressed: (_submitting ||
                           (_kind == 'media' && (_loading || _inspect == null)))
                       ? null
-                      : _startDownload,
+                      : () => _startDownload(queueOnly: false),
                   icon: _submitting
                       ? const SizedBox(
                           width: 16,

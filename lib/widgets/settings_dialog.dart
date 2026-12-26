@@ -30,6 +30,7 @@ class _SettingsDialogState extends State<SettingsDialog>
   late int _conns;
   late int _maxParallel;
   late bool _queueOnly;
+  late bool _showCapturePopup;
   late TextEditingController _limitCtrl;
   late TextEditingController _dirCtrl;
   late TextEditingController _proxyHostCtrl;
@@ -57,6 +58,7 @@ class _SettingsDialogState extends State<SettingsDialog>
     _conns = c.defaultMaxConnections;
     _maxParallel = c.maxParallelDownloads;
     _queueOnly = c.queueOnlyMode;
+    _showCapturePopup = c.showCapturePopup;
     _wifiOnly = c.wifiOnlyMode;
     _batteryGuard = c.batteryGuardEnabled;
     _clipboardDetect = c.clipboardAutoDetect;
@@ -115,6 +117,7 @@ class _SettingsDialogState extends State<SettingsDialog>
       pPort: int.tryParse(_proxyPortCtrl.text.trim()) ?? 8080,
       captureExts: _captureExtsCtrl.text.trim(),
       excludePatterns: _excludePatternsCtrl.text.trim(),
+      capturePopup: _showCapturePopup,
     );
     if (Platform.isWindows) {
       await AutostartService.setEnabled(_autostart);
@@ -326,6 +329,15 @@ class _SettingsDialogState extends State<SettingsDialog>
                         },
                       ),
                       const SizedBox(height: 12),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Show IDM Capture Popup on browser downloads'),
+                        subtitle: const Text(
+                            'Ask Start Download / Download Later before starting'),
+                        value: _showCapturePopup,
+                        onChanged: (v) => setState(() => _showCapturePopup = v),
+                      ),
+                      const SizedBox(height: 8),
                       TextField(
                         controller: _captureExtsCtrl,
                         maxLines: 2,

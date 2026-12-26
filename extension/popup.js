@@ -6,11 +6,21 @@ const sendPageBtn = document.getElementById("sendPageBtn");
 const openAppBtn = document.getElementById("openAppBtn");
 const startAppBtn = document.getElementById("startAppBtn");
 const autoCaptureToggle = document.getElementById("autoCaptureToggle");
+const streamsBox = document.getElementById("streamsBox");
+const streamsTitle = document.getElementById("streamsTitle");
+const streamsEl = document.getElementById("streams");
+const ytControlsBox = document.getElementById("ytControlsBox");
 const missingMsg = document.getElementById("missingMsg");
 const pairBox = document.getElementById("pairBox");
 const extIdText = document.getElementById("extIdText");
 const copyExtIdBtn = document.getElementById("copyExtIdBtn");
 const feedback = document.getElementById("feedback");
+
+// Hide YouTube placement controls in Chrome/Edge Store build where site_adapters.js is omitted
+const manifestScripts = chrome.runtime.getManifest()?.content_scripts?.[0]?.js || [];
+if (!manifestScripts.includes("site_adapters.js") && ytControlsBox) {
+  ytControlsBox.style.display = "none";
+}
 
 function showPanel(which) {
   stateConnected.classList.toggle("active", which === "connected");
@@ -21,6 +31,68 @@ function showPanel(which) {
 function setFeedback(text, isError = false) {
   feedback.textContent = text || "";
   feedback.classList.toggle("error", Boolean(isError));
+}
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes >= 1048576) return ` • ${(bytes / 1048576).toFixed(1)} MB`;
+  if (bytes >= 1024) return ` • ${(bytes / 1024).toFixed(0)} KB`;
+  return "";
+}
+
+function loadDetectedStreams() {
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    const tab = tabs?.[0];
+    if (!tab?.id) return;
+    chrome.runtime.sendMessage(
+      { action: "getSniffedMedia", tabId: tab.id },
+      (res) => {
+        const items = res?.items || [];
+        if (items.length === 0) {
+          streamsBox.style.display = "none";
+          return;
+        }
+        streamsBox.style.display = "block";
+        streamsTitle.textContent = `Detected Media (${items.length})`;
+        streamsEl.innerHTML = "";
+        items.slice(0, 12).forEach((it) => {
+          const row = document.createElement("div");
+          row.className = "stream-row";
+          const name = document.createElement("span");
+          name.className = "stream-name";
+          const rawName =
+            (it.url || "").split("/").pop().split("?")[0] || it.kindLabel;
+          name.textContent = `[${it.kindLabel}${formatBytes(it.size)}] ${rawName}`;
+          name.title = it.url;
+          const btn = document.createElement("button");
+          btn.className = "dl-btn";
+          btn.textContent = "Get";
+          btn.onclick = () => {
+            btn.disabled = true;
+            btn.textContent = "...";
+            chrome.runtime.sendMessage(
+              {
+                action: "downloadSniffed",
+                item: it,
+                tabUrl: tab.url || "",
+                source: "toolbar"
+              },
+              (r) => {
+                btn.textContent = r?.ok ? "Sent" : "Retry";
+                if (!r?.ok) {
+                  btn.disabled = false;
+                  setFeedback(r?.message || "Failed to send stream.", true);
+                }
+              }
+            );
+          };
+          row.appendChild(name);
+          row.appendChild(btn);
+          streamsEl.appendChild(row);
+        });
+      }
+    );
+  });
 }
 
 function applyStatus(resp) {
@@ -37,6 +109,7 @@ function applyStatus(resp) {
     statusBadge.className = "badge";
     autoCaptureToggle.checked = Boolean(resp.autoCaptureEnabled);
     showPanel("connected");
+    loadDetectedStreams();
     return;
   }
 
@@ -51,7 +124,7 @@ function applyStatus(resp) {
     statusBadge.textContent = "Pair Needed";
     statusBadge.className = "badge warn";
     missingMsg.textContent =
-      "Unpacked extension detected. Copy your Extension ID below and paste it in PakDM → Extension Setup → Pair Extension ID.";
+      "Extension ID needs pairing. Copy ID below and paste into PakDM → Extension Setup → Pair.";
     extIdText.textContent = resp.extensionId || chrome.runtime.id || "";
     pairBox.style.display = "block";
     showPanel("missing");
@@ -62,7 +135,7 @@ function applyStatus(resp) {
   statusBadge.className = "badge err";
   pairBox.style.display = "none";
   missingMsg.textContent =
-    "PakDM Desktop was not found on this PC. Install Pak Download Manager to connect this browser bridge.";
+    "PakDM Desktop was not detected on this PC. Install Pak Download Manager to connect automatically.";
   showPanel("missing");
 }
 
@@ -74,22 +147,39 @@ function refreshStatus() {
   });
 }
 
+chrome.storage.local.get({ ytButtonMode: "player" }, (res) => {
+  const radio = document.querySelector(
+    `input[name="ytMode"][value="${res.ytButtonMode || "player"}"]`
+  );
+  if (radio) radio.checked = true;
+});
+
+document.querySelectorAll('input[name="ytMode"]').forEach((el) => {
+  el.addEventListener("change", () => {
+    if (el.checked) {
+      chrome.storage.local.set({ ytButtonMode: el.value });
+    }
+  });
+});
+
 sendPageBtn.addEventListener("click", () => {
-  setFeedback("Sending active page link...");
+  setFeedback("Opening PakDM Capture Popup...");
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const tab = tabs?.[0];
     if (!tab?.url) {
-      setFeedback("No active page URL available on this tab.", true);
+      setFeedback("No active page URL available.", true);
       return;
     }
-    chrome.runtime.sendMessage({ action: "sendPageUrl", url: tab.url }, (resp) => {
-      if (resp?.ok) {
-        const idNote = resp.taskId ? ` (#${resp.taskId})` : "";
-        setFeedback(`Sent to PakDM${idNote}.`);
-      } else {
-        setFeedback(resp?.message || "Failed to send link to PakDM.", true);
+    chrome.runtime.sendMessage(
+      { action: "downloadMedia", url: tab.url, tabUrl: tab.url, source: "toolbar" },
+      (resp) => {
+        if (resp?.ok) {
+          window.close();
+        } else {
+          setFeedback(resp?.message || "Failed to send link to PakDM.", true);
+        }
       }
-    });
+    );
   });
 });
 
@@ -118,39 +208,15 @@ startAppBtn.addEventListener("click", () => {
   });
 });
 
-autoCaptureToggle.addEventListener("change", async () => {
-  const wantEnabled = autoCaptureToggle.checked;
-  setFeedback("");
-
-  if (wantEnabled) {
-    try {
-      const granted = await chrome.permissions.request({
-        permissions: ["downloads"]
-      });
-      if (!granted) {
-        autoCaptureToggle.checked = false;
-        setFeedback("Downloads permission is required for auto-capture.", true);
-        return;
-      }
-    } catch (err) {
-      autoCaptureToggle.checked = false;
-      setFeedback("Could not request downloads permission.", true);
-      return;
-    }
-  } else {
-    try {
-      await chrome.permissions.remove({ permissions: ["downloads"] });
-    } catch (_) {}
-  }
-
+autoCaptureToggle.addEventListener("change", () => {
   chrome.runtime.sendMessage(
-    { action: "setAutoCapture", enabled: wantEnabled },
+    { action: "setAutoCapture", enabled: autoCaptureToggle.checked },
     (resp) => {
       autoCaptureToggle.checked = Boolean(resp?.autoCaptureEnabled);
       setFeedback(
         autoCaptureToggle.checked
-          ? "Auto-capture enabled."
-          : "Auto-capture turned off (manual mode)."
+          ? "Instant IDM download capture enabled."
+          : "Auto-capture paused."
       );
     }
   );
@@ -161,9 +227,9 @@ copyExtIdBtn.addEventListener("click", async () => {
   if (!id) return;
   try {
     await navigator.clipboard.writeText(id);
-    copyExtIdBtn.textContent = "Copied Extension ID!";
+    copyExtIdBtn.textContent = "Copied!";
     setTimeout(() => {
-      copyExtIdBtn.textContent = "Copy Extension ID for PakDM Setup";
+      copyExtIdBtn.textContent = "Copy Extension ID";
     }, 1800);
   } catch (_) {}
 });
