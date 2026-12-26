@@ -21,10 +21,12 @@ void main() {
     OfflineBundleRunner.freeDiskSpaceProviderForTest = null;
     PixeldrainService.clearCacheForTest();
     AppProfile.clearOverridesForTest();
+    BrowserTabView.platformSupportedOverrideForTest = null;
   });
 
   testWidgets('BUG 01: BrowserTabView renders with zero overflow on 360x800 mobile',
       (tester) async {
+    BrowserTabView.platformSupportedOverrideForTest = true;
     final tmp = Directory.systemTemp.createTempSync('pakdm_bug01_');
     AppProfile.setOverridesForTest(supportDir: tmp.path, configDir: tmp.path);
     final errors = <FlutterErrorDetails>[];

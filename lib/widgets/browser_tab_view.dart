@@ -46,6 +46,10 @@ class BrowserTabView extends StatefulWidget {
     this.initialUrl,
   });
 
+  /// Test-only override so responsive toolbar layout tests run on Linux CI runners.
+  @visibleForTesting
+  static bool? platformSupportedOverrideForTest;
+
   final DownloadController controller;
   final String? initialUrl;
 
@@ -990,7 +994,8 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
 
   @override
   Widget build(BuildContext context) {
-    final supported = !kIsWeb && (Platform.isAndroid || Platform.isWindows);
+    final supported = BrowserTabView.platformSupportedOverrideForTest ??
+        (!kIsWeb && (Platform.isAndroid || Platform.isWindows));
     if (!supported) {
       return const Center(
         child: Padding(
