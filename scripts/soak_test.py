@@ -16,6 +16,35 @@ import subprocess
 import sys
 import tempfile
 import time
+import statistics
+
+def sample():
+    data = {"time": time.monotonic(), "rss": None, "handles": None, "threads": None}
+    if os.name == "nt":
+        kernel = ctypes.windll.kernel32
+        h = ctypes.c_void_p(-1)
+        count = ctypes.c_ulong()
+        if kernel.GetProcessHandleCount(h, ctypes.byref(count)):
+            data["handles"] = count.value
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", ctypes.c_ulong), ("faults", ctypes.c_ulong),
+                        ("peak", ctypes.c_size_t), ("working", ctypes.c_size_t),
+                        ("rest", ctypes.c_size_t * 6)]
+        mem = Counters()
+        if ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(mem), ctypes.sizeof(mem)):
+            data["rss"] = mem.working
+        kernel.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        snapshot = ctypes.c_void_p(kernel.CreateToolhelp32Snapshot(4, 0))
+        entry = (ctypes.c_ulong * 7)()
+        entry[0] = ctypes.sizeof(entry)
+        if kernel.Thread32First(snapshot, ctypes.byref(entry)):
+            data["threads"] = 0
+            while True:
+                data["threads"] += int(entry[3] == os.getpid())
+                if not kernel.Thread32Next(snapshot, ctypes.byref(entry)):
+                    break
+        kernel.CloseHandle(snapshot)
+    return data
 import urllib.request
 from pathlib import Path
 
@@ -29,7 +58,7 @@ def resolve_ffi_lib() -> Path:
         names = ["libpak_ffi.dylib"]
     else:
         names = ["libpak_ffi.so"]
-    for prof in ("debug", "release"):
+    for prof in ("debug",):
         for n in names:
             p = ROOT / "rust" / "target" / prof / n
             if p.is_file():
@@ -52,6 +81,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=20, help="Soak duration (use 86400 for 24h)")
     parser.add_argument("--port", type=int, default=18931)
+    parser.add_argument("--report", type=Path)
     args = parser.parse_args()
 
     lib_path = resolve_ffi_lib()
@@ -86,6 +116,8 @@ def main():
         completed = 0
         cancelled = 0
         cycle = 0
+        samples = [sample()]
+        latencies = []
 
         with tempfile.TemporaryDirectory(prefix="pakdm_soak_") as tmp:
             tmp_dir = Path(tmp)
@@ -142,6 +174,7 @@ def main():
                                 raise RuntimeError(f"Unknown-size cycle {cycle} failed: {ev}")
                     time.sleep(0.02)
                 assert udone
+                assert sha256_file(tmp_dir / uname) == hashes["unknown_clean_256k"]
                 (tmp_dir / uname).unlink()
                 completed += 1
 
@@ -166,14 +199,23 @@ def main():
                             cdone = True
                     time.sleep(0.02)
                 assert cdone, "Throttled cancel timed out"
+                latencies.append(round((time.monotonic()-t0)*1000, 2))
+                if time.monotonic()-samples[-1]["time"] >= 5:
+                    samples.append(sample())
                 assert not dll.pak_cancel_download(ceid), "Handle leak detected after cancel!"
                 dll.pak_set_global_speed_limit(0)
-                part = tmp_dir / f"soak_{cycle}_cancel.bin.pak.part"
-                if part.exists():
+                for part in tmp_dir.glob(f"soak_{cycle}_cancel.bin.pak*.part"):
                     part.unlink()
                 cancelled += 1
 
-        print(f"SOAK TEST PASSED: {cycle} cycles | {completed} verified downloads | {cancelled} clean cancels | 0 leaks")
+            assert not list(tmp_dir.glob("*.tmp")) and not list(tmp_dir.glob("*.pak*.part"))
+        samples.append(sample())
+        report = dict(cycles=cycle, verified=completed, cancelled=cancelled,
+                      median_cancel_ms=statistics.median(latencies), worst_cancel_ms=max(latencies),
+                      samples=samples, duration=samples[-1]["time"]-samples[0]["time"])
+        if args.report:
+            args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"SOAK TEST PASSED: {cycle} cycles | {completed} verified downloads | {cancelled} clean cancels")
     finally:
         srv.terminate()
         srv.wait(timeout=5)
