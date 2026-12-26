@@ -758,6 +758,16 @@ class _BrowserTabViewState extends State<BrowserTabView> {
     );
   }
 
+  static const List<(String, String)> _quickAccessSites = [
+    ('YouTube', 'https://m.youtube.com'),
+    ('Instagram', 'https://www.instagram.com'),
+    ('TikTok', 'https://www.tiktok.com'),
+    ('Facebook', 'https://m.facebook.com'),
+    ('X', 'https://x.com'),
+    ('Archive.org', 'https://archive.org'),
+    ('PakDM GitHub', 'https://github.com/adrees20222/pak-download-manager'),
+  ];
+
   Widget _buildBrowserHome() {
     return ListenableBuilder(
       listenable: _bookmarksService,
@@ -795,6 +805,32 @@ class _BrowserTabViewState extends State<BrowserTabView> {
               ),
             ),
             const SizedBox(height: 22),
+            const Text(
+              'Quick Access',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              alignment: WrapAlignment.center,
+              runAlignment: WrapAlignment.center,
+              spacing: 10,
+              runSpacing: 10,
+              children: _quickAccessSites.map((q) {
+                final (label, url) = q;
+                return ActionChip(
+                  avatar: Icon(
+                    label == 'PakDM GitHub'
+                        ? Icons.code_rounded
+                        : Icons.language_rounded,
+                    size: 16,
+                  ),
+                  label: Text(label),
+                  onPressed: () => _navigateActive(url),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 22),
             Wrap(
               alignment: WrapAlignment.center,
               crossAxisAlignment: WrapCrossAlignment.center,
@@ -802,7 +838,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
               runSpacing: 4,
               children: [
                 const Text(
-                  'Bookmarks & Quick Access',
+                  'Bookmarks',
                   style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
                 ),
                 TextButton.icon(
@@ -818,27 +854,34 @@ class _BrowserTabViewState extends State<BrowserTabView> {
               ],
             ),
             const SizedBox(height: 8),
-            Wrap(
-              alignment: WrapAlignment.center,
-              runAlignment: WrapAlignment.center,
-              spacing: 10,
-              runSpacing: 10,
-              children: bms.map((b) {
-                return GestureDetector(
-                  onLongPress: () => BookmarksManagerDialog.show(
-                    context,
-                    service: _bookmarksService,
-                    defaultExportDir: widget.controller.defaultSaveDir,
-                    onOpenUrl: _navigateActive,
-                  ),
-                  child: ActionChip(
-                    avatar: const Icon(Icons.star_rounded, size: 16),
-                    label: Text(b.title),
-                    onPressed: () => _navigateActive(b.url),
-                  ),
-                );
-              }).toList(),
-            ),
+            if (bms.isEmpty)
+              Text(
+                'No custom bookmarks yet — open any site and tap Add Bookmark.',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodySmall,
+              )
+            else
+              Wrap(
+                alignment: WrapAlignment.center,
+                runAlignment: WrapAlignment.center,
+                spacing: 10,
+                runSpacing: 10,
+                children: bms.map((b) {
+                  return GestureDetector(
+                    onLongPress: () => BookmarksManagerDialog.show(
+                      context,
+                      service: _bookmarksService,
+                      defaultExportDir: widget.controller.defaultSaveDir,
+                      onOpenUrl: _navigateActive,
+                    ),
+                    child: ActionChip(
+                      avatar: const Icon(Icons.star_rounded, size: 16),
+                      label: Text(b.title),
+                      onPressed: () => _navigateActive(b.url),
+                    ),
+                  );
+                }).toList(),
+              ),
           ],
         );
       },
