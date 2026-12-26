@@ -11,6 +11,7 @@ import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/desktop_window_service.dart';
+import 'package:pak_download_manager/services/offline_bundle_runner.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 import 'package:pak_download_manager/services/pixeldrain_service.dart';
 import 'package:path_provider/path_provider.dart';
@@ -45,6 +46,7 @@ class DownloadController extends ChangeNotifier {
   final List<Map<String, dynamic>> _legacyVaultItems = [];
   final Map<int, bool> _dartCancelFlags = {};
   final Map<int, Process> _ytDlpProcs = {};
+  final Map<int, BundleCancelToken> _bundleTokens = {};
   final Set<int> _muxingIds = {};
   bool _androidBgActive = false;
   Timer? _pollTimer;
@@ -1096,8 +1098,149 @@ class DownloadController extends ChangeNotifier {
     }
   }
 
+  /// Registers an Offline Study Bundle as a first-class managed download task
+  /// (`TaskKind.bundle`) with live progress, Pause, Resume, Cancel, and restart recovery.
+  Future<int> addOfflineBundle({
+    required String pageUrl,
+    required String pageTitle,
+    required String htmlContent,
+    required List<String> assetUrls,
+    String? saveDir,
+    String? cookies,
+    bool startPaused = false,
+  }) async {
+    final dir = (saveDir?.trim().isNotEmpty == true)
+        ? saveDir!.trim()
+        : (defaultSaveDir.isNotEmpty ? defaultSaveDir : Directory.current.path);
+    try {
+      await Directory(dir).create(recursive: true);
+    } catch (_) {}
+
+    final bundleDirPath = await OfflineBundleRunner.prepareBundle(
+      pageUrl: pageUrl,
+      pageTitle: pageTitle,
+      htmlContent: htmlContent,
+      assetUrls: assetUrls,
+      saveRootDir: dir,
+    );
+    final folderName = bundleDirPath.split(Platform.pathSeparator).last;
+    final cleanLabel = pageTitle.trim().isNotEmpty
+        ? '${pageTitle.trim()} (Offline Bundle)'
+        : '$folderName (Offline Bundle)';
+
+    final item = DownloadItem(
+      uiId: _nextUiId++,
+      url: pageUrl,
+      filename: cleanLabel,
+      saveDir: dir,
+      category: DownloadCategory.documents,
+      taskKind: TaskKind.bundle,
+      bundleDir: bundleDirPath,
+      bundleAssetsTotal: assetUrls
+          .toSet()
+          .length
+          .clamp(0, OfflineBundleRunner.defaultMaxAssets),
+      cookies: cookies,
+      status: startPaused ? DownloadItemStatus.paused : DownloadItemStatus.queued,
+    );
+
+    _pendingWrites.add(item);
+    final persisted = await flushStateNow(pending: item);
+    _pendingWrites.remove(item);
+    if (!persisted) {
+      await OfflineBundleRunner.deleteOwnedBundle(bundleDirPath);
+      return -1;
+    }
+    notifyListeners();
+
+    if (!startPaused && !queueOnlyMode && activeCount < maxParallelDownloads) {
+      item.status = DownloadItemStatus.running;
+      _dispatchTask(item);
+    }
+    return item.uiId;
+  }
+
+  Future<void> _startOfflineBundle(DownloadItem item) async {
+    final bDir = item.bundleDir;
+    if (bDir == null || bDir.isEmpty) {
+      item.status = DownloadItemStatus.failed;
+      item.error = 'Offline bundle directory missing.';
+      notifyListeners();
+      _saveState();
+      return;
+    }
+    final token = BundleCancelToken();
+    _bundleTokens[item.uiId] = token;
+    notifyListeners();
+    _saveState();
+
+    try {
+      final res = await OfflineBundleRunner.runBundle(
+        bundleDirPath: bDir,
+        token: token,
+        cookies: item.cookies,
+        onProgress: (p) {
+          item.bundleAssetsDone = p.assetsDone;
+          item.bundleAssetsTotal = p.assetsTotal;
+          item.bundleAssetsFailed = p.assetsFailed;
+          item.downloadedBytes = p.bytesDownloaded;
+          item.speedBps = p.speedBps;
+          item.activeConnections = p.assetsDone < p.assetsTotal
+              ? OfflineBundleRunner.defaultConcurrency
+              : 0;
+          notifyListeners();
+        },
+      );
+      _bundleTokens.remove(item.uiId);
+      item.speedBps = 0;
+      item.activeConnections = 0;
+      item.bundleAssetsDone = res.assetsDone;
+      item.bundleAssetsTotal = res.assetsTotal;
+      item.bundleAssetsFailed = res.assetsFailed;
+      item.downloadedBytes = res.totalBytes;
+
+      if (res.cancelled) {
+        return;
+      }
+      if (res.paused) {
+        item.status = DownloadItemStatus.paused;
+        notifyListeners();
+        _saveState();
+        return;
+      }
+      if (res.completed) {
+        item.status = DownloadItemStatus.completed;
+        item.finalPath = res.indexPath;
+        item.totalBytes = res.totalBytes;
+        item.error = res.assetsFailed > 0
+            ? 'Saved ${res.assetsDone}/${res.assetsTotal} resources (${res.assetsFailed} failed — tap Retry to re-fetch).'
+            : null;
+        notifyListeners();
+        _saveState();
+        _promoteQueue();
+        return;
+      }
+      item.status = DownloadItemStatus.failed;
+      item.error = res.error ?? 'Offline bundle failed.';
+      notifyListeners();
+      _saveState();
+    } catch (e) {
+      _bundleTokens.remove(item.uiId);
+      item.status = DownloadItemStatus.failed;
+      item.speedBps = 0;
+      item.activeConnections = 0;
+      item.error = e.toString();
+      notifyListeners();
+      _saveState();
+    }
+  }
+
   /// Unified task lifecycle dispatcher used by both `addDownload` and `resumeOrRetry`.
   void _dispatchTask(DownloadItem item, {bool explicitFilename = true}) {
+    if (item.taskKind == TaskKind.bundle) {
+      unawaited(_startOfflineBundle(item));
+      return;
+    }
     final isDesktop = Platform.isWindows;
     final lowerUrl = item.url.toLowerCase();
     final isTorrent = item.taskKind == TaskKind.torrent ||
@@ -2202,6 +2345,7 @@ class DownloadController extends ChangeNotifier {
 
   void pauseOrCancel(DownloadItem item) {
     _dartCancelFlags[item.uiId] = true;
+    _bundleTokens.remove(item.uiId)?.pause();
     _ytDlpProcs.remove(item.uiId)?.kill();
     if (item.engineId != null) {
       _ffi.cancelDownload(item.engineId!);
@@ -2271,6 +2415,10 @@ class DownloadController extends ChangeNotifier {
   }
 
   void removeItem(DownloadItem item) {
+    _bundleTokens.remove(item.uiId)?.cancel();
+    if (item.taskKind == TaskKind.bundle && item.bundleDir != null) {
+      unawaited(OfflineBundleRunner.deleteOwnedBundle(item.bundleDir!));
+    }
     _ytDlpProcs.remove(item.uiId)?.kill();
     if (item.status == DownloadItemStatus.running && item.engineId != null) {
       _ffi.cancelDownload(item.engineId!);

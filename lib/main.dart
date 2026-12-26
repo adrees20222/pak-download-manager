@@ -957,6 +957,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final path =
         item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
     if (await File(path).exists()) {
+      if (item.taskKind == TaskKind.bundle) {
+        setState(() {
+          _browserUrl = Uri.file(path).toString();
+          _mobileTabIndex = 1;
+        });
+        return;
+      }
       await OpenFilex.open(path);
     } else if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2104,14 +2111,18 @@ class _DownloadCard extends StatelessWidget {
                 Expanded(
                   child: Text(
                     proMode
-                        ? (item.status == DownloadItemStatus.running
-                            ? '$doneText / $totalText  •  ${DownloadItem.formatBytes(item.speedBps)}/s  •  ETA ${item.etaText}  •  ${item.activeConnections} conns'
-                            : item.error != null
-                                ? item.error!
-                                : '$doneText / $totalText  •  ${item.category.label}')
+                        ? (item.taskKind == TaskKind.bundle
+                            ? '${item.bundleAssetsDone} / ${item.bundleAssetsTotal} resources  •  $doneText${item.status == DownloadItemStatus.running ? '  •  ${DownloadItem.formatBytes(item.speedBps)}/s' : ''}'
+                            : (item.status == DownloadItemStatus.running
+                                ? '$doneText / $totalText  •  ${DownloadItem.formatBytes(item.speedBps)}/s  •  ETA ${item.etaText}  •  ${item.activeConnections} conns'
+                                : item.error != null
+                                    ? item.error!
+                                    : '$doneText / $totalText  •  ${item.category.label}'))
                         : (item.error != null
                             ? item.error!
-                            : '$doneText / $totalText${progress != null ? ' (${(progress * 100).toStringAsFixed(0)}%)' : ''}'),
+                            : (item.taskKind == TaskKind.bundle
+                                ? '${item.bundleAssetsDone}/${item.bundleAssetsTotal} resources • $doneText'
+                                : '$doneText / $totalText${progress != null ? ' (${(progress * 100).toStringAsFixed(0)}%)' : ''}')),
                     style: Theme.of(context).textTheme.bodySmall,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -2377,7 +2388,9 @@ class _DesktopDownloadTable extends StatelessWidget {
                             SizedBox(
                               width: 110,
                               child: Text(
-                                '${DownloadItem.formatBytes(item.downloadedBytes)} / $totalStr',
+                                item.taskKind == TaskKind.bundle
+                                    ? '${item.bundleAssetsDone}/${item.bundleAssetsTotal} (${DownloadItem.formatBytes(item.downloadedBytes)})'
+                                    : '${DownloadItem.formatBytes(item.downloadedBytes)} / $totalStr',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(fontSize: 12),

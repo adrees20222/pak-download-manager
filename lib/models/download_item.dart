@@ -11,6 +11,7 @@ enum TaskKind {
   media,
   torrent,
   saf,
+  bundle,
 }
 
 enum DownloadCategory {
@@ -112,6 +113,10 @@ class DownloadItem {
   double seedRatioLimit;
   String? interruptionReason;
   String? integrityStatus; // 'verified', 'unverified', 'quarantined'
+  String? bundleDir;
+  int bundleAssetsDone;
+  int bundleAssetsTotal;
+  int bundleAssetsFailed;
   List<SegmentInfo> segments;
   final DateTime createdAt;
 
@@ -149,12 +154,19 @@ class DownloadItem {
     this.seedRatioLimit = 0.0,
     this.interruptionReason,
     this.integrityStatus,
+    this.bundleDir,
+    this.bundleAssetsDone = 0,
+    this.bundleAssetsTotal = 0,
+    this.bundleAssetsFailed = 0,
     this.segments = const [],
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
   double? get progress {
     if (status == DownloadItemStatus.completed) return 1.0;
+    if (taskKind == TaskKind.bundle && bundleAssetsTotal > 0) {
+      return (bundleAssetsDone / bundleAssetsTotal).clamp(0.0, 1.0);
+    }
     if (totalBytes == null || totalBytes! <= 0) return null;
     return (downloadedBytes / totalBytes!).clamp(0.0, 1.0);
   }
@@ -214,6 +226,10 @@ class DownloadItem {
         'seedRatioLimit': seedRatioLimit,
         'interruptionReason': interruptionReason,
         'integrityStatus': integrityStatus,
+        'bundleDir': bundleDir,
+        'bundleAssetsDone': bundleAssetsDone,
+        'bundleAssetsTotal': bundleAssetsTotal,
+        'bundleAssetsFailed': bundleAssetsFailed,
         'segments': segments.map((s) => s.toJson()).toList(),
         'createdAt': createdAt.toIso8601String(),
       };
@@ -270,6 +286,10 @@ class DownloadItem {
       seedRatioLimit: (json['seedRatioLimit'] as num?)?.toDouble() ?? 0.0,
       interruptionReason: json['interruptionReason']?.toString(),
       integrityStatus: json['integrityStatus']?.toString(),
+      bundleDir: json['bundleDir']?.toString(),
+      bundleAssetsDone: (json['bundleAssetsDone'] as num?)?.toInt() ?? 0,
+      bundleAssetsTotal: (json['bundleAssetsTotal'] as num?)?.toInt() ?? 0,
+      bundleAssetsFailed: (json['bundleAssetsFailed'] as num?)?.toInt() ?? 0,
       segments: (json['segments'] is List)
           ? (json['segments'] as List)
               .whereType<Map<String, dynamic>>()

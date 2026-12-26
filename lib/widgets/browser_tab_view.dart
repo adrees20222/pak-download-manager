@@ -3,10 +3,13 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:pak_download_manager/services/bookmarks_service.dart';
 import 'package:pak_download_manager/services/browser_sniffer_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
+import 'package:pak_download_manager/widgets/bookmarks_manager_dialog.dart';
+import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 
@@ -14,6 +17,7 @@ class _BrowserTabState {
   final int id;
   String url; // empty = Browser Home / Speed-Dial Page
   String title;
+  bool isOfflineBundle;
   InAppWebViewController? webCtrl;
   final List<SniffedMedia> detected = [];
   bool loading = false;
@@ -23,6 +27,7 @@ class _BrowserTabState {
     required this.id,
     this.url = '',
     this.title = 'Home',
+    this.isOfflineBundle = false,
   });
 }
 
@@ -107,23 +112,19 @@ class _BrowserTabViewState extends State<BrowserTabView> {
     );
     return confirmed == true;
   }
-  final List<(String, String)> _bookmarks = [
-    ('YouTube', 'https://m.youtube.com'),
-    ('Instagram', 'https://www.instagram.com'),
-    ('TikTok', 'https://www.tiktok.com'),
-    ('Facebook', 'https://m.facebook.com'),
-    ('X', 'https://x.com'),
-    ('Archive.org', 'https://archive.org'),
-  ];
+  final BookmarksService _bookmarksService = BookmarksService.shared;
 
   @override
   void initState() {
     super.initState();
+    _bookmarksService.init();
     final startUrl = (widget.initialUrl ?? '').trim();
+    final isOffline = startUrl.toLowerCase().startsWith('file://');
     _tabs.add(_BrowserTabState(
       id: _nextTabId++,
       url: startUrl,
-      title: startUrl.isEmpty ? 'Browser Home' : 'Loading...',
+      title: startUrl.isEmpty ? 'PakDM Browser' : (isOffline ? 'Offline Study Bundle' : 'Loading...'),
+      isOfflineBundle: isOffline,
     ));
     _urlCtrl.text = startUrl;
     if (!kIsWeb &&
@@ -155,11 +156,15 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   _BrowserTabState get _activeTab => _tabs[_activeIndex];
 
   void _openInNewTab([String url = '']) {
+    final isOffline = url.trim().toLowerCase().startsWith('file://');
     setState(() {
       _tabs.add(_BrowserTabState(
         id: _nextTabId++,
         url: url,
-        title: url.isEmpty ? 'Browser Home' : 'Loading...',
+        title: url.isEmpty
+            ? 'PakDM Browser'
+            : (isOffline ? 'Offline Study Bundle' : 'Loading...'),
+        isOfflineBundle: isOffline,
       ));
       _activeIndex = _tabs.length - 1;
       _urlCtrl.text = url;
@@ -167,10 +172,15 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   }
 
   void _closeTab(int index) {
+    final victim = _tabs[index];
+    victim.webCtrl?.stopLoading().catchError((_) {});
+    victim.webCtrl = null;
+    victim.detected.clear();
     if (_tabs.length <= 1) {
       setState(() {
         _tabs[0].url = '';
-        _tabs[0].title = 'Browser Home';
+        _tabs[0].title = 'PakDM Browser';
+        _tabs[0].isOfflineBundle = false;
         _tabs[0].detected.clear();
         _urlCtrl.text = '';
       });
@@ -311,30 +321,73 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   Future<void> _saveOfflineBundle() async {
     final tab = _activeTab;
     final ctrl = tab.webCtrl;
-    if (ctrl == null || tab.url.isEmpty) return;
+    if (ctrl == null || tab.url.isEmpty || tab.isOfflineBundle) return;
     final html = (await ctrl.getHtml()) ?? '';
-    final imgs = await ctrl.evaluateJavascript(
-      source:
-          "Array.from(document.querySelectorAll('img[src],video[src],source[src]')).map(e => e.getAttribute('src')).filter(Boolean);",
+    final collected = await ctrl.evaluateJavascript(
+      source: r'''
+(() => {
+  const out = new Set();
+  document.querySelectorAll('img[src],video[src],audio[src],source[src]').forEach(e => {
+    const v = e.getAttribute('src');
+    if (v) out.add(v);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][href],link[rel*="icon"][href]').forEach(e => {
+    const v = e.getAttribute('href');
+    if (v) out.add(v);
+  });
+  return Array.from(out);
+})();
+''',
     );
     final assetUrls =
-        (imgs is List) ? imgs.whereType<String>().toList() : <String>[];
+        (collected is List) ? collected.whereType<String>().toList() : <String>[];
     final cookies = await _readCookiesForUrl(tab.url);
-    final res = await BrowserSnifferService.saveOfflineStudyBundle(
+    final uiId = await widget.controller.addOfflineBundle(
       pageUrl: tab.url,
       pageTitle: tab.title,
       htmlContent: html,
       assetUrls: assetUrls,
-      saveRootDir: widget.controller.defaultSaveDir,
       cookies: cookies,
     );
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Saved Offline Bundle (${res['assetsSaved']} assets) to ${res['dir']}',
+    if (uiId > 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Offline Study Bundle added to Downloads — Pause, Resume, or Stop anytime.'),
+          duration: Duration(seconds: 3),
         ),
-      ),
+      );
+      DownloadProgressDialog.show(
+        context,
+        controller: widget.controller,
+        uiId: uiId,
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not start Offline Study Bundle.')),
+      );
+    }
+  }
+
+  Future<void> _toggleCurrentBookmark() async {
+    final tab = _activeTab;
+    if (tab.url.isEmpty || tab.isOfflineBundle) return;
+    final existing = _bookmarksService.findByUrl(tab.url);
+    if (existing != null) {
+      await _bookmarksService.remove(existing.id);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Removed bookmark: ${existing.title}')),
+      );
+      return;
+    }
+    final bm = await _bookmarksService.addOrUpdate(
+      url: tab.url,
+      title: tab.title.isNotEmpty ? tab.title : tab.url,
+    );
+    if (!mounted || bm == null) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Bookmarked: ${bm.title}')),
     );
   }
 
@@ -376,56 +429,87 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   }
 
   Widget _buildBrowserHome() {
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        const SizedBox(height: 12),
-        const Icon(Icons.public_rounded, size: 52, color: Color(0xFF0E7C5B)),
-        const SizedBox(height: 10),
-        const Text(
-          'PakDM Browser',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          'Browse safely with ad-blocking, multi-tabs & automatic video detection.',
-          textAlign: TextAlign.center,
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-        const SizedBox(height: 18),
-        TextField(
-          textInputAction: TextInputAction.search,
-          onSubmitted: _navigateActive,
-          decoration: InputDecoration(
-            hintText: 'Search Google or enter website URL...',
-            prefixIcon: const Icon(Icons.search),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(28),
+    return ListenableBuilder(
+      listenable: _bookmarksService,
+      builder: (context, _) {
+        final bms = _bookmarksService.bookmarks;
+        return ListView(
+          padding: const EdgeInsets.all(20),
+          children: [
+            const SizedBox(height: 12),
+            const Icon(Icons.public_rounded, size: 52, color: Color(0xFF0E7C5B)),
+            const SizedBox(height: 10),
+            const Text(
+              'PakDM Browser',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
             ),
-          ),
-        ),
-        const SizedBox(height: 22),
-        const Text(
-          'Quick Sites & Bookmarks',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-        ),
-        const SizedBox(height: 10),
-        Wrap(
-          alignment: WrapAlignment.center,
-          runAlignment: WrapAlignment.center,
-          spacing: 10,
-          runSpacing: 10,
-          children: _bookmarks.map((b) {
-            return ActionChip(
-              avatar: const Icon(Icons.language, size: 16),
-              label: Text(b.$1),
-              onPressed: () => _navigateActive(b.$2),
-            );
-          }).toList(),
-        ),
-      ],
+            const SizedBox(height: 4),
+            Text(
+              Platform.isWindows
+                  ? 'Chromium-based WebView2 • Aggressive Shield, Bookmarks & Smart Media Capture'
+                  : 'Android WebView • Aggressive Shield, Bookmarks & Smart Media Capture',
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 18),
+            TextField(
+              textInputAction: TextInputAction.search,
+              onSubmitted: _navigateActive,
+              decoration: InputDecoration(
+                hintText: 'Search Google or enter website URL...',
+                prefixIcon: const Icon(Icons.search),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(28),
+                ),
+              ),
+            ),
+            const SizedBox(height: 22),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Text(
+                  'Bookmarks & Quick Access',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                ),
+                const SizedBox(width: 8),
+                TextButton.icon(
+                  onPressed: () => BookmarksManagerDialog.show(
+                    context,
+                    service: _bookmarksService,
+                    defaultExportDir: widget.controller.defaultSaveDir,
+                    onOpenUrl: _navigateActive,
+                  ),
+                  icon: const Icon(Icons.bookmarks_outlined, size: 16),
+                  label: const Text('Manage'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              alignment: WrapAlignment.center,
+              runAlignment: WrapAlignment.center,
+              spacing: 10,
+              runSpacing: 10,
+              children: bms.map((b) {
+                return GestureDetector(
+                  onLongPress: () => BookmarksManagerDialog.show(
+                    context,
+                    service: _bookmarksService,
+                    defaultExportDir: widget.controller.defaultSaveDir,
+                    onOpenUrl: _navigateActive,
+                  ),
+                  child: ActionChip(
+                    avatar: const Icon(Icons.star_rounded, size: 16),
+                    label: Text(b.title),
+                    onPressed: () => _navigateActive(b.url),
+                  ),
+                );
+              }).toList(),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -567,6 +651,32 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                   onSubmitted: _navigateActive,
                 ),
               ),
+              if (tab.url.isNotEmpty && !tab.isOfflineBundle)
+                ListenableBuilder(
+                  listenable: _bookmarksService,
+                  builder: (context, _) {
+                    final saved = _bookmarksService.isBookmarked(tab.url);
+                    return IconButton(
+                      tooltip: saved ? 'Remove Bookmark' : 'Bookmark This Page',
+                      icon: Icon(
+                        saved ? Icons.star_rounded : Icons.star_border_rounded,
+                        size: 20,
+                        color: saved ? Colors.amber.shade700 : null,
+                      ),
+                      onPressed: _toggleCurrentBookmark,
+                    );
+                  },
+                ),
+              IconButton(
+                tooltip: 'Bookmarks Manager',
+                icon: const Icon(Icons.bookmarks_outlined, size: 20),
+                onPressed: () => BookmarksManagerDialog.show(
+                  context,
+                  service: _bookmarksService,
+                  defaultExportDir: widget.controller.defaultSaveDir,
+                  onOpenUrl: _navigateActive,
+                ),
+              ),
               PopupMenuButton<String>(
                 tooltip:
                     'Shield: ${_shieldMode.label} ($_blockedAdsCount blocked)',
@@ -657,6 +767,36 @@ class _BrowserTabViewState extends State<BrowserTabView> {
             ],
           ),
         ),
+        ListenableBuilder(
+          listenable: _bookmarksService,
+          builder: (context, _) {
+            if (!_bookmarksService.showBookmarksBar ||
+                _bookmarksService.bookmarks.isEmpty) {
+              return const SizedBox.shrink();
+            }
+            return SizedBox(
+              height: 34,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                children: [
+                  ..._bookmarksService.bookmarks.take(12).map((bm) => Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: ActionChip(
+                          visualDensity: VisualDensity.compact,
+                          avatar: const Icon(Icons.star_rounded, size: 14),
+                          label: Text(
+                            bm.title,
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                          onPressed: () => _navigateActive(bm.url),
+                        ),
+                      )),
+                ],
+              ),
+            );
+          },
+        ),
         if (tab.loading)
           LinearProgressIndicator(value: tab.progress > 0 ? tab.progress : null),
         Expanded(
@@ -672,12 +812,12 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                   InAppWebView(
                     initialUrlRequest: URLRequest(url: WebUri(t.url)),
                     initialSettings: InAppWebViewSettings(
-                      javaScriptEnabled: true,
+                      javaScriptEnabled: !t.isOfflineBundle,
                       mediaPlaybackRequiresUserGesture: false,
                       useOnDownloadStart: true,
                       useShouldInterceptRequest: true,
                       useShouldOverrideUrlLoading: true,
-                      supportMultipleWindows: true,
+                      supportMultipleWindows: !t.isOfflineBundle,
                       javaScriptCanOpenWindowsAutomatically: false,
                     ),
                     onWebViewCreated: (ctrl) {
