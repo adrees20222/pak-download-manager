@@ -848,20 +848,19 @@ async fn fetch_segment_once(
             return Err(PakError::Cancelled);
         }
 
-        let current_end = {
-            let p = ctx.planner.lock().await;
-            p.segments[idx].end
-        };
-
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(e) => {
-                if current_end != u64::MAX && cursor >= current_end {
+                let latest_end = {
+                    let p = ctx.planner.lock().await;
+                    p.segments[idx].end
+                };
+                if latest_end != u64::MAX && cursor >= latest_end {
                     reached_clean_eof = false;
                     break;
                 }
                 if let Some(len) = expected_len {
-                    if current_end != u64::MAX && cursor.saturating_sub(start_pos) >= len {
+                    if latest_end != u64::MAX && cursor.saturating_sub(start_pos) >= len {
                         reached_clean_eof = false;
                         break;
                     }
@@ -874,17 +873,26 @@ async fn fetch_segment_once(
             }
         };
 
-        let allowed = if current_end == u64::MAX {
+        // Re-read segment end AFTER awaiting network chunk so dynamic splits
+        // by sibling workers are respected immediately without overshooting.
+        let pre_end = {
+            let p = ctx.planner.lock().await;
+            p.segments[idx].end
+        };
+        if pre_end != u64::MAX && cursor >= pre_end {
+            reached_clean_eof = false;
+            break;
+        }
+        let pre_allowed = if pre_end == u64::MAX {
             chunk.len()
         } else {
-            let rem = current_end.saturating_sub(cursor) as usize;
-            chunk.len().min(rem)
+            chunk.len().min(pre_end.saturating_sub(cursor) as usize)
         };
 
-        if allowed > 0 {
+        if pre_allowed > 0 {
             if let Some(ref global) = ctx.cfg.global_limiter {
                 if !global
-                    .throttle_cancellable(allowed as u64, &ctx.cancel, &ctx.done_notify)
+                    .throttle_cancellable(pre_allowed as u64, &ctx.cancel, &ctx.done_notify)
                     .await
                 {
                     if let Some(ref mut f) = part_file {
@@ -895,7 +903,7 @@ async fn fetch_segment_once(
             }
             if !ctx
                 .limiter
-                .throttle_cancellable(allowed as u64, &ctx.cancel, &ctx.done_notify)
+                .throttle_cancellable(pre_allowed as u64, &ctx.cancel, &ctx.done_notify)
                 .await
             {
                 if let Some(ref mut f) = part_file {
@@ -903,21 +911,33 @@ async fn fetch_segment_once(
                 }
                 return Err(PakError::Cancelled);
             }
-            if let Some(ref ext_file) = ctx.cfg.target_file {
-                write_at_external(ext_file, &chunk[..allowed], cursor)?;
-            } else if let Some(ref mut f) = part_file {
-                f.write_all(&chunk[..allowed]).await?;
+
+            // Re-check end again after throttling yields so we NEVER overshoot `end`.
+            let post_end = {
+                let p = ctx.planner.lock().await;
+                p.segments[idx].end
+            };
+            let allowed = if post_end == u64::MAX {
+                pre_allowed
+            } else {
+                pre_allowed.min(post_end.saturating_sub(cursor) as usize)
+            };
+            if allowed > 0 {
+                if let Some(ref ext_file) = ctx.cfg.target_file {
+                    write_at_external(ext_file, &chunk[..allowed], cursor)?;
+                } else if let Some(ref mut f) = part_file {
+                    f.write_all(&chunk[..allowed]).await?;
+                }
+                cursor += allowed as u64;
+
+                let mut p = ctx.planner.lock().await;
+                p.segments[idx].pos = cursor;
+                p.segments[idx].last_progress_ms = ctx.now_ms();
             }
-            cursor += allowed as u64;
-
-            let mut p = ctx.planner.lock().await;
-            p.segments[idx].pos = cursor;
-            p.segments[idx].last_progress_ms = ctx.now_ms();
-        }
-
-        if current_end != u64::MAX && cursor >= current_end {
-            reached_clean_eof = false;
-            break;
+            if post_end != u64::MAX && cursor >= post_end {
+                reached_clean_eof = false;
+                break;
+            }
         }
     }
 
