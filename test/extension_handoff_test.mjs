@@ -216,6 +216,124 @@ async function runTests() {
     console.log("[PASS] Full browser restart recovery via chrome.storage.local + startup reconciler");
   }
 
+  {
+    const seen = [];
+    const env = createEnv({
+      downloads: {14:{id:14,state:'in_progress',paused:true}},
+      initialStorage:{pakdmPendingCaptures:{
+        pending14:{downloadId:14,state:'HANDING_OFF',requestId:'same14',createdAt:Date.now()-91000}
+      }},
+      nativeHandler:(_h,req)=>{
+        seen.push(req);
+        return {ok:true,protocolVersion:3,status:'EXPIRED'};
+      }
+    });
+    await new Promise(resolve=>setTimeout(resolve,80));
+    assert.ok(seen.some(r=>r.action==='cancelCapture' && r.payload.requestKey==='same14'));
+    assert.deepEqual(env.calls.resumed,[14]);
+    console.log('[PASS] expired pre-RPC handoff reconciles after restart');
+  }
+  {
+    const downloads = Object.fromEntries(Array.from({length:20},(_,i)=>[i+20,
+      {id:i+20,state:'in_progress',url:'https://example.com/test.zip',filename:'test.zip'}]));
+    const keys = new Set();
+    const env=createEnv({downloads,nativeHandler:(_h,req)=>{
+      if(req.action==='enqueueDownload'){
+        keys.add(req.requestId);
+        return {ok:true,protocolVersion:3,status:'TASK_ACCEPTED',taskId:'128'};
+      }
+      return {ok:true,protocolVersion:3,status:'APP_RUNNING'};
+    }});
+    await Promise.all(Object.values(downloads).map(d=>env.listeners.onCreated[0](d)));
+    assert.equal(keys.size,20);
+    assert.equal(env.calls.cancelled.length,20);
+    assert.deepEqual(env.storageData.pakdmPendingCaptures,{});
+    console.log('[PASS] 20 simultaneous handoffs');
+  }
+
+  // 7. Missing/invalidated browser download (cur == null) cleans up storage & sends cancelCapture (no leak)
+  {
+    const seen = [];
+    const env = createEnv({
+      downloads: {}, // downloadId 99 no longer exists in browser history
+      initialStorage: {
+        pakdmPendingCaptures: {
+          cap_missing_99: { downloadId: 99, requestId: "req99", createdAt: Date.now() - 4000, state: "PENDING_CAPTURE" },
+        },
+      },
+      nativeHandler: (_h, req) => {
+        seen.push(req);
+        return { ok: true, protocolVersion: 3, status: "EXPIRED" };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(seen.some((r) => r.action === "cancelCapture" && r.payload.requestKey === "req99"));
+    assert.deepEqual(env.storageData.pakdmPendingCaptures, {}, "Orphaned capture must be pruned");
+    console.log("[PASS] Missing browser download cleans up storage without leaking");
+  }
+
+  // 8. User-paused download on onCreated is never intercepted or resumed
+  {
+    let nativeCalled = false;
+    const env = createEnv({
+      downloads: { 55: { id: 55, state: "in_progress", paused: true, url: "https://example.com/p.zip", filename: "p.zip" } },
+      nativeHandler: () => {
+        nativeCalled = true;
+        return { ok: true, protocolVersion: 3, status: "TASK_ACCEPTED", taskId: "55" };
+      },
+    });
+    await env.listeners.onCreated[0](env.downloads[55]);
+    assert.equal(nativeCalled, false);
+    assert.deepEqual(env.calls.resumed, []);
+    assert.deepEqual(env.calls.cancelled, []);
+    console.log("[PASS] User-paused download stays untouched");
+  }
+
+  // 9. Cancel-vs-commit race at >90s: if Desktop already COMMITTED, cancelCapture returns COMMITTED -> cancel browser download (no duplicate)
+  {
+    const env = createEnv({
+      downloads: { 77: { id: 77, state: "in_progress", paused: true } },
+      initialStorage: {
+        pakdmPendingCaptures: {
+          cap_race_77: { downloadId: 77, requestId: "req77", createdAt: Date.now() - 92000, state: "PENDING_CAPTURE" },
+        },
+      },
+      nativeHandler: (_h, req) => {
+        if (req.action === "cancelCapture") {
+          return { ok: true, protocolVersion: 3, status: "COMMITTED", captureId: "cap_race_77", taskId: "707" };
+        }
+        return { ok: true, protocolVersion: 3, status: "APP_RUNNING" };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(env.calls.cancelled, [77], "Committed task wins race -> browser download cancelled");
+    assert.deepEqual(env.calls.resumed, [], "Must NOT resume browser download if Desktop committed");
+    assert.deepEqual(env.storageData.pakdmPendingCaptures, {});
+    console.log("[PASS] Cancel-vs-commit race at >90s prevents duplicate download");
+  }
+
+  // 10. 89s pending capture stays waiting (not resumed prematurely)
+  {
+    const env = createEnv({
+      downloads: { 88: { id: 88, state: "in_progress", paused: true } },
+      initialStorage: {
+        pakdmPendingCaptures: {
+          cap_89s: { downloadId: 88, requestId: "req88", createdAt: Date.now() - 88000, state: "PENDING_CAPTURE" },
+        },
+      },
+      nativeHandler: (_h, req) => {
+        if (req.action === "getCaptureStatus") {
+          return { ok: true, protocolVersion: 3, status: "PENDING_CAPTURE", captureId: "cap_89s" };
+        }
+        return { ok: true, protocolVersion: 3, status: "APP_RUNNING" };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(env.calls.resumed, [], "Must stay pending before 90s expiry");
+    assert.ok("cap_89s" in env.storageData.pakdmPendingCaptures);
+    console.log("[PASS] Pre-90s pending capture stays intact until deadline");
+  }
+
   console.log("ALL EXTENSION HANDOFF & RESTART RECOVERY TESTS PASSED!");
 }
 

@@ -325,6 +325,18 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
       final respBody = await utf8.decoder.bind(resp).join();
       client.close(force: true);
 
+      if (resp.statusCode == HttpStatus.conflict ||
+          respBody.contains('CAPTURE_EXPIRED')) {
+        if (mounted) {
+          setState(() {
+            _error =
+                'Capture timed out — your browser has already resumed the download.';
+            _submitting = false;
+          });
+        }
+        return;
+      }
+
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         throw HttpException(
           'Main window rejected capture (HTTP ${resp.statusCode}): $respBody',

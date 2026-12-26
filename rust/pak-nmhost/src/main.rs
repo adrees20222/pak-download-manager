@@ -32,6 +32,7 @@ const ALLOWED_ACTIONS: &[&str] = &[
     "startApp",
     "enqueueDownload",
     "getCaptureStatus",
+    "cancelCapture",
     "openMain",
     "getConfig",
 ];
@@ -253,7 +254,7 @@ fn validate_request(raw: &[u8]) -> Result<RpcRequest, RpcResponse> {
                 ));
             }
         }
-    } else if req.action == "getCaptureStatus" {
+    } else if matches!(req.action.as_str(), "getCaptureStatus" | "cancelCapture") {
         let cid = req
             .payload
             .as_object()

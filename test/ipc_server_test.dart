@@ -236,6 +236,86 @@ void main() {
         await capServer.stop();
       }
     });
+
+    test('maps CAPTURE_EXPIRED to HTTP 409, routes cancelCapture, and coalesces concurrent in-flight enqueueDownload', () async {
+      var slowRpcCalls = 0;
+      final srv = LocalIpcServer(
+        onCapture: (payload) async {
+          if (payload['expired'] == true) {
+            return {'ok': false, 'error': 'CAPTURE_EXPIRED'};
+          }
+          return {'ok': true, 'taskId': '99'};
+        },
+        onRpc: (rpc) async {
+          final action = rpc['action']?.toString() ?? '';
+          if (action == 'cancelCapture') {
+            return {'ok': true, 'protocolVersion': 3, 'status': 'EXPIRED'};
+          }
+          if (action == 'enqueueDownload') {
+            slowRpcCalls++;
+            await Future<void>.delayed(const Duration(milliseconds: 60));
+            return {
+              'ok': true,
+              'protocolVersion': 3,
+              'status': 'TASK_ACCEPTED',
+              'taskId': '501',
+            };
+          }
+          return {'ok': false, 'protocolVersion': 3, 'status': 'ERROR'};
+        },
+      );
+      await srv.start(listenPort: 0, overrideToken: 'c' * 64);
+      try {
+        Future<({int status, String body})> postPath(String path, Object body) async {
+          final c = HttpClient();
+          try {
+            final req = await c.postUrl(
+              Uri.parse('http://127.0.0.1:${srv.boundPort}$path'),
+            );
+            req.headers.contentType = ContentType.json;
+            req.headers.set('x-pak-token', srv.token);
+            req.write(jsonEncode(body));
+            final r = await req.close();
+            final t = await utf8.decoder.bind(r).join();
+            return (status: r.statusCode, body: t);
+          } finally {
+            c.close(force: true);
+          }
+        }
+
+        // 1. Expired capture confirmation returns 409 Conflict
+        final expResp = await postPath('/capture', {'confirmed': true, 'expired': true});
+        expect(expResp.status, HttpStatus.conflict);
+        expect((jsonDecode(expResp.body) as Map)['error'], 'CAPTURE_EXPIRED');
+
+        // 2. cancelCapture RPC routes cleanly
+        final cancelResp = await postPath('/v3/rpc', {
+          'protocolVersion': 3,
+          'requestId': 'cc-1',
+          'action': 'cancelCapture',
+          'payload': {'captureId': 'cap_exp', 'reason': 'EXTENSION_TIMEOUT'},
+        });
+        expect(cancelResp.status, HttpStatus.ok);
+        expect((jsonDecode(cancelResp.body) as Map)['status'], 'EXPIRED');
+
+        // 3. Two simultaneous identical enqueueDownload RPCs coalesce into 1 onRpc call
+        final reqBody = {
+          'protocolVersion': 3,
+          'requestId': 'coalesce-1',
+          'action': 'enqueueDownload',
+          'payload': {'url': 'https://example.com/race.zip', 'source': 'auto_capture'},
+        };
+        final results = await Future.wait([
+          postPath('/v3/rpc', reqBody),
+          postPath('/v3/rpc', reqBody),
+        ]);
+        expect(slowRpcCalls, 1);
+        expect((jsonDecode(results[0].body) as Map)['taskId'], '501');
+        expect((jsonDecode(results[1].body) as Map)['taskId'], '501');
+      } finally {
+        await srv.stop();
+      }
+    });
   });
 
   test('NativeHostService validates Chromium 32-char a-p Extension IDs strictly', () {

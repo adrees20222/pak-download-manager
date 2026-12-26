@@ -1,3 +1,4 @@
+import 'package:pak_download_manager/services/app_profile.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -28,7 +29,6 @@ import 'package:pak_download_manager/widgets/import_export_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
 import 'package:pak_download_manager/widgets/popup_window_app.dart';
-import 'package:pak_download_manager/widgets/remote_zip_dialog.dart';
 import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 import 'package:pak_download_manager/widgets/settings_dialog.dart';
 import 'package:pak_download_manager/widgets/tool_window_app.dart';
@@ -91,7 +91,7 @@ class PakDownloadManagerApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Pak Download Manager',
+      title: 'Pak Download Manager${AppProfile.debugLabel}',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorSchemeSeed: const Color(0xFF0E7C5B),
@@ -231,13 +231,47 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   final Map<String, Map<String, dynamic>> _pendingCaptures = {};
 
+  void _closePendingPopup(Map<String, dynamic>? entry) {
+    final proc = entry?.remove('proc');
+    if (proc is Process) {
+      try {
+        proc.kill();
+      } catch (_) {}
+    }
+  }
+
+  bool _beginConfirmation(String? id) {
+    if (id == null || id.isEmpty) return true;
+    final entry = _pendingCaptures[id];
+    if (entry == null || entry['status'] != 'PENDING_CAPTURE') return false;
+    if (DateTime.now().millisecondsSinceEpoch >= (entry['expiresAt'] as int)) {
+      entry['status'] = 'EXPIRED';
+      _closePendingPopup(entry);
+      return false;
+    }
+    entry['status'] = 'COMMITTING';
+    return true;
+  }
+
   void _prunePendingCaptures() {
     final now = DateTime.now().millisecondsSinceEpoch;
+    for (final entry in _pendingCaptures.values) {
+      if (entry['status'] == 'PENDING_CAPTURE' &&
+          now >= ((entry['expiresAt'] as int?) ?? 0)) {
+        entry['status'] = 'EXPIRED';
+        _closePendingPopup(entry);
+      }
+    }
     _pendingCaptures.removeWhere(
-      (_, v) => (now - ((v['createdAt'] as int?) ?? 0)) > 5 * 60 * 1000,
+      (_, v) {
+        final expired = (now - ((v['createdAt'] as int?) ?? 0)) > 5 * 60 * 1000;
+        if (expired) _closePendingPopup(v);
+        return expired;
+      },
     );
     while (_pendingCaptures.length > 128) {
-      _pendingCaptures.remove(_pendingCaptures.keys.first);
+      final oldestKey = _pendingCaptures.keys.first;
+      _closePendingPopup(_pendingCaptures.remove(oldestKey));
     }
   }
 
@@ -277,6 +311,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           'status': status,
           'taskId': ?taskId,
           'captureId': ?captureId,
+          if (captureId != null && _pendingCaptures.containsKey(captureId))
+            'expiresAt': _pendingCaptures[captureId]?['expiresAt'],
           'message': ?message,
           'config': ?config,
         };
@@ -317,16 +353,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
         return okResp('APP_RUNNING', message: 'PakDM window focused');
 
+      case 'cancelCapture':
       case 'getCaptureStatus':
         _prunePendingCaptures();
         final cid = (payload['captureId'] ?? '').toString().trim();
-        final rec = _pendingCaptures[cid];
+        final requestKey = payload['requestKey']?.toString() ?? cid;
+        final committed = _controller.acceptedTask(requestKey);
+        if (committed != null) return okResp('COMMITTED', captureId:cid, taskId:'$committed');
+        final rec = _pendingCaptures[cid] ?? _pendingCaptures.values
+            .where((e) => e['requestId'] == requestKey).firstOrNull;
         if (rec == null) {
           return okResp(
             'UNKNOWN_CAPTURE',
             captureId: cid,
             message: 'Capture session unknown or expired.',
           );
+        }
+        if (rec['status'] == 'PENDING_CAPTURE' &&
+            (action == 'cancelCapture' || DateTime.now().millisecondsSinceEpoch >= (rec['expiresAt'] as int))) {
+          rec['status'] = 'EXPIRED';
+          _closePendingPopup(rec);
         }
         final st = (rec['status'] ?? 'DISMISSED').toString();
         final tid = rec['taskId']?.toString();
@@ -340,6 +386,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         );
 
       case 'enqueueDownload':
+        final rid = rpc['requestId']?.toString() ?? '';
+        final prior = _controller.acceptedTask(rid);
+        if (prior != null) return okResp('TASK_ACCEPTED', taskId:'$prior');
+        _prunePendingCaptures();
+        if (rid.isNotEmpty) {
+          for (final kv in _pendingCaptures.entries) {
+            if (kv.value['requestId'] == rid &&
+                kv.value['status'] == 'PENDING_CAPTURE') {
+              return okResp(
+                'PENDING_CAPTURE',
+                captureId: kv.key,
+                message: 'Capture popup already open for this request.',
+              );
+            }
+          }
+        }
         final url = (payload['url'] ?? '').toString().trim();
         final lower = url.toLowerCase();
         if (!(lower.startsWith('http://') ||
@@ -364,6 +426,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         // persist the task BEFORE returning TASK_ACCEPTED with a real taskId.
         if (source == 'auto_capture' && !_controller.showCapturePopup) {
           final uiId = await _controller.addDownloadDurable(
+            captureKey: rid.isEmpty ? null : rid,
             url: url,
             filename: filename.isNotEmpty ? filename : null,
             referer: referer.isNotEmpty ? referer : null,
@@ -391,6 +454,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         final captureId =
             'cap_${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(99999)}';
         _pendingCaptures[captureId] = {
+          'requestId': rid,
+          'expiresAt': min(DateTime.now().millisecondsSinceEpoch + 90000,
+              int.tryParse('${payload['expiresAt']}') ?? DateTime.now().millisecondsSinceEpoch + 90000),
           'status': 'PENDING_CAPTURE',
           'createdAt': DateTime.now().millisecondsSinceEpoch,
         };
@@ -617,6 +683,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // Confirmed downloads coming back from the separate popup window.
     // Persist durably BEFORE returning ok & transitioning captureId -> COMMITTED.
     if (payload['confirmed'] == true) {
+      if (!_beginConfirmation(captureId)) {
+        return {'ok':false,'error':'CAPTURE_EXPIRED'};
+      }
       var windowHidden = false;
       if (Platform.isWindows) {
         try {
@@ -667,6 +736,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         url: url,
         filename: payload['filename']?.toString(),
         saveDir: customSaveDir,
+        captureKey: _pendingCaptures[captureId]?['requestId'] as String?,
         audioUrl: payload['audioUrl']?.toString(),
         sourcePageUrl: payload['sourcePageUrl']?.toString(),
         ytDlpFormat: payload['ytDlpFormat']?.toString(),
@@ -716,8 +786,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             mode: ProcessStartMode.normal,
           );
           if (captureId != null && captureId.isNotEmpty) {
+            _pendingCaptures[captureId]?['proc'] = proc;
             unawaited(proc.exitCode.then((_) {
-              if (_pendingCaptures[captureId]?['status'] == 'PENDING_CAPTURE') {
+              final rec = _pendingCaptures[captureId];
+              if (rec != null && identical(rec['proc'], proc)) {
+                rec.remove('proc');
+              }
+              if (rec?['status'] == 'PENDING_CAPTURE') {
                 _markPendingCapture(captureId, 'DISMISSED');
               }
             }));
@@ -752,7 +827,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
       return {'ok': true};
     } else {
+      if (!_beginConfirmation(captureId)) return {'ok':false,'error':'CAPTURE_EXPIRED'};
       final uiId = await _controller.addDownloadDurable(
+        captureKey: _pendingCaptures[captureId]?['requestId'] as String?,
         url: url,
         filename: payload['filename']?.toString(),
         audioUrl: payload['audioUrl']?.toString(),
@@ -1009,13 +1086,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       onOpenSniffer: () {
                         Navigator.of(context).pop();
                         MiniBrowserDialog.show(context, _controller);
-                      },
-                      onOpenRemoteZip: () {
-                        Navigator.of(context).pop();
-                        RemoteZipDialog.show(
-                          context,
-                          saveDir: _controller.defaultSaveDir,
-                        );
                       },
                       onOpenHandoff: () {
                         Navigator.of(context).pop();
@@ -1287,10 +1357,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ),
                   onOpenSniffer: () =>
                       MiniBrowserDialog.show(context, _controller),
-                  onOpenRemoteZip: () => RemoteZipDialog.show(
-                    context,
-                    saveDir: _controller.defaultSaveDir,
-                  ),
                   onOpenHandoff: () => HandoffDialog.show(context, _handoff),
                   onToggleProMode: _controller.toggleProMode,
                   onOpenSettings: () =>
@@ -1731,14 +1797,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             leading: const Icon(Icons.wifi_tethering_rounded),
                             title: const Text('Wi-Fi Handoff (Phone ↔ PC)'),
                             onTap: () => HandoffDialog.show(context, _handoff),
-                          ),
-                          ListTile(
-                            leading: const Icon(Icons.folder_zip_outlined),
-                            title: const Text('Remote ZIP Explorer'),
-                            onTap: () => RemoteZipDialog.show(
-                              context,
-                              saveDir: _controller.defaultSaveDir,
-                            ),
                           ),
                           SwitchListTile(
                             secondary: const Icon(Icons.analytics_outlined),

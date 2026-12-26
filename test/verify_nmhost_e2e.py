@@ -23,7 +23,6 @@ def resolve_nmhost() -> Path:
     exe = "pak-nmhost.exe" if platform.system() == "Windows" else "pak-nmhost"
     candidates = [
         ROOT / "rust" / "target" / "debug" / exe,
-        ROOT / "rust" / "target" / "release" / exe,
     ]
     for c in candidates:
         if c.is_file():
@@ -94,6 +93,8 @@ def main():
                     "appVersion": "1.6.2-debug",
                     "status": "APP_RUNNING",
                 }
+            elif action == "cancelCapture":
+                resp = {"ok": True, "protocolVersion": 3, "status": "EXPIRED"}
             elif action == "getCaptureStatus":
                 cid = payload.get("captureId", "")
                 resp = {
@@ -188,6 +189,8 @@ def main():
                     },
                     {"protocolVersion": 99, "requestId": "bad2", "action": "status"},
                     b"{malformed",
+                    {"protocolVersion":3, "requestId":"expire1","action":"cancelCapture",
+                     "payload":{"captureId":"cap-expired","reason":"EXTENSION_TIMEOUT"}},
                 ],
                 env_running,
             )
@@ -199,6 +202,7 @@ def main():
             assert resps[4]["errorCode"] == "UNSUPPORTED_URL", resps[4]
             assert resps[5]["errorCode"] == "PROTOCOL_MISMATCH", resps[5]
             assert resps[6]["errorCode"] == "INVALID_REQUEST", resps[6]
+            assert resps[7]["status"] == "EXPIRED", resps[7]
             print("[PASS] Running IPC: status, TASK_ACCEPTED, DUPLICATE_REQUEST, getCaptureStatus, UNSUPPORTED_URL, PROTOCOL_MISMATCH, INVALID_REQUEST")
 
             # 2. Oversized > 64 KiB rejected

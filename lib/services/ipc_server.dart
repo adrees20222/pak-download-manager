@@ -27,6 +27,7 @@ class LocalIpcServer {
   int _boundPort = 0;
   final LinkedHashMap<String, String> _recentRequestTasks =
       LinkedHashMap<String, String>();
+  final Map<String, Future<Map<String, dynamic>>> _inFlight = {};
 
   final FutureOr<Map<String, dynamic>?> Function(Map<String, dynamic> payload)
       onCapture;
@@ -228,7 +229,18 @@ class LocalIpcServer {
           return;
         }
 
-        final rpcResp = await onRpc!(decoded);
+        final coalesce = action == 'enqueueDownload' && requestId.isNotEmpty;
+        final call = coalesce
+            ? _inFlight.putIfAbsent(requestId, () => onRpc!(decoded))
+            : onRpc!(decoded);
+        late final Map<String, dynamic> rpcResp;
+        try {
+          rpcResp = await call;
+        } finally {
+          if (coalesce && identical(_inFlight[requestId],call)) {
+            _inFlight.remove(requestId);
+          }
+        }
         if (action == 'enqueueDownload' && rpcResp['ok'] == true) {
           final realTask = rpcResp['taskId']?.toString();
           final capId = rpcResp['captureId']?.toString();
@@ -280,9 +292,12 @@ class LocalIpcServer {
         if (decoded is Map<String, dynamic>) {
           final result = await onCapture(decoded);
           if (result != null && result['ok'] == false) {
+            final status = result['error'] == 'CAPTURE_EXPIRED'
+                ? HttpStatus.conflict
+                : HttpStatus.internalServerError;
             await _sendJson(
               req.response,
-              HttpStatus.internalServerError,
+              status,
               result,
             );
             return;
