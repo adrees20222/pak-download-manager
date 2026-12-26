@@ -1,13 +1,12 @@
 #define MyAppName "Pak Download Manager"
-#define MyAppVersion "1.6.2"
+#define MyAppVersion "1.6.3"
 #define MyAppPublisher "Muhammad Adrees (madreesdigipro)"
 #define MyAppURL "https://madreesdigipro.blogspot.com/"
 #define MyAppExeName "pak_download_manager.exe"
 ; Deterministic Extension ID for bundled Full Power Chromium extension (zero manual pairing):
 #define BundledFullExtId "kcjjckkgkokekimlblhlkkenahlifnpk"
-; Paste your 32-char Store Extension IDs here once approved on Chrome Web Store /
-; Microsoft Edge Add-ons Store so both Bundled and Store installs auto-connect:
-#define ChromeStoreExtId ""
+; Official Chrome Web Store Companion Extension ID (auto-connects with zero manual pairing):
+#define ChromeStoreExtId "bcpicljackaecniooofmfemkpndmodkb"
 #define EdgeStoreExtId ""
 
 [Setup]

@@ -311,19 +311,19 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                 _stepRow(
                   cs,
                   '1',
-                  'Click a browser button below — PakDM opens the extensions page, opens the extension folder, and copies its path automatically.',
+                  'Recommended: Install PakDM Companion directly from Chrome Web Store or Firefox Add-ons (auto-connects with zero manual setup).',
                 ),
                 const SizedBox(height: 6),
                 _stepRow(
                   cs,
                   '2',
-                  'Turn ON "Developer mode" (top-right toggle in Chrome / Edge / Brave).',
+                  'For the Full Power bundled extension in Chrome / Edge / Brave, click a browser button below — PakDM opens the extensions page and copies the folder path.',
                 ),
                 const SizedBox(height: 6),
                 _stepRow(
                   cs,
                   '3',
-                  'Click "Load unpacked" → press Ctrl + V → Select Folder. PakDM Companion auto-connects immediately via Native Messaging with zero manual pairing!',
+                  'Enable "Developer mode" → "Load unpacked" → press Ctrl + V → Select Folder. Both Store and bundled builds auto-connect via Native Messaging!',
                 ),
                 const SizedBox(height: 12),
                 Wrap(
@@ -331,22 +331,39 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                   runSpacing: 8,
                   children: [
                     FilledButton.icon(
+                      onPressed: () => DeveloperAboutDialog.openUrl(
+                        context,
+                        NativeHostService.chromeStoreUrl,
+                      ),
+                      icon: const Icon(Icons.storefront_rounded, size: 18),
+                      label: const Text('Chrome Web Store'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: () => DeveloperAboutDialog.openUrl(
+                        context,
+                        NativeHostService.firefoxAddonUrl,
+                      ),
+                      icon: const Icon(Icons.local_fire_department_outlined,
+                          size: 18),
+                      label: const Text('Firefox Add-on'),
+                    ),
+                    OutlinedButton.icon(
                       onPressed: () => _openBrowserExtensions(
                         'chrome.exe',
                         'chrome://extensions/',
                         'Chrome Extensions',
                       ),
                       icon: const Icon(Icons.open_in_browser_rounded, size: 18),
-                      label: const Text('Setup in Chrome'),
+                      label: const Text('Chrome (Full)'),
                     ),
-                    FilledButton.tonalIcon(
+                    OutlinedButton.icon(
                       onPressed: () => _openBrowserExtensions(
                         'msedge.exe',
                         'edge://extensions/',
                         'Microsoft Edge Extensions',
                       ),
                       icon: const Icon(Icons.public_rounded, size: 18),
-                      label: const Text('Setup in Edge'),
+                      label: const Text('Edge (Full)'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () => _openBrowserExtensions(
@@ -355,17 +372,7 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                         'Brave Extensions',
                       ),
                       icon: const Icon(Icons.shield_outlined, size: 18),
-                      label: const Text('Brave'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: () => _openBrowserExtensions(
-                        'firefox.exe',
-                        'https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/',
-                        'Firefox Add-ons',
-                      ),
-                      icon: const Icon(Icons.local_fire_department_outlined,
-                          size: 18),
-                      label: const Text('Firefox Add-on'),
+                      label: const Text('Brave (Full)'),
                     ),
                     if (extDir != null)
                       OutlinedButton.icon(
@@ -413,7 +420,7 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                 ],
                 const SizedBox(height: 10),
                 Text(
-                  'Both bundled Chrome/Edge/Brave extensions (fixed ID) and Firefox (pakdm@madreesdigipro.com) auto-connect automatically. Use Pair below only for custom dev builds.',
+                  'Chrome Web Store (bcpicljackaecniooofmfemkpndmodkb), bundled Chrome/Edge/Brave (fixed ID), and Firefox Add-ons (pakdm@madreesdigipro.com) are pre-authorized and auto-connect automatically. Use Pair above only for custom dev builds.',
                   style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
                 ),
               ] else ...[

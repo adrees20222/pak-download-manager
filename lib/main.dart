@@ -135,7 +135,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _shareOverlayMode = false;
   int? _highlightedUiId;
   Timer? _highlightTimer;
-  String _appVersion = '1.6.2';
+  String _appVersion = '1.6.3';
   String? _browserUrl;
   final TextEditingController _homeQuickUrlCtrl = TextEditingController();
   final FocusNode _desktopSearchFocus = FocusNode();

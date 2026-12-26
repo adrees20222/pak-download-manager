@@ -92,7 +92,7 @@ class DeveloperAboutDialog extends StatefulWidget {
 }
 
 class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
-  String _version = '1.6.2';
+  String _version = '1.6.3';
 
   @override
   void initState() {

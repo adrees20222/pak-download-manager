@@ -48,5 +48,8 @@ jobs:
           node --check extension/popup.js
           node --check extension/player_button.js
           node --check extension/site_adapters.js
+          node --check extension/active_media_detector.js
           node test/extension_handoff_test.mjs
+          node test/phase4_active_media_detector_test.mjs
+          node test/phase5_extension_reconnect_and_store_test.mjs
           python3 extension/build_packages.py

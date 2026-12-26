@@ -344,14 +344,27 @@ void main() {
       'kcjjckkgkokekimlblhlkkenahlifnpk',
     );
     expect(
+      NativeHostService.chromeStoreExtId,
+      'bcpicljackaecniooofmfemkpndmodkb',
+    );
+    expect(
       NativeHostService.isValidChromiumExtensionId(
         NativeHostService.bundledChromiumExtId,
       ),
       isTrue,
     );
     expect(
+      NativeHostService.isValidChromiumExtensionId(
+        NativeHostService.chromeStoreExtId,
+      ),
+      isTrue,
+    );
+    expect(
       NativeHostService.officialChromiumStoreIds,
-      contains(NativeHostService.bundledChromiumExtId),
+      containsAll(<String>[
+        NativeHostService.bundledChromiumExtId,
+        NativeHostService.chromeStoreExtId,
+      ]),
     );
     expect(
       NativeHostService.isValidChromiumExtensionId('abcdefghijklmnopabcdefghijklmnop'),
