@@ -47,6 +47,8 @@ class DownloadController extends ChangeNotifier {
   final Map<int, bool> _dartCancelFlags = {};
   final Map<int, Process> _ytDlpProcs = {};
   final Map<int, BundleCancelToken> _bundleTokens = {};
+  final Map<int, int> _bundleRunGen = {};
+  final Map<int, Future<void>> _bundleRunFutures = {};
   final Set<int> _muxingIds = {};
   bool _androidBgActive = false;
   Timer? _pollTimer;
@@ -1194,70 +1196,121 @@ class DownloadController extends ChangeNotifier {
       _saveState();
       return;
     }
-    final token = BundleCancelToken();
-    _bundleTokens[item.uiId] = token;
+
+    // Monotonic generation ID + serialized shutdown wait eliminates Pause ->
+    // immediate Resume race conditions and concurrent writers on the same bundle.
+    final gen = (_bundleRunGen[item.uiId] ?? 0) + 1;
+    _bundleRunGen[item.uiId] = gen;
+    final previousRun = _bundleRunFutures[item.uiId];
+
+    late final Future<void> runFuture;
+    runFuture = () async {
+      if (previousRun != null) {
+        try {
+          await previousRun;
+        } catch (_) {}
+      }
+      if (_bundleRunGen[item.uiId] != gen ||
+          !_items.any((e) => e.uiId == item.uiId)) {
+        return;
+      }
+
+      final token = BundleCancelToken();
+      _bundleTokens[item.uiId] = token;
+      notifyListeners();
+      _saveState();
+
+      try {
+        final res = await OfflineBundleRunner.runBundle(
+          bundleDirPath: bDir,
+          token: token,
+          cookies: item.cookies,
+          onProgress: (p) {
+            if (_bundleRunGen[item.uiId] != gen) return;
+            item.bundleAssetsDone = p.assetsDone;
+            item.bundleAssetsTotal = p.assetsTotal;
+            item.bundleAssetsFailed = p.assetsFailed;
+            item.downloadedBytes = p.bytesDownloaded;
+            item.speedBps = p.speedBps;
+            item.activeConnections = p.assetsDone < p.assetsTotal
+                ? OfflineBundleRunner.defaultConcurrency
+                : 0;
+            notifyListeners();
+          },
+        );
+        if (_bundleRunGen[item.uiId] != gen) return;
+        if (identical(_bundleTokens[item.uiId], token)) {
+          _bundleTokens.remove(item.uiId);
+        }
+        item.speedBps = 0;
+        item.activeConnections = 0;
+        item.bundleAssetsDone = res.assetsDone;
+        item.bundleAssetsTotal = res.assetsTotal;
+        item.bundleAssetsFailed = res.assetsFailed;
+        item.downloadedBytes = res.totalBytes;
+
+        if (res.cancelled) {
+          return;
+        }
+        if (res.paused) {
+          item.status = DownloadItemStatus.paused;
+          notifyListeners();
+          _saveState();
+          return;
+        }
+        if (res.completed) {
+          item.status = DownloadItemStatus.completed;
+          item.finalPath = res.indexPath;
+          item.totalBytes = res.totalBytes;
+          item.error = res.assetsFailed > 0
+              ? 'Saved ${res.assetsDone}/${res.assetsTotal} resources (${res.assetsFailed} failed — tap Retry Failed).'
+              : null;
+          notifyListeners();
+          _saveState();
+          _promoteQueue();
+          return;
+        }
+        item.status = DownloadItemStatus.failed;
+        item.error = res.error ?? 'Offline bundle failed.';
+        notifyListeners();
+        _saveState();
+      } catch (e) {
+        if (_bundleRunGen[item.uiId] != gen) return;
+        if (identical(_bundleTokens[item.uiId], token)) {
+          _bundleTokens.remove(item.uiId);
+        }
+        item.status = DownloadItemStatus.failed;
+        item.speedBps = 0;
+        item.activeConnections = 0;
+        item.error = e.toString();
+        notifyListeners();
+        _saveState();
+      } finally {
+        if (identical(_bundleRunFutures[item.uiId], runFuture)) {
+          _bundleRunFutures.remove(item.uiId);
+        }
+      }
+    }();
+    _bundleRunFutures[item.uiId] = runFuture;
+    await runFuture;
+  }
+
+  /// Retries ONLY failed assets in a partially completed Offline Study Bundle
+  /// without re-downloading assets that already succeeded.
+  Future<void> retryFailedBundleAssets(DownloadItem item) async {
+    if (item.taskKind != TaskKind.bundle) return;
+    final bDir = item.bundleDir;
+    if (bDir == null || bDir.isEmpty) return;
+    final resetCount = await OfflineBundleRunner.resetFailedAssets(bDir);
+    if (resetCount <= 0 && item.status == DownloadItemStatus.completed) {
+      return;
+    }
+    item.bundleAssetsFailed = 0;
+    item.error = null;
+    item.status = DownloadItemStatus.running;
     notifyListeners();
     _saveState();
-
-    try {
-      final res = await OfflineBundleRunner.runBundle(
-        bundleDirPath: bDir,
-        token: token,
-        cookies: item.cookies,
-        onProgress: (p) {
-          item.bundleAssetsDone = p.assetsDone;
-          item.bundleAssetsTotal = p.assetsTotal;
-          item.bundleAssetsFailed = p.assetsFailed;
-          item.downloadedBytes = p.bytesDownloaded;
-          item.speedBps = p.speedBps;
-          item.activeConnections = p.assetsDone < p.assetsTotal
-              ? OfflineBundleRunner.defaultConcurrency
-              : 0;
-          notifyListeners();
-        },
-      );
-      _bundleTokens.remove(item.uiId);
-      item.speedBps = 0;
-      item.activeConnections = 0;
-      item.bundleAssetsDone = res.assetsDone;
-      item.bundleAssetsTotal = res.assetsTotal;
-      item.bundleAssetsFailed = res.assetsFailed;
-      item.downloadedBytes = res.totalBytes;
-
-      if (res.cancelled) {
-        return;
-      }
-      if (res.paused) {
-        item.status = DownloadItemStatus.paused;
-        notifyListeners();
-        _saveState();
-        return;
-      }
-      if (res.completed) {
-        item.status = DownloadItemStatus.completed;
-        item.finalPath = res.indexPath;
-        item.totalBytes = res.totalBytes;
-        item.error = res.assetsFailed > 0
-            ? 'Saved ${res.assetsDone}/${res.assetsTotal} resources (${res.assetsFailed} failed — tap Retry to re-fetch).'
-            : null;
-        notifyListeners();
-        _saveState();
-        _promoteQueue();
-        return;
-      }
-      item.status = DownloadItemStatus.failed;
-      item.error = res.error ?? 'Offline bundle failed.';
-      notifyListeners();
-      _saveState();
-    } catch (e) {
-      _bundleTokens.remove(item.uiId);
-      item.status = DownloadItemStatus.failed;
-      item.speedBps = 0;
-      item.activeConnections = 0;
-      item.error = e.toString();
-      notifyListeners();
-      _saveState();
-    }
+    unawaited(_startOfflineBundle(item));
   }
 
   /// Unified task lifecycle dispatcher used by both `addDownload` and `resumeOrRetry`.
@@ -2370,7 +2423,12 @@ class DownloadController extends ChangeNotifier {
 
   void pauseOrCancel(DownloadItem item) {
     _dartCancelFlags[item.uiId] = true;
-    _bundleTokens.remove(item.uiId)?.pause();
+    if (item.taskKind == TaskKind.bundle) {
+      _bundleRunGen[item.uiId] = (_bundleRunGen[item.uiId] ?? 0) + 1;
+      _bundleTokens.remove(item.uiId)?.pause();
+    } else {
+      _bundleTokens.remove(item.uiId)?.pause();
+    }
     _ytDlpProcs.remove(item.uiId)?.kill();
     if (item.engineId != null) {
       _ffi.cancelDownload(item.engineId!);
@@ -2440,9 +2498,17 @@ class DownloadController extends ChangeNotifier {
   }
 
   void removeItem(DownloadItem item) {
+    _bundleRunGen[item.uiId] = (_bundleRunGen[item.uiId] ?? 0) + 1;
     _bundleTokens.remove(item.uiId)?.cancel();
     if (item.taskKind == TaskKind.bundle && item.bundleDir != null) {
-      unawaited(OfflineBundleRunner.deleteOwnedBundle(item.bundleDir!));
+      final prev = _bundleRunFutures[item.uiId];
+      if (prev != null) {
+        unawaited(prev.whenComplete(
+          () => OfflineBundleRunner.deleteOwnedBundle(item.bundleDir!),
+        ));
+      } else {
+        unawaited(OfflineBundleRunner.deleteOwnedBundle(item.bundleDir!));
+      }
     }
     _ytDlpProcs.remove(item.uiId)?.kill();
     if (item.status == DownloadItemStatus.running && item.engineId != null) {

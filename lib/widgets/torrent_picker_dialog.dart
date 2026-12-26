@@ -47,10 +47,10 @@ class _TorrentPickerDialogState extends State<TorrentPickerDialog> {
   String _stageMsg = 'Validating torrent source...';
   int _peers = 0;
   int _elapsedSecs = 0;
+  int _elapsedMs = 0;
   int _inspectId = 0;
   bool _allowPublicTrackers = false;
   Timer? _pollTimer;
-  DateTime _startedAt = DateTime.now();
   List<Map<String, dynamic>> _files = const [];
   final Set<int> _selected = <int>{};
 
@@ -74,16 +74,17 @@ class _TorrentPickerDialogState extends State<TorrentPickerDialog> {
 
   Future<void> _inspect() async {
     _pollTimer?.cancel();
+    _pollTimer = null;
     if (_inspectId > 0) {
       widget.controller.cancelTorrentInspect(_inspectId);
     }
     final id = widget.controller.allocateInspectId();
-    _startedAt = DateTime.now();
     setState(() {
       _inspectId = id;
       _loading = true;
       _error = null;
       _elapsedSecs = 0;
+      _elapsedMs = 0;
       _peers = 0;
       _stage = 'validating';
       _stageMsg = _isMagnet
@@ -92,8 +93,9 @@ class _TorrentPickerDialogState extends State<TorrentPickerDialog> {
     });
 
     _pollTimer = Timer.periodic(const Duration(milliseconds: 400), (_) {
-      if (!mounted || !_loading) return;
-      final elapsed = DateTime.now().difference(_startedAt).inSeconds;
+      if (!mounted || !_loading || _inspectId != id) return;
+      _elapsedMs += 400;
+      final elapsed = _elapsedMs ~/ 1000;
       final polled = widget.controller.pollTorrentInspectStatus(id);
       final st = polled['status'];
       setState(() {
@@ -113,8 +115,10 @@ class _TorrentPickerDialogState extends State<TorrentPickerDialog> {
         timeoutSecs: 30,
         inspectId: id,
       );
-      _pollTimer?.cancel();
+      // Guard BEFORE cancelling _pollTimer so an older completing request
+      // can NEVER cancel a newer Retry attempt's live progress timer.
       if (!mounted || _inspectId != id) return;
+      _pollTimer?.cancel();
       if (res['ok'] == true && res['info'] is Map) {
         final info = Map<String, dynamic>.from(res['info'] as Map);
         final rawFiles = (info['files'] as List? ?? const [])
@@ -139,8 +143,8 @@ class _TorrentPickerDialogState extends State<TorrentPickerDialog> {
         });
       }
     } catch (e) {
-      _pollTimer?.cancel();
       if (!mounted || _inspectId != id) return;
+      _pollTimer?.cancel();
       setState(() {
         _loading = false;
         _error = e.toString();
@@ -226,7 +230,7 @@ class _TorrentPickerDialogState extends State<TorrentPickerDialog> {
                         style: TextStyle(fontSize: 12),
                       ),
                       subtitle: const Text(
-                        'Keep OFF for private torrents (BEP 27). Takes effect on Retry.',
+                        'Applied only to confirmed public torrents; private and unresolved magnets stay on original trackers (BEP 27).',
                         style: TextStyle(fontSize: 11),
                       ),
                     ),

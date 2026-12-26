@@ -188,6 +188,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 'downloadedBytes': it.downloadedBytes,
                 'totalBytes': it.totalBytes,
                 'speedBps': it.speedBps,
+                'activeConnections': it.activeConnections,
+                'maxConnections': it.maxConnections,
+                'expectedSha256': it.expectedSha256,
+                'taskKind': it.taskKind.name,
+                'bundleAssetsDone': it.bundleAssetsDone,
+                'bundleAssetsTotal': it.bundleAssetsTotal,
+                'bundleAssetsFailed': it.bundleAssetsFailed,
                 'error': it.error,
               })
           .toList(),
@@ -564,24 +571,27 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _openMainWindowForTask(uiId);
       return;
     }
-    if ((action == 'pause' || action == 'resume') && uiId > 0) {
+    if ((action == 'pause' || action == 'resume' || action == 'cancel') &&
+        uiId > 0) {
       final idx = _controller.items.indexWhere((e) => e.uiId == uiId);
       if (idx >= 0) {
         final item = _controller.items[idx];
         if (action == 'pause') {
           _controller.pauseOrCancel(item);
-        } else {
+        } else if (action == 'resume') {
           _controller.resumeOrRetry(item);
+        } else {
+          _controller.removeItem(item);
         }
       }
     } else if (action == 'addUrl') {
       final url = (payload['url'] as String? ?? '').trim();
       final name = (payload['filename'] as String? ?? '').trim();
       if (url.isNotEmpty) {
-        _controller.addDownload(
+        unawaited(_controller.addDownloadDurable(
           url: url,
           filename: name.isNotEmpty ? name : null,
-        );
+        ));
       }
     }
   }
@@ -767,6 +777,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return {
           'ok': true,
           'taskId': '$firstId',
+          'mainWindowHidden': windowHidden,
           'acceptedCount': batchRes.acceptedIds.length,
           'failedCount': batchRes.failedIndices.length,
         };
@@ -799,11 +810,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
       _markPendingCapture(captureId, 'COMMITTED', taskId: '$uiId');
       // Return HTTP 200 immediately after durable commit; show progress dialog
-      // asynchronously so Capture Popup closes without waiting for dismissal.
+      // asynchronously when main window is visible, or let PopupWindowApp
+      // transition into its standalone progress view when hidden in tray.
       if (mounted && !windowHidden && !queueOnly) {
         _scheduleProgressDialog(uiId);
       }
-      return {'ok': true, 'taskId': '$uiId'};
+      return {
+        'ok': true,
+        'taskId': '$uiId',
+        'mainWindowHidden': windowHidden,
+      };
     }
 
     // On Windows Desktop, open a true separate OS popup window so the main window stays full-size and usable
@@ -1735,6 +1751,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   },
                                   onOpen: _openItem,
                                   onOpenFolder: _openContainingFolder,
+                                  onRetryFailed: (item) =>
+                                      unawaited(_controller.retryFailedBundleAssets(item)),
                                   onDelete: _controller.removeItem,
                                   onOpenInBrowser: (item) {
                                     final targetUrl = item.sourcePageUrl ??
@@ -1782,6 +1800,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 onOpen: () => _openItem(items[idx]),
                                 onOpenFolder: () =>
                                     _openContainingFolder(items[idx]),
+                                onRetryFailed: () => unawaited(
+                                  _controller.retryFailedBundleAssets(items[idx]),
+                                ),
                                 onRefreshLink: () {
                                   final target = items[idx].sourcePageUrl ??
                                       items[idx].referer ??
@@ -2015,6 +2036,7 @@ class _DownloadCard extends StatelessWidget {
   final VoidCallback onResume;
   final VoidCallback onOpen;
   final VoidCallback onOpenFolder;
+  final VoidCallback? onRetryFailed;
   final VoidCallback onRefreshLink;
   final VoidCallback onDelete;
 
@@ -2026,6 +2048,7 @@ class _DownloadCard extends StatelessWidget {
     required this.onResume,
     required this.onOpen,
     required this.onOpenFolder,
+    this.onRetryFailed,
     required this.onRefreshLink,
     required this.onDelete,
   });
@@ -2137,8 +2160,18 @@ class _DownloadCard extends StatelessWidget {
                     icon: const Icon(Icons.pause_rounded),
                   )
                 else if (item.status == DownloadItemStatus.completed) ...[
+                  if (item.taskKind == TaskKind.bundle &&
+                      item.bundleAssetsFailed > 0 &&
+                      onRetryFailed != null)
+                    IconButton(
+                      tooltip: 'Retry Failed Resources (${item.bundleAssetsFailed})',
+                      onPressed: onRetryFailed,
+                      icon: const Icon(Icons.refresh_rounded),
+                    ),
                   IconButton(
-                    tooltip: 'Open file',
+                    tooltip: item.taskKind == TaskKind.bundle
+                        ? 'Open Offline Bundle'
+                        : 'Open file',
                     onPressed: onOpen,
                     icon: const Icon(Icons.play_circle_outline_rounded),
                   ),
@@ -2209,6 +2242,7 @@ class _DesktopDownloadTable extends StatelessWidget {
   final ValueChanged<DownloadItem> onResume;
   final ValueChanged<DownloadItem> onOpen;
   final ValueChanged<DownloadItem> onOpenFolder;
+  final ValueChanged<DownloadItem>? onRetryFailed;
   final ValueChanged<DownloadItem> onDelete;
   final ValueChanged<DownloadItem>? onOpenInBrowser;
 
@@ -2220,6 +2254,7 @@ class _DesktopDownloadTable extends StatelessWidget {
     required this.onResume,
     required this.onOpen,
     required this.onOpenFolder,
+    this.onRetryFailed,
     required this.onDelete,
     this.onOpenInBrowser,
   });
@@ -2456,15 +2491,28 @@ class _DesktopDownloadTable extends StatelessWidget {
                                     onPressed: () => onPause(item),
                                     icon: const Icon(Icons.pause_rounded),
                                   )
-                                else if (isDone)
+                                else if (isDone) ...[
+                                  if (item.taskKind == TaskKind.bundle &&
+                                      item.bundleAssetsFailed > 0 &&
+                                      onRetryFailed != null)
+                                    IconButton(
+                                      tooltip:
+                                          'Retry Failed Resources (${item.bundleAssetsFailed})',
+                                      iconSize: 18,
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () => onRetryFailed!(item),
+                                      icon: const Icon(Icons.refresh_rounded),
+                                    ),
                                   IconButton(
-                                    tooltip: 'Open File',
+                                    tooltip: item.taskKind == TaskKind.bundle
+                                        ? 'Open Offline'
+                                        : 'Open File',
                                     iconSize: 18,
                                     visualDensity: VisualDensity.compact,
                                     onPressed: () => onOpen(item),
                                     icon: const Icon(Icons.play_circle_outline),
-                                  )
-                                else ...[
+                                  ),
+                                ] else ...[
                                   if (item.status == DownloadItemStatus.failed &&
                                       onOpenInBrowser != null)
                                     IconButton(

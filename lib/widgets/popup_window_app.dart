@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,15 +9,26 @@ import '../services/ipc_server.dart';
 import '../services/media_service.dart';
 import '../services/pixeldrain_service.dart';
 
+typedef PopupIpcTransport = Future<({int statusCode, Map<String, dynamic> body})>
+    Function(String method, String path, Map<String, dynamic>? payload);
+
 class PopupWindowApp extends StatelessWidget {
   const PopupWindowApp({
     super.key,
     this.windowController,
     required this.payload,
+    this.ipcPortOverrideForTest,
+    this.ipcTokenOverrideForTest,
+    this.ipcTransportForTest,
+    this.onCloseForTest,
   });
 
   final WindowController? windowController;
   final Map<String, dynamic> payload;
+  final int? ipcPortOverrideForTest;
+  final String? ipcTokenOverrideForTest;
+  final PopupIpcTransport? ipcTransportForTest;
+  final VoidCallback? onCloseForTest;
 
   @override
   Widget build(BuildContext context) {
@@ -36,6 +48,10 @@ class PopupWindowApp extends StatelessWidget {
       home: _PopupCapturePage(
         windowController: windowController,
         payload: payload,
+        ipcPortOverrideForTest: ipcPortOverrideForTest,
+        ipcTokenOverrideForTest: ipcTokenOverrideForTest,
+        ipcTransportForTest: ipcTransportForTest,
+        onCloseForTest: onCloseForTest,
       ),
     );
   }
@@ -45,10 +61,18 @@ class _PopupCapturePage extends StatefulWidget {
   const _PopupCapturePage({
     this.windowController,
     required this.payload,
+    this.ipcPortOverrideForTest,
+    this.ipcTokenOverrideForTest,
+    this.ipcTransportForTest,
+    this.onCloseForTest,
   });
 
   final WindowController? windowController;
   final Map<String, dynamic> payload;
+  final int? ipcPortOverrideForTest;
+  final String? ipcTokenOverrideForTest;
+  final PopupIpcTransport? ipcTransportForTest;
+  final VoidCallback? onCloseForTest;
 
   @override
   State<_PopupCapturePage> createState() => _PopupCapturePageState();
@@ -72,6 +96,23 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
   PixeldrainFileInfo? _pixeldrainInfo;
   MediaInspectionResult? _inspect;
   MediaFormatOption? _selectedFormat;
+
+  // Standalone tray progress mode (BUG 06): when main window is hidden in tray,
+  // transition this lightweight OS window in-place into a live progress view
+  // with Pause/Resume, Cancel, Download in Background, and Open Main Window.
+  int? _progressTaskId;
+  Map<String, dynamic>? _progressTask;
+  Timer? _progressPollTimer;
+  String _ipcToken = '';
+
+  int get _ipcPort => widget.ipcPortOverrideForTest ?? LocalIpcServer.port;
+
+  Future<String> _resolveIpcToken() async {
+    if (widget.ipcTokenOverrideForTest != null) {
+      return widget.ipcTokenOverrideForTest!;
+    }
+    return LocalIpcServer.readToken();
+  }
 
   bool get _isPixeldrain =>
       PixeldrainService.isPixeldrainFileUrl(_urlCtrl.text.trim());
@@ -174,6 +215,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
 
   @override
   void dispose() {
+    _progressPollTimer?.cancel();
     _urlCtrl.dispose();
     _nameCtrl.dispose();
     _saveDirCtrl.dispose();
@@ -241,21 +283,17 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
   Future<void> _openInBuiltInBrowser() async {
     final url = _urlCtrl.text.trim();
     if (url.isEmpty) return;
-    try {
-      final token = await LocalIpcServer.readToken();
-      final client = HttpClient();
-      final req = await client.postUrl(
-        Uri.parse('http://127.0.0.1:${LocalIpcServer.port}/action'),
-      );
-      req.headers.contentType = ContentType.json;
-      if (token.isNotEmpty) {
-        req.headers.set('x-pak-token', token);
-      }
-      req.write(jsonEncode({'action': 'open_browser', 'url': url}));
-      final resp = await req.close();
-      await resp.drain<void>();
-      client.close(force: true);
-    } catch (_) {}
+    await _sendRemoteAction({'action': 'open_browser', 'url': url});
+    await _closePopupWindow();
+  }
+
+  Future<void> _closePopupWindow() async {
+    _progressPollTimer?.cancel();
+    _progressPollTimer = null;
+    if (widget.onCloseForTest != null) {
+      widget.onCloseForTest!();
+      return;
+    }
     if (widget.windowController != null) {
       await widget.windowController!.hide();
     } else {
@@ -263,31 +301,148 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     }
   }
 
+  Future<void> _sendRemoteAction(Map<String, dynamic> body) async {
+    if (widget.ipcTransportForTest != null) {
+      try {
+        await widget.ipcTransportForTest!('POST', '/action', body);
+      } catch (_) {}
+      return;
+    }
+    try {
+      final token = _ipcToken.isNotEmpty ? _ipcToken : await _resolveIpcToken();
+      final client = HttpClient();
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:$_ipcPort/action'),
+      );
+      req.headers.contentType = ContentType.json;
+      if (token.isNotEmpty) req.headers.set('x-pak-token', token);
+      req.write(jsonEncode(body));
+      final resp = await req.close().timeout(const Duration(seconds: 2));
+      await resp.drain<void>();
+      client.close(force: true);
+    } catch (_) {}
+  }
+
+  void _enterProgressMode(
+    int taskId,
+    String token, {
+    required String fallbackName,
+  }) {
+    _progressPollTimer?.cancel();
+    _ipcToken = token;
+    setState(() {
+      _submitting = false;
+      _progressTaskId = taskId;
+      _progressTask = {
+        'uiId': taskId,
+        'filename': fallbackName.isNotEmpty ? fallbackName : 'Downloading...',
+        'status': 'running',
+        'downloadedBytes': 0,
+        'totalBytes': _fileSizeBytes,
+        'speedBps': 0,
+        'expectedSha256': _expectedSha256,
+      };
+    });
+    unawaited(_pollProgressTask());
+    _progressPollTimer = Timer.periodic(
+      const Duration(milliseconds: 400),
+      (_) => unawaited(_pollProgressTask()),
+    );
+  }
+
+  Future<void> _pollProgressTask() async {
+    final tid = _progressTaskId;
+    if (tid == null || !mounted) return;
+    if (widget.ipcTransportForTest != null) {
+      try {
+        final res = await widget.ipcTransportForTest!('GET', '/tasks', null);
+        if (res.statusCode == HttpStatus.ok &&
+            mounted &&
+            res.body['tasks'] is List) {
+          for (final raw in (res.body['tasks'] as List)) {
+            if (raw is Map && (raw['uiId'] as num?)?.toInt() == tid) {
+              setState(() {
+                _progressTask = Map<String, dynamic>.from(raw);
+              });
+              final st = raw['status']?.toString() ?? '';
+              if (st == 'completed' || st == 'failed') {
+                _progressPollTimer?.cancel();
+              }
+              return;
+            }
+          }
+        }
+      } catch (_) {}
+      return;
+    }
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final req = await client.getUrl(
+        Uri.parse('http://127.0.0.1:$_ipcPort/tasks'),
+      );
+      if (_ipcToken.isNotEmpty) req.headers.set('x-pak-token', _ipcToken);
+      final resp = await req.close().timeout(const Duration(seconds: 2));
+      final body = await utf8.decoder.bind(resp).join();
+      if (resp.statusCode == HttpStatus.ok && mounted) {
+        final decoded = jsonDecode(body);
+        if (decoded is Map && decoded['tasks'] is List) {
+          for (final raw in (decoded['tasks'] as List)) {
+            if (raw is Map && (raw['uiId'] as num?)?.toInt() == tid) {
+              setState(() {
+                _progressTask = Map<String, dynamic>.from(raw);
+              });
+              final st = raw['status']?.toString() ?? '';
+              if (st == 'completed' || st == 'failed') {
+                _progressPollTimer?.cancel();
+              }
+              return;
+            }
+          }
+        }
+      }
+    } catch (_) {
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> _confirmCancelFromProgress() async {
+    final tid = _progressTaskId;
+    if (tid == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Cancel Download?'),
+        content: const Text(
+          'Stop and remove this active download from Pak Download Manager?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Keep Downloading'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Cancel Download'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await _sendRemoteAction({'action': 'cancel', 'uiId': tid});
+      await _closePopupWindow();
+    }
+  }
+
   Future<void> _dismissPopup() async {
     final captureId = widget.payload['captureId']?.toString();
     if (captureId != null && captureId.isNotEmpty) {
-      try {
-        final token = await LocalIpcServer.readToken();
-        final client = HttpClient();
-        final req = await client.postUrl(
-          Uri.parse('http://127.0.0.1:${LocalIpcServer.port}/action'),
-        );
-        req.headers.contentType = ContentType.json;
-        if (token.isNotEmpty) req.headers.set('x-pak-token', token);
-        req.write(jsonEncode({
-          'action': 'capture_dismissed',
-          'captureId': captureId,
-        }));
-        final resp = await req.close().timeout(const Duration(seconds: 2));
-        await resp.drain<void>();
-        client.close(force: true);
-      } catch (_) {}
+      await _sendRemoteAction({
+        'action': 'capture_dismissed',
+        'captureId': captureId,
+      });
     }
-    if (widget.windowController != null) {
-      await widget.windowController!.hide();
-    } else {
-      exit(0);
-    }
+    await _closePopupWindow();
   }
 
   Future<void> _startDownload({bool queueOnly = false}) async {
@@ -313,20 +468,13 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
       }
       final saveDir = _saveDirCtrl.text.trim();
 
-      final token = await LocalIpcServer.readToken();
-      final client = HttpClient();
-      final req = await client.postUrl(
-        Uri.parse('http://127.0.0.1:${LocalIpcServer.port}/capture'),
-      );
-      req.headers.contentType = ContentType.json;
-      if (token.isNotEmpty) {
-        req.headers.set('x-pak-token', token);
-      }
+      final token = await _resolveIpcToken();
+      final Map<String, dynamic> capturePayload;
       if (_kind == 'media' &&
           _inspect != null &&
           _inspect!.isPlaylist &&
           _inspect!.playlistEntries.isNotEmpty) {
-        req.write(jsonEncode({
+        capturePayload = {
           'confirmed': true,
           'captureId': widget.payload['captureId']?.toString(),
           'kind': 'media_playlist',
@@ -336,11 +484,11 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           'entries': _inspect!.playlistEntries
               .map((e) => {'title': e.title, 'url': e.url})
               .toList(),
-        }));
+        };
       } else {
         final fmtUa = _selectedFormat?.userAgent;
         final useFmtHeaders = fmtUa != null && fmtUa.isNotEmpty;
-        req.write(jsonEncode({
+        capturePayload = {
           'confirmed': true,
           'captureId': widget.payload['captureId']?.toString(),
           'kind': _kind == 'torrent' ? 'torrent' : 'download',
@@ -363,13 +511,36 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           'cookies': useFmtHeaders
               ? _selectedFormat?.cookies
               : widget.payload['cookies']?.toString(),
-        }));
+        };
       }
-      final resp = await req.close();
-      final respBody = await utf8.decoder.bind(resp).join();
-      client.close(force: true);
 
-      if (resp.statusCode == HttpStatus.conflict ||
+      late final int statusCode;
+      late final String respBody;
+      if (widget.ipcTransportForTest != null) {
+        final res = await widget.ipcTransportForTest!(
+          'POST',
+          '/capture',
+          capturePayload,
+        );
+        statusCode = res.statusCode;
+        respBody = jsonEncode(res.body);
+      } else {
+        final client = HttpClient();
+        final req = await client.postUrl(
+          Uri.parse('http://127.0.0.1:$_ipcPort/capture'),
+        );
+        req.headers.contentType = ContentType.json;
+        if (token.isNotEmpty) {
+          req.headers.set('x-pak-token', token);
+        }
+        req.write(jsonEncode(capturePayload));
+        final resp = await req.close();
+        respBody = await utf8.decoder.bind(resp).join();
+        statusCode = resp.statusCode;
+        client.close(force: true);
+      }
+
+      if (statusCode == HttpStatus.conflict ||
           respBody.contains('CAPTURE_EXPIRED')) {
         if (mounted) {
           setState(() {
@@ -381,17 +552,36 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
         return;
       }
 
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      if (statusCode < 200 || statusCode >= 300) {
         throw HttpException(
-          'Main window rejected capture (HTTP ${resp.statusCode}): $respBody',
+          'Main window rejected capture (HTTP $statusCode): $respBody',
         );
       }
 
-      if (widget.windowController != null) {
-        await widget.windowController!.hide();
-      } else {
-        exit(0);
+      // If the main window is minimized to the Windows system tray and the user
+      // started downloading immediately, transition this lightweight popup into
+      // the live progress view so Pause / Cancel / Background / Open Main Window
+      // remain immediately accessible without restoring the tray prematurely.
+      if (!queueOnly) {
+        try {
+          final decoded = jsonDecode(respBody);
+          if (decoded is Map && decoded['mainWindowHidden'] == true) {
+            final tid = int.tryParse('${decoded['taskId'] ?? ''}') ?? 0;
+            if (tid > 0 && mounted) {
+              _enterProgressMode(
+                tid,
+                token,
+                fallbackName: filename.isNotEmpty
+                    ? filename
+                    : _deriveFallbackName(targetUrl),
+              );
+              return;
+            }
+          }
+        } catch (_) {}
       }
+
+      await _closePopupWindow();
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -402,8 +592,176 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     }
   }
 
+  Widget _buildStandaloneProgressView(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final t = _progressTask ?? const <String, dynamic>{};
+    final tid = _progressTaskId ?? 0;
+    final filename = (t['filename'] ?? 'Downloading...').toString();
+    final status = (t['status'] ?? 'running').toString();
+    final done = (t['downloadedBytes'] as num?)?.toInt() ?? 0;
+    final total = (t['totalBytes'] as num?)?.toInt();
+    final speed = (t['speedBps'] as num?)?.toInt() ?? 0;
+    final err = t['error']?.toString();
+    final sha = t['expectedSha256']?.toString();
+    final isRunning = status == 'running';
+    final isDone = status == 'completed';
+    final isFailed = status == 'failed';
+    final progress = (total != null && total > 0)
+        ? (done / total).clamp(0.0, 1.0)
+        : (isDone ? 1.0 : null);
+    final pctLabel = progress != null ? '${(progress * 100).round()}%' : '...';
+
+    String etaText = '--';
+    if (isRunning && speed > 0 && total != null && total > done) {
+      final secs = ((total - done) / speed).round();
+      if (secs < 60) {
+        etaText = '${secs}s';
+      } else if (secs < 3600) {
+        etaText = '${secs ~/ 60}m ${secs % 60}s';
+      } else {
+        etaText = '${secs ~/ 3600}h ${(secs % 3600) ~/ 60}m';
+      }
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Row(
+          children: [
+            Icon(
+              isDone
+                  ? Icons.check_circle_rounded
+                  : isFailed
+                      ? Icons.error_outline_rounded
+                      : Icons.downloading_rounded,
+              color: isFailed ? cs.error : cs.primary,
+            ),
+            const SizedBox(width: 8),
+            Text(
+              isDone
+                  ? 'Download Complete'
+                  : isFailed
+                      ? 'Download Failed'
+                      : 'Downloading',
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Download in Background',
+            icon: const Icon(Icons.close),
+            onPressed: _closePopupWindow,
+          ),
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              filename,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 12),
+            LinearProgressIndicator(
+              value: progress,
+              minHeight: 8,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  '${_formatSize(done)} / ${total != null && total > 0 ? _formatSize(total) : 'Unknown'} ($pctLabel)',
+                  style: const TextStyle(fontSize: 12.5),
+                ),
+                Text(
+                  status.toUpperCase(),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: isFailed ? cs.error : cs.primary,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Speed: ${speed > 0 ? '${_formatSize(speed)}/s' : '--'}  •  Remaining: $etaText',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            if (sha != null && sha.length == 64) ...[
+              const SizedBox(height: 6),
+              Text(
+                'Integrity: Official SHA-256 verification active',
+                style: TextStyle(fontSize: 12, color: cs.primary),
+              ),
+            ],
+            if (err != null && err.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                err,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: cs.error),
+              ),
+            ],
+            const Spacer(),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.end,
+              children: [
+                if (!isDone)
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      await _sendRemoteAction({
+                        'action': isRunning ? 'pause' : 'resume',
+                        'uiId': tid,
+                      });
+                      await _pollProgressTask();
+                    },
+                    icon: Icon(
+                      isRunning ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                      size: 18,
+                    ),
+                    label: Text(isRunning ? 'Pause' : 'Resume'),
+                  ),
+                if (!isDone)
+                  OutlinedButton.icon(
+                    onPressed: _confirmCancelFromProgress,
+                    icon: const Icon(Icons.cancel_outlined, size: 18),
+                    label: const Text('Cancel'),
+                  ),
+                TextButton(
+                  onPressed: _closePopupWindow,
+                  child: Text(isDone ? 'Close' : 'Download in Background'),
+                ),
+                FilledButton.icon(
+                  onPressed: () async {
+                    await _sendRemoteAction({'action': 'showMain', 'uiId': tid});
+                    await _closePopupWindow();
+                  },
+                  icon: const Icon(Icons.open_in_new_rounded, size: 17),
+                  label: const Text('Open Main Window'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_progressTaskId != null) {
+      return _buildStandaloneProgressView(context);
+    }
     final cs = Theme.of(context).colorScheme;
     final title = switch (_kind) {
       'media' => 'Media Download Capture',

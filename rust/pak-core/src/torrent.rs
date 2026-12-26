@@ -176,6 +176,23 @@ pub fn compute_tracker_augmentation(
     )
 }
 
+/// Centralized tracker augmentation resolver for magnet inspection so the
+/// execution path obeys the exact same BEP-27 privacy invariant as downloads:
+/// unknown-privacy magnets (metadata not yet resolved) and private torrents
+/// NEVER have public trackers appended automatically.
+pub fn resolve_magnet_inspect_trackers(
+    source: &str,
+    allow_public_trackers: bool,
+) -> Option<Vec<String>> {
+    let known_private = extract_magnet_infohash(source).and_then(|ih| {
+        infohash_cache()
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&ih).map(|i| i.is_private))
+    });
+    compute_tracker_augmentation(known_private, allow_public_trackers)
+}
+
 /// Parses `.torrent` metainfo bytes locally in milliseconds (zero network I/O).
 pub fn parse_torrent_bytes_local(
     bytes: &[u8],
@@ -510,19 +527,9 @@ async fn inspect_magnet_leader(
         false,
     );
 
-    // Note: For magnets, privacy status is unknown until metadata arrives, so we NEVER
-    // append public trackers unless the user explicitly opted in via `allow_public_trackers`
-    // AND no private restriction is known. Even then, original magnet trackers stay first.
-    let extra_trackers = if opts.allow_public_trackers {
-        Some(
-            OPTIONAL_PUBLIC_TRACKERS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-        )
-    } else {
-        None
-    };
+    // Centralized BEP-27 tracker resolution: unknown privacy magnets and private
+    // torrents NEVER append third-party public trackers before metadata resolves.
+    let extra_trackers = resolve_magnet_inspect_trackers(trimmed, opts.allow_public_trackers);
 
     let add = AddTorrent::from_url(trimmed.to_string());
     let add_fut = session.add_torrent(
@@ -777,6 +784,58 @@ mod tests {
         let aug = compute_tracker_augmentation(Some(false), true);
         assert!(aug.is_some());
         assert!(!aug.unwrap().is_empty());
+
+        // Magnet inspection path consistency: unresolved magnet (unknown privacy)
+        // MUST NOT receive public trackers even when allow_public_trackers=true.
+        let unknown_magnet =
+            "magnet:?xt=urn:btih:deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        assert!(resolve_magnet_inspect_trackers(unknown_magnet, true).is_none());
+
+        // Cached private magnet MUST NOT receive public trackers.
+        let priv_ih = "1111111111111111111111111111111111111111";
+        let pub_ih = "2222222222222222222222222222222222222222";
+        {
+            let mut cache = infohash_cache().lock().unwrap();
+            cache.insert(
+                priv_ih.to_string(),
+                TorrentInspectInfo {
+                    name: "priv".to_string(),
+                    info_hash: priv_ih.to_string(),
+                    total_bytes: 1,
+                    files: vec![],
+                    is_private: true,
+                    source_kind: "magnet".to_string(),
+                    from_cache: false,
+                },
+            );
+            cache.insert(
+                pub_ih.to_string(),
+                TorrentInspectInfo {
+                    name: "pub".to_string(),
+                    info_hash: pub_ih.to_string(),
+                    total_bytes: 1,
+                    files: vec![],
+                    is_private: false,
+                    source_kind: "magnet".to_string(),
+                    from_cache: false,
+                },
+            );
+        }
+        assert!(resolve_magnet_inspect_trackers(
+            &format!("magnet:?xt=urn:btih:{priv_ih}"),
+            true
+        )
+        .is_none());
+        assert!(resolve_magnet_inspect_trackers(
+            &format!("magnet:?xt=urn:btih:{pub_ih}"),
+            true
+        )
+        .is_some());
+        assert!(resolve_magnet_inspect_trackers(
+            &format!("magnet:?xt=urn:btih:{pub_ih}"),
+            false
+        )
+        .is_none());
     }
 
     #[tokio::test]
