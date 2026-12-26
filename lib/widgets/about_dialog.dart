@@ -2,6 +2,9 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
+import '../services/app_profile.dart';
+import '../services/ipc_server.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 class DeveloperAboutDialog extends StatefulWidget {
@@ -177,11 +180,11 @@ class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
                     ),
                   ),
                   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS)
-                    const Chip(
-                      avatar: Icon(Icons.extension_outlined, size: 16),
+                    Chip(
+                      avatar: const Icon(Icons.extension_outlined, size: 16),
                       label: Text(
-                        'Browser IPC: 127.0.0.1:41788',
-                        style: TextStyle(fontSize: 12),
+                        'Browser IPC: 127.0.0.1:${LocalIpcServer.port}${AppProfile.isDebugProfile ? ' (DEBUG)' : ''}',
+                        style: const TextStyle(fontSize: 12),
                       ),
                     ),
                 ],

@@ -108,6 +108,33 @@ def main():
     shutil.copy2(ff_zip, build_dir / "pakdm-extension-firefox.zip")
     print(f"[3/3] Firefox AMO ZIP:  {ff_zip} ({ff_zip.stat().st_size} bytes)")
 
+    # 4. Isolated Local Debug Extension folder (NEVER published; connects ONLY
+    # to `com.pakdm.host.debug` on port 41789 so production browser extension
+    # `com.pakdm.host` remains 100% untouched during live debug testing).
+    dbg_dir = build_dir / "pakdm-extension-debug"
+    if dbg_dir.exists():
+        shutil.rmtree(dbg_dir)
+    dbg_dir.mkdir(parents=True, exist_ok=True)
+    for item in ext_dir.rglob("*"):
+        if item.is_dir() or item.name in SKIP_ALWAYS:
+            continue
+        dest = dbg_dir / item.relative_to(ext_dir)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, dest)
+    dbg_manifest = json.loads(json.dumps(base_manifest))
+    dbg_manifest.pop("key", None)  # Separate dev ID so it never clashes with production fixed ID
+    dbg_manifest["name"] = "PakDM Companion [DEBUG]"
+    (dbg_dir / "manifest.json").write_text(
+        json.dumps(dbg_manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    bg_path = dbg_dir / "background.js"
+    bg_src = bg_path.read_text(encoding="utf-8").replace(
+        'const HOST_NAME = "com.pakdm.host";',
+        'const HOST_NAME = "com.pakdm.host.debug";',
+    )
+    bg_path.write_text(bg_src, encoding="utf-8")
+    print(f"[DBG] Isolated Debug Dir: {dbg_dir}")
+
 
 if __name__ == "__main__":
     main()

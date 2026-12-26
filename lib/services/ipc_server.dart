@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+
+import 'app_profile.dart';
 
 /// Token-protected localhost-only IPC server for PakDM internal multi-window
 /// popups and the Native Messaging bridge (`pak-nmhost`).
@@ -14,18 +17,19 @@ import 'dart:math';
 ///  - Enforces 64 KiB body cap, Protocol v3 versioning, and `requestId`
 ///    idempotency/deduplication on `/v3/rpc`.
 class LocalIpcServer {
-  static const int port = 41788;
+  static int get port => AppProfile.ipcPort;
   static const int protocolVersion = 3;
   static const int maxBodyBytes = 64 * 1024;
   static const int _maxDedupIds = 256;
 
   HttpServer? _server;
   String _token = '';
-  int _boundPort = port;
+  int _boundPort = 0;
   final LinkedHashMap<String, String> _recentRequestTasks =
       LinkedHashMap<String, String>();
 
-  final void Function(Map<String, dynamic> payload) onCapture;
+  final FutureOr<Map<String, dynamic>?> Function(Map<String, dynamic> payload)
+      onCapture;
   final Future<Map<String, dynamic>> Function(Map<String, dynamic> rpc)? onRpc;
   final Map<String, dynamic> Function()? getConfig;
   final void Function()? onExtensionPing;
@@ -62,16 +66,8 @@ class LocalIpcServer {
   }
 
   static Future<File> tokenFile() async {
-    final String base;
-    if (Platform.isWindows) {
-      base = Platform.environment['APPDATA'] ?? Directory.current.path;
-    } else {
-      final home = Platform.environment['HOME'] ?? Directory.current.path;
-      base = '$home/.local/share';
-    }
-    return File(
-      '$base${Platform.pathSeparator}pak_download_manager${Platform.pathSeparator}ipc_token',
-    );
+    final dir = await AppProfile.configDirectory();
+    return File('${dir.path}${Platform.pathSeparator}ipc_token');
   }
 
   static Future<String> readToken() async {
@@ -206,13 +202,17 @@ class LocalIpcServer {
         if (action == 'enqueueDownload' &&
             requestId.isNotEmpty &&
             _recentRequestTasks.containsKey(requestId)) {
+          final cached = _recentRequestTasks[requestId]!;
+          final isPending = cached.startsWith('cap_');
           await _sendJson(req.response, HttpStatus.ok, {
             'ok': true,
             'protocolVersion': protocolVersion,
-            'status': 'DUPLICATE_REQUEST',
-            'taskId': _recentRequestTasks[requestId],
-            'errorCode': 'DUPLICATE_REQUEST',
-            'message': 'Request already accepted.',
+            'status': isPending ? 'PENDING_CAPTURE' : 'DUPLICATE_REQUEST',
+            if (isPending) 'captureId': cached else 'taskId': cached,
+            'errorCode': isPending ? null : 'DUPLICATE_REQUEST',
+            'message': isPending
+                ? 'Capture popup already open for this request.'
+                : 'Request already accepted.',
           });
           return;
         }
@@ -229,10 +229,14 @@ class LocalIpcServer {
         }
 
         final rpcResp = await onRpc!(decoded);
-        if (action == 'enqueueDownload' &&
-            rpcResp['ok'] == true &&
-            rpcResp['taskId'] != null) {
-          _recordRequestId(requestId, rpcResp['taskId'].toString());
+        if (action == 'enqueueDownload' && rpcResp['ok'] == true) {
+          final realTask = rpcResp['taskId']?.toString();
+          final capId = rpcResp['captureId']?.toString();
+          if (realTask != null && realTask.isNotEmpty) {
+            _recordRequestId(requestId, realTask);
+          } else if (capId != null && capId.isNotEmpty) {
+            _recordRequestId(requestId, capId);
+          }
         }
         await _sendJson(req.response, HttpStatus.ok, rpcResp);
         return;
@@ -274,8 +278,20 @@ class LocalIpcServer {
         }
         final decoded = jsonDecode(body);
         if (decoded is Map<String, dynamic>) {
-          onCapture(decoded);
-          await _sendJson(req.response, HttpStatus.ok, {'ok': true});
+          final result = await onCapture(decoded);
+          if (result != null && result['ok'] == false) {
+            await _sendJson(
+              req.response,
+              HttpStatus.internalServerError,
+              result,
+            );
+            return;
+          }
+          await _sendJson(
+            req.response,
+            HttpStatus.ok,
+            result ?? const {'ok': true},
+          );
           return;
         }
       }

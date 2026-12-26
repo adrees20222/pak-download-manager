@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pak_download_manager/models/download_item.dart';
+import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 
 void main() {
@@ -114,5 +116,97 @@ void main() {
     expect(restored.segments.length, 2);
     expect(restored.segments[0].pos, 512);
     expect(restored.segments[1].pos, 1500);
+  });
+
+  test('Single ordered state writer handles 50 concurrent enqueues & 100 rapid pause/resume cleanly', () async {
+    final tmp = await Directory.systemTemp.createTemp('pakdm_state_writer_');
+    final dlDir = Directory('${tmp.path}${Platform.pathSeparator}downloads');
+    await dlDir.create(recursive: true);
+    AppProfile.setOverridesForTest(
+      isDebug: true,
+      supportDir: tmp.path,
+      configDir: tmp.path,
+    );
+    try {
+      final ctrl = DownloadController();
+      ctrl.defaultSaveDir = dlDir.path;
+      ctrl.queueOnlyMode = true;
+
+      // 50 concurrent durable enqueues (queued mode -> no network I/O)
+      final futures = List.generate(
+        50,
+        (i) => ctrl.addDownloadDurable(
+          url: 'https://example.com/file_$i.bin',
+          filename: 'file_$i.bin',
+          saveDir: dlDir.path,
+          startPaused: true,
+        ),
+      );
+      final ids = await Future.wait(futures);
+      expect(ids.every((id) => id > 0), isTrue);
+
+      // 100 rapid pause/resume state mutations on first item
+      final first = ctrl.findByUiId(ids.first)!;
+      for (var i = 0; i < 100; i++) {
+        first.status = i.isEven
+            ? DownloadItemStatus.queued
+            : DownloadItemStatus.paused;
+        ctrl.flushStateNow(); // intentionally unawaited burst
+      }
+      final ok = await ctrl.flushStateNow();
+      expect(ok, isTrue);
+
+      // Zero stale `.tmp` files left behind
+      final leftovers = tmp
+          .listSync()
+          .where((e) => e.path.endsWith('.tmp'))
+          .toList();
+      expect(leftovers, isEmpty);
+
+      // Valid JSON persisted containing all 50 unique tasks
+      final stateFile = File('${tmp.path}${Platform.pathSeparator}downloads_ui.json');
+      expect(await stateFile.exists(), isTrue);
+      final decoded = jsonDecode(await stateFile.readAsString()) as Map<String, dynamic>;
+      expect((decoded['items'] as List).length, 50);
+
+      ctrl.dispose();
+    } finally {
+      AppProfile.clearOverridesForTest();
+      await tmp.delete(recursive: true);
+    }
+  });
+
+  test('addDownloadDurable rolls back in-memory item and preserves previous state on write failure', () async {
+    final tmp = await Directory.systemTemp.createTemp('pakdm_state_fail_');
+    final dlDir = Directory('${tmp.path}${Platform.pathSeparator}downloads');
+    await dlDir.create(recursive: true);
+    // Point supportDir at an existing regular FILE so creating a child file fails deterministically!
+    final blocker = File('${tmp.path}${Platform.pathSeparator}not_a_dir');
+    await blocker.writeAsString('locked');
+    AppProfile.setOverridesForTest(
+      isDebug: true,
+      supportDir: blocker.path,
+      configDir: tmp.path,
+    );
+    try {
+      final ctrl = DownloadController();
+      ctrl.defaultSaveDir = dlDir.path;
+      ctrl.queueOnlyMode = true;
+
+      final id = await ctrl.addDownloadDurable(
+        url: 'https://example.com/secret.bin?token=do_not_log_me',
+        filename: 'secret.bin',
+        saveDir: dlDir.path,
+        startPaused: true,
+      );
+      expect(id, -1);
+      expect(ctrl.items, isEmpty);
+      expect(ctrl.lastStorageError, isNotNull);
+      expect(ctrl.lastStorageError!.contains('do_not_log_me'), isFalse);
+      ctrl.dispose();
+    } finally {
+      AppProfile.clearOverridesForTest();
+      await tmp.delete(recursive: true);
+    }
   });
 }

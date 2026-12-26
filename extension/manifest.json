@@ -15,6 +15,7 @@
     "contextMenus",
     "activeTab",
     "storage",
+    "alarms",
     "webRequest",
     "cookies",
     "tabs"

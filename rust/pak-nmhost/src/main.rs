@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! Native Messaging host for Chromium & Firefox Thin-Bridge Companion Extension.
 //!
 //! Strictly a thin validation & IPC bridge (no download engine, no yt-dlp, no
@@ -24,11 +25,13 @@ const MAX_FILENAME_BYTES: usize = 512;
 const MAX_HEADER_BYTES: usize = 2048;
 const MAX_COOKIE_BYTES: usize = 8192;
 const IPC_PORT: u16 = 41788;
+const DEBUG_IPC_PORT: u16 = 41789;
 
 const ALLOWED_ACTIONS: &[&str] = &[
     "status",
     "startApp",
     "enqueueDownload",
+    "getCaptureStatus",
     "openMain",
     "getConfig",
 ];
@@ -59,6 +62,8 @@ struct RpcResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     task_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    capture_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
@@ -74,6 +79,7 @@ impl RpcResponse {
             app_version: None,
             status: "ERROR".to_string(),
             task_id: None,
+            capture_id: None,
             error_code: Some(code.to_string()),
             message: Some(message.into()),
             config: None,
@@ -81,12 +87,32 @@ impl RpcResponse {
     }
 }
 
+fn is_debug_profile() -> bool {
+    if std::env::args().any(|a| a == "--debug") {
+        return true;
+    }
+    if let Ok(v) = std::env::var("PAKDM_DEBUG_PROFILE") {
+        let low = v.trim().to_ascii_lowercase();
+        if low == "1" || low == "true" {
+            return true;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) {
+            if stem.to_ascii_lowercase().contains("debug") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn ipc_port() -> u16 {
     std::env::var("PAKDM_IPC_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .filter(|&p| p > 0)
-        .unwrap_or(IPC_PORT)
+        .unwrap_or_else(|| if is_debug_profile() { DEBUG_IPC_PORT } else { IPC_PORT })
 }
 
 fn token_path() -> Option<PathBuf> {
@@ -95,10 +121,14 @@ fn token_path() -> Option<PathBuf> {
             return Some(PathBuf::from(override_path));
         }
     }
+    let dir_name = if is_debug_profile() {
+        "pak_download_manager_debug"
+    } else {
+        "pak_download_manager"
+    };
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA")
-            .map(|d| PathBuf::from(d).join("pak_download_manager").join("ipc_token"))
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(dir_name).join("ipc_token"))
     }
     #[cfg(not(windows))]
     {
@@ -106,7 +136,7 @@ fn token_path() -> Option<PathBuf> {
             PathBuf::from(h)
                 .join(".local")
                 .join("share")
-                .join("pak_download_manager")
+                .join(dir_name)
                 .join("ipc_token")
         })
     }
@@ -222,6 +252,20 @@ fn validate_request(raw: &[u8]) -> Result<RpcRequest, RpcResponse> {
                     "cookies exceeds 8 KiB size limit.",
                 ));
             }
+        }
+    } else if req.action == "getCaptureStatus" {
+        let cid = req
+            .payload
+            .as_object()
+            .and_then(|o| o.get("captureId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if cid.is_empty() || cid.len() > 128 {
+            return Err(RpcResponse::error(
+                "INVALID_REQUEST",
+                "Missing or invalid captureId.",
+            ));
         }
     }
 
@@ -351,6 +395,7 @@ fn handle_request(raw: &[u8]) -> RpcResponse {
                         app_version: None,
                         status: "APP_NOT_RUNNING".to_string(),
                         task_id: None,
+                        capture_id: None,
                         error_code: Some("APP_NOT_READY".to_string()),
                         message: Some("PakDM Desktop is installed but currently closed.".to_string()),
                         config: None,
@@ -362,6 +407,7 @@ fn handle_request(raw: &[u8]) -> RpcResponse {
                         app_version: None,
                         status: "APP_NOT_INSTALLED".to_string(),
                         task_id: None,
+                        capture_id: None,
                         error_code: Some("APP_NOT_INSTALLED".to_string()),
                         message: Some("PakDM Desktop executable not found.".to_string()),
                         config: None,

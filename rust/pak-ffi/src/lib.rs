@@ -1,14 +1,14 @@
 //! Thin C-ABI FFI bridge exposing `pak-core` to Flutter (`dart:ffi`).
 //! `pak-core` itself remains `#![deny(unsafe_code)]`.
 
-#![allow(unsafe_code)]
+#![allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 
 use pak_core::{
     adblock_engine, download_file, extract_remote_zip_entry, list_remote_zip, safe_extract_zip,
     torrent::{download_torrent_with_options, inspect_torrent},
     verify_file_digests, ArchiveGuardLimits, DownloadConfig, DownloadIdentity, DownloadRecord,
     DownloadStatus, EngineDb, InterruptionReason, ProgressSnapshot, RemoteZipEntry, Segment,
-    TorrentProgress,
+    SpeedLimiter, TorrentProgress,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 #[derive(Deserialize)]
 struct StartRequest {
@@ -67,9 +67,10 @@ enum FfiEvent {
 struct EngineHost {
     rt: Runtime,
     next_id: AtomicU64,
-    jobs: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    jobs: Mutex<HashMap<u64, (Arc<AtomicBool>, Arc<Notify>)>>,
     events: Mutex<VecDeque<FfiEvent>>,
     db: Mutex<Option<EngineDb>>,
+    global_limiter: Arc<SpeedLimiter>,
 }
 
 static HOST: OnceLock<EngineHost> = OnceLock::new();
@@ -84,7 +85,16 @@ fn host() -> &'static EngineHost {
         jobs: Mutex::new(HashMap::new()),
         events: Mutex::new(VecDeque::new()),
         db: Mutex::new(None),
+        global_limiter: Arc::new(SpeedLimiter::new(0)),
     })
+}
+
+/// Updates the process-wide aggregate bandwidth limit shared across all active
+/// native HTTP/HTTPS transfers (`0` = unlimited). Takes effect immediately on
+/// running jobs without restarting them.
+#[no_mangle]
+pub extern "C" fn pak_set_global_speed_limit(rate_bps: u64) {
+    host().global_limiter.set_rate(rate_bps);
 }
 
 fn push_event(ev: FfiEvent) {
@@ -107,8 +117,9 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
 
     let id = host().next_id.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(Notify::new());
     if let Ok(mut jobs) = host().jobs.lock() {
-        jobs.insert(id, cancel.clone());
+        jobs.insert(id, (cancel.clone(), cancel_notify.clone()));
     }
 
     #[cfg(unix)]
@@ -176,6 +187,8 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
         expected_identity,
         saved_segments,
         target_file,
+        global_limiter: Some(host().global_limiter.clone()),
+        cancel_notify: Some(cancel_notify),
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ProgressSnapshot>();
@@ -350,8 +363,9 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
 #[no_mangle]
 pub extern "C" fn pak_cancel_download(id: u64) -> bool {
     if let Ok(jobs) = host().jobs.lock() {
-        if let Some(flag) = jobs.get(&id) {
+        if let Some((flag, notify)) = jobs.get(&id) {
             flag.store(true, Ordering::Relaxed);
+            notify.notify_waiters();
             return true;
         }
     }
@@ -482,8 +496,9 @@ pub extern "C" fn pak_start_torrent(json_ptr: *const c_char) -> u64 {
 
     let id = host().next_id.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(Notify::new());
     if let Ok(mut jobs) = host().jobs.lock() {
-        jobs.insert(id, cancel.clone());
+        jobs.insert(id, (cancel.clone(), cancel_notify));
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<TorrentProgress>();
@@ -713,4 +728,183 @@ pub extern "C" fn pak_verify_ed25519(
     let msg = unsafe { CStr::from_ptr(msg_ptr) }.to_bytes();
     let sig = unsafe { CStr::from_ptr(sig_ptr) }.to_string_lossy();
     pak_core::rules::verify_ed25519_raw(&pk, msg, &sig)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn poll_events_vec() -> Vec<serde_json::Value> {
+        let ptr = pak_poll_events();
+        assert!(!ptr.is_null());
+        let raw = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        pak_free_string(ptr);
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    #[test]
+    fn ffi_start_progress_complete_cancel_error_and_handle_cleanup() {
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 229) as u8).collect();
+        let data = Arc::new(payload.clone());
+
+        let url = host().rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let d = data.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let bytes = d.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = match sock.read(&mut buf).await {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("GET /missing") {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        let total = bytes.len();
+                        let mut range_hdr = None;
+                        for line in req.lines() {
+                            if line.to_ascii_lowercase().starts_with("range:") {
+                                range_hdr = Some(line[6..].trim().to_string());
+                            }
+                        }
+                        if let Some(r) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string)) {
+                            let parts: Vec<&str> = r.split('-').collect();
+                            let s: usize = parts[0].parse().unwrap_or(0);
+                            let e: usize = parts
+                                .get(1)
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(total - 1)
+                                .min(total - 1);
+                            let slice = &bytes[s..=e];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: \"ffi-v1\"\r\nConnection: close\r\n\r\n",
+                                slice.len(), s, e, total
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                            return;
+                        }
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"ffi-v1\"\r\nConnection: close\r\n\r\n",
+                            total
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&bytes).await;
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{}", addr.port())
+        });
+
+        let dir = std::env::temp_dir().join(format!("pak_ffi_int_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let _ = poll_events_vec();
+        pak_set_global_speed_limit(0);
+
+        // 1. Invalid inputs return 0 safely
+        assert_eq!(pak_start_download(std::ptr::null()), 0);
+        let bad_json = CString::new("{invalid").unwrap();
+        assert_eq!(pak_start_download(bad_json.as_ptr()), 0);
+        assert!(!pak_cancel_download(999_999));
+
+        // 2. Valid download completes with exact bytes
+        let req1 = CString::new(
+            serde_json::json!({
+                "task_id": 1001,
+                "url": format!("{url}/ok.bin"),
+                "save_dir": dir.to_string_lossy(),
+                "filename": "ok.bin",
+                "max_connections": 2
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let id1 = pak_start_download(req1.as_ptr());
+        assert!(id1 > 0);
+
+        let mut completed = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !completed {
+            for ev in poll_events_vec() {
+                if ev["id"].as_u64() == Some(id1) && ev["type"] == "completed" {
+                    completed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(completed, "FFI download did not emit completed event");
+        assert_eq!(std::fs::read(dir.join("ok.bin")).unwrap(), payload);
+
+        // 3. 404 error emits structured failed event
+        let req_err = CString::new(
+            serde_json::json!({
+                "task_id": 1002,
+                "url": format!("{url}/missing"),
+                "save_dir": dir.to_string_lossy(),
+                "filename": "missing.bin"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let id_err = pak_start_download(req_err.as_ptr());
+        assert!(id_err > 0);
+
+        let mut failed_reason = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && failed_reason.is_empty() {
+            for ev in poll_events_vec() {
+                if ev["id"].as_u64() == Some(id_err) && ev["type"] == "failed" {
+                    failed_reason = ev["reason"]["kind"].as_str().unwrap_or("").to_string();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(failed_reason, "not_found");
+
+        // 4. Throttled cancel wakes promptly & cleans up handle
+        pak_set_global_speed_limit(4096);
+        let req_cancel = CString::new(
+            serde_json::json!({
+                "task_id": 1003,
+                "url": format!("{url}/slow.bin"),
+                "save_dir": dir.to_string_lossy(),
+                "filename": "slow.bin",
+                "max_connections": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let id_cancel = pak_start_download(req_cancel.as_ptr());
+        assert!(id_cancel > 0);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(pak_cancel_download(id_cancel));
+
+        let mut cancelled = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !cancelled {
+            for ev in poll_events_vec() {
+                if ev["id"].as_u64() == Some(id_cancel) && ev["type"] == "cancelled" {
+                    cancelled = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cancelled, "FFI throttled download did not cancel promptly");
+        assert!(!pak_cancel_download(id_cancel));
+
+        pak_set_global_speed_limit(0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

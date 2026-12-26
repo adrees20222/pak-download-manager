@@ -224,6 +224,33 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     }
   }
 
+  Future<void> _dismissPopup() async {
+    final captureId = widget.payload['captureId']?.toString();
+    if (captureId != null && captureId.isNotEmpty) {
+      try {
+        final token = await LocalIpcServer.readToken();
+        final client = HttpClient();
+        final req = await client.postUrl(
+          Uri.parse('http://127.0.0.1:${LocalIpcServer.port}/action'),
+        );
+        req.headers.contentType = ContentType.json;
+        if (token.isNotEmpty) req.headers.set('x-pak-token', token);
+        req.write(jsonEncode({
+          'action': 'capture_dismissed',
+          'captureId': captureId,
+        }));
+        final resp = await req.close().timeout(const Duration(seconds: 2));
+        await resp.drain<void>();
+        client.close(force: true);
+      } catch (_) {}
+    }
+    if (widget.windowController != null) {
+      await widget.windowController!.hide();
+    } else {
+      exit(0);
+    }
+  }
+
   Future<void> _startDownload({bool queueOnly = false}) async {
     if (_submitting) return;
     setState(() => _submitting = true);
@@ -259,6 +286,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           _inspect!.playlistEntries.isNotEmpty) {
         req.write(jsonEncode({
           'confirmed': true,
+          'captureId': widget.payload['captureId']?.toString(),
           'kind': 'media_playlist',
           'url': _urlCtrl.text.trim(),
           'saveDir': saveDir.isNotEmpty ? saveDir : null,
@@ -272,6 +300,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
         final useFmtHeaders = fmtUa != null && fmtUa.isNotEmpty;
         req.write(jsonEncode({
           'confirmed': true,
+          'captureId': widget.payload['captureId']?.toString(),
           'kind': _kind == 'torrent' ? 'torrent' : 'download',
           'url': targetUrl,
           'filename': filename.isNotEmpty ? filename : null,
@@ -351,13 +380,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           IconButton(
             tooltip: 'Close',
             icon: const Icon(Icons.close),
-            onPressed: () {
-              if (widget.windowController != null) {
-                widget.windowController!.hide();
-              } else {
-                exit(0);
-              }
-            },
+            onPressed: _submitting ? null : _dismissPopup,
           ),
         ],
       ),
@@ -515,11 +538,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
                 TextButton(
-                  onPressed: _submitting
-                      ? null
-                      : () => widget.windowController != null
-                          ? widget.windowController!.hide()
-                          : exit(0),
+                  onPressed: _submitting ? null : _dismissPopup,
                   child: const Text('Cancel'),
                 ),
                 const SizedBox(width: 8),

@@ -1,10 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
 
-/// Manages browser-specific Native Messaging host manifests (`com.pakdm.host`)
+import 'app_profile.dart';
+
+/// Manages browser-specific Native Messaging host manifests (`com.pakdm.host`
+/// in production, `com.pakdm.host.debug` in isolated debug mode)
 /// for Chrome, Microsoft Edge, Brave, and Mozilla Firefox.
 class NativeHostService {
-  static const String hostName = 'com.pakdm.host';
+  static String get hostName => AppProfile.nativeHostName;
   static const String firefoxAddonId = 'pakdm@madreesdigipro.com';
 
   /// Permanent deterministic Full/Bundled Chromium Extension ID (derived from
@@ -20,27 +23,21 @@ class NativeHostService {
   static bool isValidChromiumExtensionId(String raw) =>
       _chromiumIdRe.hasMatch(raw.trim().toLowerCase());
 
-  static Future<Directory> configDir() async {
-    final String base;
-    if (Platform.isWindows) {
-      base = Platform.environment['APPDATA'] ?? Directory.current.path;
-    } else {
-      final home = Platform.environment['HOME'] ?? Directory.current.path;
-      base = '$home/.local/share';
-    }
-    final dir = Directory('$base${Platform.pathSeparator}pak_download_manager');
-    await dir.create(recursive: true);
-    return dir;
-  }
+  static Future<Directory> configDir() => AppProfile.configDirectory();
 
   static String? resolveHostBinaryPath() {
     if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
       return null;
     }
+    final isDbg = AppProfile.isDebugProfile;
     final binName = Platform.isWindows ? 'pak-nmhost.exe' : 'pak-nmhost';
+    final dbgName = Platform.isWindows ? 'pak-nmhost-debug.exe' : 'pak-nmhost-debug';
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final candidates = [
+      if (isDbg) '$exeDir${Platform.pathSeparator}$dbgName',
       '$exeDir${Platform.pathSeparator}$binName',
+      if (isDbg)
+        '${Directory.current.path}${Platform.pathSeparator}rust${Platform.pathSeparator}target${Platform.pathSeparator}debug${Platform.pathSeparator}$binName',
       '${Directory.current.path}${Platform.pathSeparator}rust${Platform.pathSeparator}target${Platform.pathSeparator}release${Platform.pathSeparator}$binName',
     ];
     for (final p in candidates) {
@@ -100,32 +97,52 @@ class NativeHostService {
     }
 
     final dir = await configDir();
+    // In debug profile, copy the binary under a `-debug` filename inside the
+    // isolated debug config directory so `pak-nmhost` automatically switches
+    // to debug port 41789 + debug token without touching production `com.pakdm.host`.
+    var effectiveHostExe = hostExe;
+    if (AppProfile.isDebugProfile &&
+        !hostExe.toLowerCase().contains('debug')) {
+      final dbgCopy = File(
+        '${dir.path}${Platform.pathSeparator}${Platform.isWindows ? 'pak-nmhost-debug.exe' : 'pak-nmhost-debug'}',
+      );
+      try {
+        await File(hostExe).copy(dbgCopy.path);
+        effectiveHostExe = dbgCopy.path;
+      } catch (_) {}
+    }
+
     final idsFile =
         File('${dir.path}${Platform.pathSeparator}paired_extension_ids.json');
     await idsFile.writeAsString(jsonEncode(ids.toList()), flush: true);
 
+    final activeHost = hostName;
     final firefoxManifestPath =
-        '${dir.path}${Platform.pathSeparator}com.pakdm.host.firefox.json';
+        '${dir.path}${Platform.pathSeparator}$activeHost.firefox.json';
     final firefoxJson = const JsonEncoder.withIndent('  ').convert({
-      'name': hostName,
-      'description': 'Pak Download Manager Native Messaging Host (Firefox)',
-      'path': hostExe,
+      'name': activeHost,
+      'description': AppProfile.isDebugProfile
+          ? 'Pak Download Manager Native Messaging Host [DEBUG] (Firefox)'
+          : 'Pak Download Manager Native Messaging Host (Firefox)',
+      'path': effectiveHostExe,
       'type': 'stdio',
       'allowed_extensions': [firefoxAddonId],
     });
     await File(firefoxManifestPath).writeAsString('$firefoxJson\n', flush: true);
     await _regSetDefault(
-      r'HKCU\Software\Mozilla\NativeMessagingHosts\com.pakdm.host',
+      'HKCU\\Software\\Mozilla\\NativeMessagingHosts\\$activeHost',
       firefoxManifestPath,
     );
 
     if (ids.isNotEmpty) {
       final chromiumManifestPath =
-          '${dir.path}${Platform.pathSeparator}com.pakdm.host.chromium.json';
+          '${dir.path}${Platform.pathSeparator}$activeHost.chromium.json';
       final chromiumJson = const JsonEncoder.withIndent('  ').convert({
-        'name': hostName,
-        'description': 'Pak Download Manager Native Messaging Host (Chromium)',
-        'path': hostExe,
+        'name': activeHost,
+        'description': AppProfile.isDebugProfile
+            ? 'Pak Download Manager Native Messaging Host [DEBUG] (Chromium)'
+            : 'Pak Download Manager Native Messaging Host (Chromium)',
+        'path': effectiveHostExe,
         'type': 'stdio',
         'allowed_origins': ids.map((id) => 'chrome-extension://$id/').toList(),
       });
@@ -133,9 +150,9 @@ class NativeHostService {
           .writeAsString('$chromiumJson\n', flush: true);
 
       for (final regKey in [
-        r'HKCU\Software\Google\Chrome\NativeMessagingHosts\com.pakdm.host',
-        r'HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.pakdm.host',
-        r'HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.pakdm.host',
+        'HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\$activeHost',
+        'HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\$activeHost',
+        'HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\$activeHost',
       ]) {
         await _regSetDefault(regKey, chromiumManifestPath);
       }

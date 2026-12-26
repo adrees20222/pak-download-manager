@@ -13,7 +13,7 @@ void main() {
     setUp(() async {
       enqueueCalls = 0;
       server = LocalIpcServer(
-        onCapture: (_) {},
+        onCapture: (_) => null,
         onRpc: (rpc) async {
           final action = rpc['action']?.toString() ?? '';
           final payload = rpc['payload'] is Map
@@ -170,6 +170,70 @@ void main() {
         expect(resp.headers.value(HttpHeaders.transferEncodingHeader), isNull);
       } finally {
         client.close(force: true);
+      }
+    });
+
+    test('deduplicates PENDING_CAPTURE requestId without creating duplicate popup', () async {
+      final capServer = LocalIpcServer(
+        onCapture: (p) async => p['fail'] == true
+            ? {'ok': false, 'error': 'disk full'}
+            : {'ok': true, 'taskId': '99'},
+        onRpc: (rpc) async {
+          if (rpc['action'] == 'enqueueDownload') {
+            return {
+              'ok': true,
+              'protocolVersion': 3,
+              'status': 'PENDING_CAPTURE',
+              'captureId': 'cap_test_1',
+            };
+          }
+          return {'ok': false, 'protocolVersion': 3, 'status': 'ERROR'};
+        },
+      );
+      await capServer.start(listenPort: 0, overrideToken: 'b' * 64);
+      try {
+        Future<({int status, String body})> postPath(String path, Object body) async {
+          final c = HttpClient();
+          try {
+            final req = await c.postUrl(
+              Uri.parse('http://127.0.0.1:${capServer.boundPort}$path'),
+            );
+            req.headers.contentType = ContentType.json;
+            req.headers.set('x-pak-token', capServer.token);
+            req.write(jsonEncode(body));
+            final r = await req.close();
+            final t = await utf8.decoder.bind(r).join();
+            return (status: r.statusCode, body: t);
+          } finally {
+            c.close(force: true);
+          }
+        }
+
+        final first = await postPath('/v3/rpc', {
+          'protocolVersion': 3,
+          'requestId': 'pending-1',
+          'action': 'enqueueDownload',
+          'payload': {'url': 'https://example.com/big.zip', 'source': 'auto_capture'},
+        });
+        final j1 = jsonDecode(first.body) as Map<String, dynamic>;
+        expect(j1['status'], 'PENDING_CAPTURE');
+        expect(j1['captureId'], 'cap_test_1');
+
+        final replay = await postPath('/v3/rpc', {
+          'protocolVersion': 3,
+          'requestId': 'pending-1',
+          'action': 'enqueueDownload',
+          'payload': {'url': 'https://example.com/big.zip', 'source': 'auto_capture'},
+        });
+        final j2 = jsonDecode(replay.body) as Map<String, dynamic>;
+        expect(j2['status'], 'PENDING_CAPTURE');
+        expect(j2['captureId'], 'cap_test_1');
+
+        // /capture failure maps cleanly to HTTP 500
+        final failCap = await postPath('/capture', {'confirmed': true, 'fail': true});
+        expect(failCap.status, HttpStatus.internalServerError);
+      } finally {
+        await capServer.stop();
       }
     });
   });

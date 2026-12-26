@@ -328,6 +328,192 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
+const PENDING_CAPTURES_KEY = "pakdmPendingCaptures";
+const PENDING_WATCHDOG_ALARM = "pakdm-pending-watchdog";
+const PENDING_TTL_MS = 90000;
+
+/**
+ * Only real numeric PakDM task IDs authorize cancelling a browser download.
+ * Legacy synthetic `capture_*` IDs from older desktop builds are strictly rejected.
+ */
+function isValidCommittedTaskId(taskId) {
+  return typeof taskId === "string" && /^\d+$/.test(taskId.trim());
+}
+
+async function loadPendingCaptures() {
+  try {
+    const res = await chrome.storage.local.get({ [PENDING_CAPTURES_KEY]: {} });
+    const map = res?.[PENDING_CAPTURES_KEY];
+    return map && typeof map === "object" ? map : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+/**
+ * Persists ONLY minimal non-sensitive metadata (`downloadId`, `createdAt`) in
+ * `chrome.storage.local` so pending captures survive both MV3 service worker
+ * termination AND full browser restart — never persisting URLs or cookies.
+ */
+async function savePendingCapture(captureId, downloadId) {
+  const map = await loadPendingCaptures();
+  map[captureId] = { downloadId, createdAt: Date.now() };
+  await chrome.storage.local.set({ [PENDING_CAPTURES_KEY]: map });
+  if (chrome.alarms) {
+    try {
+      chrome.alarms.create(PENDING_WATCHDOG_ALARM, { periodInMinutes: 0.5 });
+    } catch (_) {}
+  }
+}
+
+async function removePendingCapture(captureId) {
+  const map = await loadPendingCaptures();
+  if (!(captureId in map)) return;
+  delete map[captureId];
+  await chrome.storage.local.set({ [PENDING_CAPTURES_KEY]: map });
+  if (Object.keys(map).length === 0 && chrome.alarms) {
+    try {
+      chrome.alarms.clear(PENDING_WATCHDOG_ALARM);
+    } catch (_) {}
+  }
+}
+
+async function safeGetDownloadItem(downloadId) {
+  if (!chrome.downloads?.search) return null;
+  try {
+    const found = await chrome.downloads.search({ id: downloadId });
+    return Array.isArray(found) && found.length > 0 ? found[0] : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function safePauseBrowserDownload(downloadId) {
+  if (!chrome.downloads?.pause) return false;
+  try {
+    await chrome.downloads.pause(downloadId);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function safeResumeBrowserDownload(downloadId) {
+  if (!chrome.downloads?.resume) return;
+  try {
+    const cur = await safeGetDownloadItem(downloadId);
+    if (cur && cur.state === "in_progress" && cur.paused) {
+      await chrome.downloads.resume(downloadId);
+    }
+  } catch (_) {}
+}
+
+async function safeCancelBrowserDownload(downloadId) {
+  try {
+    const cur = await safeGetDownloadItem(downloadId);
+    if (cur && cur.state === "complete") {
+      return; // Already finished in browser — do not erase user's completed file.
+    }
+    await chrome.downloads.cancel(downloadId);
+    await chrome.downloads.erase({ id: downloadId });
+  } catch (_) {}
+}
+
+async function reconcilePendingCaptures() {
+  const map = await loadPendingCaptures();
+  const entries = Object.entries(map);
+  if (entries.length === 0) return;
+  const now = Date.now();
+
+  for (const [captureId, meta] of entries) {
+    const dlId = meta?.downloadId;
+    const age = now - (Number(meta?.createdAt) || 0);
+    if (typeof dlId !== "number") {
+      await removePendingCapture(captureId);
+      continue;
+    }
+
+    const cur = await safeGetDownloadItem(dlId);
+    if (!cur || cur.state === "complete" || cur.state === "interrupted") {
+      await removePendingCapture(captureId);
+      continue;
+    }
+
+    const statusResp = await sendNativeRpc("getCaptureStatus", { captureId }, 3000);
+    if (
+      statusResp?.ok === true &&
+      statusResp.status === "COMMITTED" &&
+      isValidCommittedTaskId(statusResp.taskId)
+    ) {
+      await removePendingCapture(captureId);
+      await safeCancelBrowserDownload(dlId);
+      continue;
+    }
+
+    if (
+      statusResp?.ok === true &&
+      statusResp.status === "PENDING_CAPTURE" &&
+      age < PENDING_TTL_MS
+    ) {
+      continue; // Still awaiting user decision in open Capture Popup.
+    }
+
+    // Dismissed, desktop crashed/closed, browser restarted, or TTL expired:
+    // recover by resuming the paused browser download cleanly!
+    await removePendingCapture(captureId);
+    await safeResumeBrowserDownload(dlId);
+  }
+}
+
+async function awaitPendingCapture(captureId, downloadId) {
+  const deadline = Date.now() + PENDING_TTL_MS;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 600));
+    const map = await loadPendingCaptures();
+    if (!(captureId in map)) return; // Already resolved by watchdog/reconciler.
+
+    const cur = await safeGetDownloadItem(downloadId);
+    if (!cur || cur.state === "complete" || cur.state === "interrupted") {
+      await removePendingCapture(captureId);
+      return;
+    }
+
+    const st = await sendNativeRpc("getCaptureStatus", { captureId }, 3000);
+    if (
+      st?.ok === true &&
+      st.status === "COMMITTED" &&
+      isValidCommittedTaskId(st.taskId)
+    ) {
+      await removePendingCapture(captureId);
+      await safeCancelBrowserDownload(downloadId);
+      return;
+    }
+    if (st?.ok === true && st.status === "PENDING_CAPTURE") {
+      continue;
+    }
+
+    // DISMISSED, ERROR, UNKNOWN_CAPTURE, or desktop died: resume browser download!
+    await removePendingCapture(captureId);
+    await safeResumeBrowserDownload(downloadId);
+    return;
+  }
+
+  // Timeout fallback: recover browser download cleanly.
+  await removePendingCapture(captureId);
+  await safeResumeBrowserDownload(downloadId);
+}
+
+if (chrome.alarms?.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm?.name === PENDING_WATCHDOG_ALARM) {
+      reconcilePendingCaptures().catch(() => {});
+    }
+  });
+}
+
+// Reconcile immediately on service worker wake & browser restart.
+reconcilePendingCaptures().catch(() => {});
+
 // --- Instant Browser Download Auto-Capture (ON by default) ---
 chrome.storage.local.get({ autoCaptureEnabled: true }, (res) => {
   autoCaptureEnabled = Boolean(res.autoCaptureEnabled);
@@ -342,6 +528,7 @@ chrome.storage.onChanged.addListener((changes) => {
 if (chrome.downloads?.onCreated) {
   chrome.downloads.onCreated.addListener(async (item) => {
     if (!autoCaptureEnabled) return;
+    if (item.state === "complete") return; // Never duplicate an already-finished download.
     const targetUrl = item?.finalUrl || item?.url || "";
     if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
       return; // Never intercept blob:, data:, or file: downloads
@@ -359,6 +546,9 @@ if (chrome.downloads?.onCreated) {
       : "";
     const cookies = await getScopedCookieHeader(targetUrl);
 
+    // Pause browser download while PakDM handles durable persistence / popup confirmation.
+    const pausedByUs = await safePauseBrowserDownload(item.id);
+
     const resp = await sendNativeRpc("enqueueDownload", {
       url: targetUrl,
       kind: ext === "torrent" ? "torrent" : "download",
@@ -370,12 +560,34 @@ if (chrome.downloads?.onCreated) {
       source: "auto_capture"
     });
 
-    // Strict durable-accept-before-cancel contract:
-    if (resp && resp.ok === true && resp.status === "TASK_ACCEPTED" && resp.taskId) {
-      try {
-        await chrome.downloads.cancel(item.id);
-        await chrome.downloads.erase({ id: item.id });
-      } catch (_) {}
+    // 1. Silent auto-capture mode: durably persisted with real numeric taskId.
+    if (
+      resp &&
+      resp.ok === true &&
+      resp.status === "TASK_ACCEPTED" &&
+      isValidCommittedTaskId(resp.taskId)
+    ) {
+      await safeCancelBrowserDownload(item.id);
+      return;
+    }
+
+    // 2. Capture Popup mode: wait for explicit user decision & durable commit.
+    if (
+      resp &&
+      resp.ok === true &&
+      resp.status === "PENDING_CAPTURE" &&
+      typeof resp.captureId === "string" &&
+      resp.captureId.length > 0
+    ) {
+      await savePendingCapture(resp.captureId, item.id);
+      await awaitPendingCapture(resp.captureId, item.id);
+      return;
+    }
+
+    // 3. Any error, timeout, desktop closed, or legacy synthetic `capture_*` ID:
+    // keep/resume the original browser download so zero downloads are ever lost!
+    if (pausedByUs) {
+      await safeResumeBrowserDownload(item.id);
     }
   });
 }
@@ -395,10 +607,12 @@ chrome.runtime.onInstalled.addListener(() => {
     });
   });
   syncDesktopConfig().catch(() => {});
+  reconcilePendingCaptures().catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
   syncDesktopConfig().catch(() => {});
+  reconcilePendingCaptures().catch(() => {});
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {

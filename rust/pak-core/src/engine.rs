@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use url::Url;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DownloadConfig {
     pub url: String,
     pub save_dir: PathBuf,
@@ -35,6 +35,22 @@ pub struct DownloadConfig {
     pub saved_segments: Option<Vec<Segment>>,
     /// Pre-opened target file (e.g. Android `ParcelFileDescriptor.detachFd()`).
     pub target_file: Option<Arc<std::fs::File>>,
+    /// Optional process-wide shared bandwidth limiter across active transfers.
+    pub global_limiter: Option<Arc<SpeedLimiter>>,
+    /// Optional external cancellation wake signal for immediate worker wakeup.
+    pub cancel_notify: Option<Arc<Notify>>,
+}
+
+impl std::fmt::Debug for DownloadConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadConfig")
+            .field("url", &self.url)
+            .field("save_dir", &self.save_dir)
+            .field("filename", &self.filename)
+            .field("max_connections", &self.max_connections)
+            .field("speed_limit_bps", &self.speed_limit_bps)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for DownloadConfig {
@@ -53,6 +69,8 @@ impl Default for DownloadConfig {
             expected_identity: None,
             saved_segments: None,
             target_file: None,
+            global_limiter: None,
+            cancel_notify: None,
         }
     }
 }
@@ -124,6 +142,20 @@ fn common_headers(cfg: &DownloadConfig) -> HeaderMap {
         }
     }
     headers
+}
+
+fn parse_content_range_bounds(val: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = val.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    Some((start, end, total))
 }
 
 fn parse_total_from_content_range(val: &str) -> Option<u64> {
@@ -231,6 +263,7 @@ struct WorkerCtx {
     planner: Mutex<SegmentPlanner>,
     limiter: SpeedLimiter,
     cancel: Arc<AtomicBool>,
+    done_notify: Arc<Notify>,
     start_instant: Instant,
 }
 
@@ -293,7 +326,7 @@ pub async fn download_file(
 
     if let Some(ref ext_file) = cfg.target_file {
         if let Some(size) = probe.total_size {
-            let _ = ext_file.set_len(size);
+            ext_file.set_len(size)?;
         }
     } else {
         tokio::fs::create_dir_all(&cfg.save_dir).await?;
@@ -306,6 +339,35 @@ pub async fn download_file(
         if let Some(size) = probe.total_size {
             file.set_len(size).await?;
         }
+        file.sync_data().await?;
+    }
+
+    // Handle exact 0-byte files cleanly without issuing any extra GET request.
+    if probe.total_size == Some(0) {
+        if let Some(ref tx) = progress_tx {
+            let _ = tx.send(ProgressSnapshot {
+                downloaded_bytes: 0,
+                total_bytes: Some(0),
+                speed_bps: 0,
+                active_connections: 0,
+                segments: vec![Segment {
+                    id: 0,
+                    start: 0,
+                    pos: 0,
+                    end: 0,
+                    busy: false,
+                    last_progress_ms: 0,
+                }],
+                identity: Some(identity),
+            });
+        }
+        if !using_external_fd {
+            if let Some(ref expected) = cfg.expected_sha256 {
+                verify_sha256(&part_path, expected).await?;
+            }
+            tokio::fs::rename(&part_path, &final_path).await?;
+        }
+        return Ok(final_path);
     }
 
     let validator = identity.strong_validator().unwrap_or("").to_string();
@@ -332,6 +394,11 @@ pub async fn download_file(
         });
     }
 
+    let done_notify = cfg
+        .cancel_notify
+        .clone()
+        .unwrap_or_else(|| Arc::new(Notify::new()));
+
     let ctx = Arc::new(WorkerCtx {
         client,
         cfg,
@@ -342,18 +409,29 @@ pub async fn download_file(
         planner: Mutex::new(planner),
         limiter: SpeedLimiter::new(0),
         cancel: cancel.clone(),
+        done_notify: done_notify.clone(),
         start_instant: Instant::now(),
     });
     ctx.limiter.set_rate(ctx.cfg.speed_limit_bps);
 
-    // Adaptive startup: begin with up to 4 workers and ramp up remaining workers only if large & resumable.
+    // Adaptive startup: begin with up to 4 workers and ramp up remaining workers
+    // only if large & resumable, waking immediately via `done_notify` on finish/cancel.
     let initial_conns = target_conns.min(4);
     let mut handles = Vec::new();
     for worker_idx in 0..initial_conns {
         let c = ctx.clone();
         handles.push(tokio::spawn(async move {
             if worker_idx > 0 {
-                tokio::time::sleep(Duration::from_millis((worker_idx as u64) * 60)).await;
+                let delay = Duration::from_millis((worker_idx as u64) * 60);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = c.done_notify.notified() => {
+                        return Ok(());
+                    }
+                }
+            }
+            if c.cancel.load(Ordering::Relaxed) {
+                return Ok(());
             }
             run_worker(c).await
         }));
@@ -362,7 +440,14 @@ pub async fn download_file(
         for worker_idx in initial_conns..target_conns {
             let c = ctx.clone();
             handles.push(tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(600 + ((worker_idx - initial_conns) as u64) * 80)).await;
+                let delay =
+                    Duration::from_millis(600 + ((worker_idx - initial_conns) as u64) * 80);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = c.done_notify.notified() => {
+                        return Ok(());
+                    }
+                }
                 if c.cancel.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -371,7 +456,8 @@ pub async fn download_file(
         }
     }
 
-    // Progress reporter loop while workers run.
+    // Progress reporter loop + external cancel watcher so delayed/throttled
+    // workers wake promptly even if cancel_notify wasn't signalled directly.
     let reporter_ctx = ctx.clone();
     let total_size = probe.total_size;
     let reporter_tx = progress_tx.clone();
@@ -380,8 +466,14 @@ pub async fn download_file(
         let mut last_bytes = 0u64;
         let mut last_tick = Instant::now();
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                _ = reporter_ctx.done_notify.notified() => {
+                    break;
+                }
+            }
             if reporter_ctx.cancel.load(Ordering::Relaxed) {
+                reporter_ctx.done_notify.notify_waiters();
                 break;
             }
             let (done, active, segs, all_done) = {
@@ -389,23 +481,28 @@ pub async fn download_file(
                 let active = p.segments.iter().filter(|s| s.busy).count();
                 (p.total_downloaded(), active, p.segments.clone(), p.all_done())
             };
-            let elapsed = last_tick.elapsed().as_secs_f64().max(0.001);
-            let speed = ((done.saturating_sub(last_bytes)) as f64 / elapsed) as u64;
-            last_bytes = done;
-            last_tick = Instant::now();
-
-            if let Some(ref tx) = reporter_tx {
-                let _ = tx.send(ProgressSnapshot {
-                    downloaded_bytes: done,
-                    total_bytes: total_size,
-                    speed_bps: speed,
-                    active_connections: active,
-                    segments: segs,
-                    identity: Some(reporter_identity.clone()),
-                });
+            if all_done {
+                reporter_ctx.done_notify.notify_waiters();
             }
-            if all_done || active == 0 {
-                break;
+            let elapsed = last_tick.elapsed().as_secs_f64();
+            if elapsed >= 0.24 || all_done {
+                let speed = ((done.saturating_sub(last_bytes)) as f64 / elapsed.max(0.001)) as u64;
+                last_bytes = done;
+                last_tick = Instant::now();
+
+                if let Some(ref tx) = reporter_tx {
+                    let _ = tx.send(ProgressSnapshot {
+                        downloaded_bytes: done,
+                        total_bytes: total_size,
+                        speed_bps: speed,
+                        active_connections: active,
+                        segments: segs,
+                        identity: Some(reporter_identity.clone()),
+                    });
+                }
+                if all_done {
+                    break;
+                }
             }
         }
     });
@@ -418,24 +515,34 @@ pub async fn download_file(
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
+                ctx.done_notify.notify_waiters();
             }
-            Err(_) => {}
+            Err(join_err) => {
+                if first_err.is_none() {
+                    first_err = Some(PakError::Io(std::io::Error::other(format!(
+                        "Download worker terminated abnormally: {join_err}"
+                    ))));
+                }
+                ctx.done_notify.notify_waiters();
+            }
         }
     }
+    ctx.done_notify.notify_waiters();
     reporter.abort();
 
-    // Emit final flushed checkpoint snapshot after all workers have flushed disk buffers.
+    // Emit final flushed checkpoint snapshot after all workers have joined and flushed.
+    let (final_done, final_all_done, final_segs) = {
+        let p = ctx.planner.lock().await;
+        (p.total_downloaded(), p.all_done(), p.segments.clone())
+    };
+    let final_total = total_size.or_else(|| if final_all_done { Some(final_done) } else { None });
     if let Some(ref tx) = progress_tx {
-        let (done, segs) = {
-            let p = ctx.planner.lock().await;
-            (p.total_downloaded(), p.segments.clone())
-        };
         let _ = tx.send(ProgressSnapshot {
-            downloaded_bytes: done,
-            total_bytes: total_size,
+            downloaded_bytes: final_done,
+            total_bytes: final_total,
             speed_bps: 0,
             active_connections: 0,
-            segments: segs,
+            segments: final_segs,
             identity: Some(identity.clone()),
         });
     }
@@ -447,7 +554,25 @@ pub async fn download_file(
         return Err(err);
     }
 
-    if !using_external_fd {
+    // Strict completion invariant: NEVER publish an incomplete file!
+    if !final_all_done {
+        return Err(PakError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Download ended before all byte ranges were completed.",
+        )));
+    }
+    if let Some(expected_total) = total_size {
+        if final_done != expected_total {
+            return Err(PakError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("Incomplete transfer: received {final_done} of {expected_total} bytes."),
+            )));
+        }
+    }
+
+    if let Some(ref ext_file) = ctx.cfg.target_file {
+        ext_file.sync_data()?;
+    } else {
         if let Some(ref expected) = ctx.cfg.expected_sha256 {
             verify_sha256(&part_path, expected).await?;
         }
@@ -465,12 +590,18 @@ async fn run_worker(ctx: Arc<WorkerCtx>) -> Result<(), PakError> {
         let seg_idx = {
             let mut p = ctx.planner.lock().await;
             if p.all_done() {
+                drop(p);
+                ctx.done_notify.notify_waiters();
                 return Ok(());
             }
             p.claim_or_split(ctx.now_ms(), DEFAULT_MIN_SPLIT_BYTES)
         };
 
         let Some(idx) = seg_idx else {
+            let all_done = ctx.planner.lock().await.all_done();
+            if all_done {
+                ctx.done_notify.notify_waiters();
+            }
             return Ok(());
         };
 
@@ -482,13 +613,21 @@ async fn run_worker(ctx: Arc<WorkerCtx>) -> Result<(), PakError> {
         if start_pos >= end_pos {
             let mut p = ctx.planner.lock().await;
             p.segments[idx].busy = false;
+            if p.all_done() {
+                drop(p);
+                ctx.done_notify.notify_waiters();
+            }
             continue;
         }
 
         let res = fetch_segment(&ctx, idx, start_pos, end_pos).await;
-        {
+        let all_done = {
             let mut p = ctx.planner.lock().await;
             p.segments[idx].busy = false;
+            p.all_done()
+        };
+        if all_done {
+            ctx.done_notify.notify_waiters();
         }
         res?;
     }
@@ -502,6 +641,8 @@ async fn fetch_segment(
 ) -> Result<(), PakError> {
     let mut cursor = start_pos;
     let mut attempt = 0u8;
+    let mut no_progress_attempts = 0u8;
+    let mut non_resumable_restarts = 0u8;
 
     loop {
         if ctx.cancel.load(Ordering::Relaxed) {
@@ -516,8 +657,32 @@ async fn fetch_segment(
             return Ok(());
         }
 
+        let before = cursor;
         match fetch_segment_once(ctx, idx, cursor, current_end).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                // Verify segment actually completed (either reached `end` or
+                // unknown-size closed cleanly and recorded `end = pos`).
+                let (latest_pos, latest_end) = {
+                    let p = ctx.planner.lock().await;
+                    (p.segments[idx].pos, p.segments[idx].end)
+                };
+                if latest_end != u64::MAX && latest_pos >= latest_end {
+                    return Ok(());
+                }
+                // Short range / premature clean close: loop again if progress was made.
+                if latest_pos > before {
+                    cursor = latest_pos;
+                    no_progress_attempts = 0;
+                    continue;
+                }
+                no_progress_attempts += 1;
+                if no_progress_attempts >= 3 {
+                    return Err(PakError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "Server closed range early without making progress.",
+                    )));
+                }
+            }
             Err(PakError::Cancelled) => return Err(PakError::Cancelled),
             Err(PakError::FileChanged) => return Err(PakError::FileChanged),
             Err(e) => {
@@ -532,11 +697,55 @@ async fn fetch_segment(
                 if latest_end != u64::MAX && cursor >= latest_end {
                     return Ok(());
                 }
+                if cursor > before {
+                    no_progress_attempts = 0;
+                } else {
+                    no_progress_attempts += 1;
+                }
+
+                // Non-resumable transfer retry: cleanly truncate partial file & restart from 0.
+                if !ctx.resumable {
+                    if !e.is_retryable() || non_resumable_restarts >= 2 {
+                        return Err(e);
+                    }
+                    non_resumable_restarts += 1;
+                    if ctx.cfg.target_file.is_none() {
+                        let f = tokio::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&ctx.part_path)
+                            .await?;
+                        f.sync_data().await?;
+                    }
+                    {
+                        let mut p = ctx.planner.lock().await;
+                        p.segments[idx].pos = 0;
+                    }
+                    cursor = 0;
+                    tokio::select! {
+                        _ = tokio::time::sleep(e.retry_delay(non_resumable_restarts)) => {}
+                        _ = ctx.done_notify.notified() => {
+                            if ctx.cancel.load(Ordering::Relaxed) {
+                                return Err(PakError::Cancelled);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 attempt += 1;
-                if attempt >= 4 || !e.is_retryable() || (!ctx.resumable && cursor > 0) {
+                if attempt >= 4 || no_progress_attempts >= 3 || !e.is_retryable() {
                     return Err(e);
                 }
-                tokio::time::sleep(e.retry_delay(attempt)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(e.retry_delay(attempt)) => {}
+                    _ = ctx.done_notify.notified() => {
+                        if ctx.cancel.load(Ordering::Relaxed) {
+                            return Err(PakError::Cancelled);
+                        }
+                    }
+                }
             }
         }
     }
@@ -599,6 +808,15 @@ async fn fetch_segment_once(
     if ctx.resumable && start_pos > 0 && status.as_u16() == 200 {
         return Err(PakError::FileChanged);
     }
+    if ctx.resumable && end_pos != u64::MAX && status.as_u16() == 206 {
+        if let Some(cr) = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+            if let Some((cr_start, cr_end, _)) = parse_content_range_bounds(cr) {
+                if cr_start != start_pos || cr_end < cr_start {
+                    return Err(PakError::FileChanged);
+                }
+            }
+        }
+    }
     if !status.is_success() {
         return Err(PakError::Http {
             status: status.as_u16(),
@@ -620,6 +838,7 @@ async fn fetch_segment_once(
 
     let mut stream = resp.bytes_stream();
     let mut cursor = start_pos;
+    let mut reached_clean_eof = true;
 
     while let Some(chunk_res) = stream.next().await {
         if ctx.cancel.load(Ordering::Relaxed) {
@@ -638,19 +857,16 @@ async fn fetch_segment_once(
             Ok(c) => c,
             Err(e) => {
                 if current_end != u64::MAX && cursor >= current_end {
+                    reached_clean_eof = false;
                     break;
                 }
                 if let Some(len) = expected_len {
-                    if cursor.saturating_sub(start_pos) >= len {
+                    if current_end != u64::MAX && cursor.saturating_sub(start_pos) >= len {
+                        reached_clean_eof = false;
                         break;
                     }
                 }
-                if current_end == u64::MAX
-                    && cursor > start_pos
-                    && (e.is_body() || e.is_decode())
-                {
-                    break;
-                }
+                // Never treat a transport/body/decode error on an unknown-size stream as EOF!
                 if let Some(ref mut f) = part_file {
                     f.flush().await?;
                 }
@@ -666,7 +882,27 @@ async fn fetch_segment_once(
         };
 
         if allowed > 0 {
-            ctx.limiter.throttle(allowed as u64).await;
+            if let Some(ref global) = ctx.cfg.global_limiter {
+                if !global
+                    .throttle_cancellable(allowed as u64, &ctx.cancel, &ctx.done_notify)
+                    .await
+                {
+                    if let Some(ref mut f) = part_file {
+                        let _ = f.flush().await;
+                    }
+                    return Err(PakError::Cancelled);
+                }
+            }
+            if !ctx
+                .limiter
+                .throttle_cancellable(allowed as u64, &ctx.cancel, &ctx.done_notify)
+                .await
+            {
+                if let Some(ref mut f) = part_file {
+                    let _ = f.flush().await;
+                }
+                return Err(PakError::Cancelled);
+            }
             if let Some(ref ext_file) = ctx.cfg.target_file {
                 write_at_external(ext_file, &chunk[..allowed], cursor)?;
             } else if let Some(ref mut f) = part_file {
@@ -680,12 +916,21 @@ async fn fetch_segment_once(
         }
 
         if current_end != u64::MAX && cursor >= current_end {
+            reached_clean_eof = false;
             break;
         }
     }
 
     if let Some(ref mut f) = part_file {
         f.flush().await?;
+    }
+
+    // Record exact final length for unknown-size streams ONLY on verified clean EOF.
+    if reached_clean_eof {
+        let mut p = ctx.planner.lock().await;
+        if p.segments[idx].end == u64::MAX {
+            p.segments[idx].end = cursor;
+        }
     }
     Ok(())
 }
@@ -857,6 +1102,247 @@ mod tests {
         };
         let out3 = download_file(cfg_missing, Arc::new(AtomicBool::new(false)), None).await.unwrap();
         assert_eq!(std::fs::read(&out3).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Spawns a local chunked unknown-size HTTP/1.1 server (clean EOF or mid-stream abort).
+    async fn spawn_unknown_size_server(
+        payload: Arc<Vec<u8>>,
+        drop_midstream: bool,
+        get_hits: Arc<AtomicUsize>,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let data = Arc::clone(&payload);
+                let hits = Arc::clone(&get_hits);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let is_probe = req.to_ascii_lowercase().contains("range: bytes=0-0");
+                    if !is_probe {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if is_probe {
+                        // Probe ignores body and returns unknown size; send first chunk then close cleanly.
+                        let chunk = &data[..data.len().min(64)];
+                        let _ = sock
+                            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                            .await;
+                        let _ = sock.write_all(chunk).await;
+                        let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    if drop_midstream {
+                        let half = &data[..(data.len() / 2)];
+                        let _ = sock
+                            .write_all(format!("{:x}\r\n", half.len()).as_bytes())
+                            .await;
+                        let _ = sock.write_all(half).await;
+                        let _ = sock.write_all(b"\r\n").await;
+                        // Abrupt close WITHOUT terminating 0\r\n\r\n chunk!
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    for part in data.chunks(16 * 1024) {
+                        let _ = sock
+                            .write_all(format!("{:x}\r\n", part.len()).as_bytes())
+                            .await;
+                        let _ = sock.write_all(part).await;
+                        let _ = sock.write_all(b"\r\n").await;
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{}/stream.bin", addr.port())
+    }
+
+    #[tokio::test]
+    async fn unknown_size_clean_eof_vs_midstream_drop() {
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 241) as u8).collect();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+
+        let dir = std::env::temp_dir().join(format!("pak_unk_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Clean EOF succeeds with exact bytes and NO repeated GET requests after EOF.
+        let clean_hits = Arc::new(AtomicUsize::new(0));
+        let clean_url =
+            spawn_unknown_size_server(Arc::new(payload.clone()), false, Arc::clone(&clean_hits))
+                .await;
+        let out = download_file(
+            DownloadConfig {
+                url: clean_url,
+                save_dir: dir.clone(),
+                filename: Some("clean.bin".to_string()),
+                expected_sha256: Some(expected_sha),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
+        assert_eq!(
+            clean_hits.load(Ordering::Relaxed),
+            1,
+            "Must not issue repeated GETs after clean EOF"
+        );
+
+        // 2. Mid-stream TCP drop MUST fail and MUST NOT publish final file!
+        let drop_hits = Arc::new(AtomicUsize::new(0));
+        let drop_url =
+            spawn_unknown_size_server(Arc::new(payload), true, Arc::clone(&drop_hits)).await;
+        let res = download_file(
+            DownloadConfig {
+                url: drop_url,
+                save_dir: dir.clone(),
+                filename: Some("dropped.bin".to_string()),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        assert!(res.is_err(), "Mid-stream unknown-size drop must fail");
+        assert!(
+            !dir.join("dropped.bin").exists(),
+            "Incomplete transfer must never publish final file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fast_3mb_with_32_conns_wakes_delayed_workers_immediately() {
+        let payload: Vec<u8> = (0..(3 * 1024 * 1024)).map(|i| (i % 239) as u8).collect();
+        let etag = Arc::new(std::sync::Mutex::new("\"etag-fast\"".to_string()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let url = spawn_mock_server(Arc::new(payload.clone()), etag, hits).await;
+
+        let dir = std::env::temp_dir().join(format!("pak_wake_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let started = Instant::now();
+        let out = download_file(
+            DownloadConfig {
+                url,
+                save_dir: dir.clone(),
+                filename: Some("fast3mb.bin".to_string()),
+                max_connections: 32,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
+        // Previously workers 4..31 slept up to 2.76s even after completion!
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "Delayed workers stalled completion: took {elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_global_limiter_caps_concurrent_transfers_and_cancels_promptly() {
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 233) as u8).collect();
+        let etag = Arc::new(std::sync::Mutex::new("\"etag-cap\"".to_string()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let url = spawn_mock_server(Arc::new(payload.clone()), etag, hits).await;
+
+        let dir = std::env::temp_dir().join(format!("pak_cap_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 2 concurrent 256 KiB transfers sharing ONE 256 KiB/s global limiter => >= 1.5s total!
+        let global = Arc::new(SpeedLimiter::new(256 * 1024));
+        let t0 = Instant::now();
+        let (r1, r2) = tokio::join!(
+            download_file(
+                DownloadConfig {
+                    url: url.clone(),
+                    save_dir: dir.clone(),
+                    filename: Some("c1.bin".to_string()),
+                    max_connections: 1,
+                    global_limiter: Some(global.clone()),
+                    ..Default::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                None,
+            ),
+            download_file(
+                DownloadConfig {
+                    url: url.clone(),
+                    save_dir: dir.clone(),
+                    filename: Some("c2.bin".to_string()),
+                    max_connections: 1,
+                    global_limiter: Some(global.clone()),
+                    ..Default::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+        );
+        let elapsed = t0.elapsed();
+        assert!(r1.is_ok() && r2.is_ok());
+        assert!(
+            elapsed >= Duration::from_millis(1200),
+            "Aggregate shared cap did not throttle concurrent jobs: {elapsed:?}"
+        );
+
+        // Now test prompt cancellation while severely throttled (8 KiB/s)!
+        let slow_global = Arc::new(SpeedLimiter::new(8 * 1024));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let cancel_bg = cancel.clone();
+        let notify_bg = notify.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cancel_bg.store(true, Ordering::Relaxed);
+            notify_bg.notify_waiters();
+        });
+
+        let cancel_t0 = Instant::now();
+        let cancelled = download_file(
+            DownloadConfig {
+                url,
+                save_dir: dir.clone(),
+                filename: Some("cancelled.bin".to_string()),
+                max_connections: 1,
+                global_limiter: Some(slow_global),
+                cancel_notify: Some(notify),
+                ..Default::default()
+            },
+            cancel,
+            None,
+        )
+        .await;
+        let cancel_elapsed = cancel_t0.elapsed();
+        assert!(matches!(cancelled, Err(PakError::Cancelled)));
+        assert!(
+            cancel_elapsed < Duration::from_millis(900),
+            "Cancel while throttled took too long: {cancel_elapsed:?}"
+        );
+        assert!(!dir.join("cancelled.bin").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

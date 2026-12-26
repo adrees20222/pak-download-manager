@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/models/download_item.dart';
+import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
@@ -188,21 +189,25 @@ class DownloadController extends ChangeNotifier {
     }
   }
 
-  /// Builds the canonical `PakDM` subfolder path inside a given Downloads root.
-  static String buildPakDmDir(String downloadsRoot) {
+  /// Builds the canonical PakDM subfolder path inside a given Downloads root
+  /// (`PakDM_Debug` in isolated debug mode, `PakDM` in production).
+  static String buildPakDmDir(String downloadsRoot, {String? folderName}) {
+    final folder = folderName ?? 'PakDM';
     final trimmed = downloadsRoot.trim().replaceAll(RegExp(r'[/\\]+$'), '');
-    if (trimmed.isEmpty) return 'PakDM';
-    if (trimmed.toLowerCase().endsWith('${Platform.pathSeparator}pakdm') ||
-        trimmed.toLowerCase().endsWith('/pakdm')) {
+    if (trimmed.isEmpty) return folder;
+    final lowFolder = folder.toLowerCase();
+    if (trimmed.toLowerCase().endsWith('${Platform.pathSeparator}$lowFolder') ||
+        trimmed.toLowerCase().endsWith('/$lowFolder')) {
       return trimmed;
     }
-    return '$trimmed${Platform.pathSeparator}PakDM';
+    return '$trimmed${Platform.pathSeparator}$folder';
   }
 
   Future<void> _resolveDefaultSaveDir() async {
+    final folder = AppProfile.defaultDownloadFolderName;
     if (Platform.isAndroid) {
       try {
-        final pubDir = Directory('/storage/emulated/0/Download/PakDM');
+        final pubDir = Directory('/storage/emulated/0/Download/$folder');
         await pubDir.create(recursive: true);
         _pakDmDefaultDir = pubDir.path;
         if (defaultSaveDir.isEmpty) defaultSaveDir = _pakDmDefaultDir;
@@ -212,7 +217,7 @@ class DownloadController extends ChangeNotifier {
     try {
       final dl = await getDownloadsDirectory();
       if (dl != null) {
-        final pakDir = Directory(buildPakDmDir(dl.path));
+        final pakDir = Directory(buildPakDmDir(dl.path, folderName: folder));
         await pakDir.create(recursive: true);
         _pakDmDefaultDir = pakDir.path;
         if (defaultSaveDir.isEmpty) defaultSaveDir = _pakDmDefaultDir;
@@ -221,12 +226,12 @@ class DownloadController extends ChangeNotifier {
     } catch (_) {}
     try {
       final docs = await getApplicationDocumentsDirectory();
-      final pakDir = Directory(buildPakDmDir(docs.path));
+      final pakDir = Directory(buildPakDmDir(docs.path, folderName: folder));
       await pakDir.create(recursive: true);
       _pakDmDefaultDir = pakDir.path;
       if (defaultSaveDir.isEmpty) defaultSaveDir = _pakDmDefaultDir;
     } catch (_) {
-      _pakDmDefaultDir = buildPakDmDir(Directory.current.path);
+      _pakDmDefaultDir = buildPakDmDir(Directory.current.path, folderName: folder);
       if (defaultSaveDir.isEmpty) defaultSaveDir = _pakDmDefaultDir;
     }
   }
@@ -322,14 +327,46 @@ class DownloadController extends ChangeNotifier {
     super.notifyListeners();
   }
 
+  /// Exposes sanitized last persistence error (never contains URLs/cookies).
+  String? lastStorageError;
+  int _stateRevision = 0;
+  int _persistedRevision = 0;
+  int _stateWriteCount = 0;
+  Future<void> _stateWriteChain = Future<void>.value();
+  Timer? _stateCoalesceTimer;
+
+  @visibleForTesting
+  int get stateWriteCountForTest => _stateWriteCount;
+
+  @visibleForTesting
+  int get persistedRevisionForTest => _persistedRevision;
+
   Future<File> _stateFile() async {
-    final support = await getApplicationSupportDirectory();
+    final support = await AppProfile.supportDirectory();
     return File('${support.path}${Platform.pathSeparator}downloads_ui.json');
+  }
+
+  /// Cleans up orphaned `.tmp` files left behind by unexpected crashes.
+  Future<void> _cleanupOrphanStateTemps(Directory support) async {
+    try {
+      await for (final entity in support.list(followLinks: false)) {
+        if (entity is File) {
+          final name = entity.path.split(Platform.pathSeparator).last;
+          if (name.startsWith('downloads_ui.json.') && name.endsWith('.tmp')) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
   }
 
   Future<void> _loadState() async {
     try {
-      final support = await getApplicationSupportDirectory();
+      final support = await AppProfile.supportDirectory();
+      await _cleanupOrphanStateTemps(support);
+      unawaited(VaultService.cleanupPreviewDirectory());
       if (_ffi.isAvailable) {
         final dbPath = '${support.path}${Platform.pathSeparator}pakdm_engine.db';
         final legacyPath = '${support.path}${Platform.pathSeparator}rust_state.json';
@@ -366,6 +403,7 @@ class DownloadController extends ChangeNotifier {
         queueOnlyMode = raw['queueOnlyMode'] as bool? ?? false;
         globalSpeedLimitKbps =
             (raw['globalSpeedLimitKbps'] as num?)?.toInt() ?? 0;
+        _ffi.setGlobalSpeedLimit(globalSpeedLimitKbps * 1024);
         final savedDup = raw['duplicateRule']?.toString();
         if (savedDup == 'rename' ||
             savedDup == 'overwrite' ||
@@ -411,29 +449,109 @@ class DownloadController extends ChangeNotifier {
     }
   }
 
-  Future<void> _saveState() async {
+  String _buildStateJsonSnapshot() {
+    return jsonEncode({
+      'schemaVersion': 2,
+      'proMode': proMode,
+      'welcomeDismissedV2': welcomeShown,
+      'customSaveDirSet': customSaveDirSet,
+      'duplicateRule': duplicateRule,
+      'defaultMaxConnections': defaultMaxConnections,
+      'maxParallelDownloads': maxParallelDownloads,
+      'queueOnlyMode': queueOnlyMode,
+      'showCapturePopup': showCapturePopup,
+      'globalSpeedLimitKbps': globalSpeedLimitKbps,
+      'defaultSaveDir': defaultSaveDir,
+      'browserCaptureExts': browserCaptureExts,
+      'browserExcludePatterns': browserExcludePatterns,
+      'items': _items.map((e) => e.toJson()).toList(),
+    });
+  }
+
+  /// Schedules a coalesced state save (non-blocking). Progress ticks collapse
+  /// into at most one disk write every 1500ms; critical lifecycle transitions
+  /// should pass `immediate: true` or await [flushStateNow].
+  void _saveState({bool immediate = true}) {
+    _stateRevision++;
+    if (!immediate) {
+      _stateCoalesceTimer ??= Timer(const Duration(milliseconds: 1500), () {
+        _stateCoalesceTimer = null;
+        unawaited(flushStateNow());
+      });
+      return;
+    }
+    _stateCoalesceTimer?.cancel();
+    _stateCoalesceTimer = null;
+    unawaited(flushStateNow());
+  }
+
+  /// Takes an immutable snapshot of the current revision and persists it
+  /// through a single serialized writer queue using a unique sibling `.tmp`
+  /// file and atomic replacement. Returns `true` iff the snapshot was durably
+  /// written to disk.
+  Future<bool> flushStateNow() {
+    _stateCoalesceTimer?.cancel();
+    _stateCoalesceTimer = null;
+    final targetRev = ++_stateRevision;
+    final payload = _buildStateJsonSnapshot();
+    final completer = Completer<bool>();
+
+    _stateWriteChain = _stateWriteChain.then((_) async {
+      if (targetRev < _persistedRevision) {
+        completer.complete(true);
+        return;
+      }
+      final ok = await _writeStateAtomically(payload, targetRev);
+      if (ok) {
+        _persistedRevision = targetRev;
+        _stateWriteCount++;
+        lastStorageError = null;
+      }
+      completer.complete(ok);
+    });
+
+    return completer.future;
+  }
+
+  Future<bool> _writeStateAtomically(String payload, int rev) async {
+    File? tmp;
     try {
       final file = await _stateFile();
       await file.parent.create(recursive: true);
-      final tmp = File('${file.path}.tmp');
-      final payload = jsonEncode({
-        'proMode': proMode,
-        'welcomeDismissedV2': welcomeShown,
-        'customSaveDirSet': customSaveDirSet,
-        'duplicateRule': duplicateRule,
-        'defaultMaxConnections': defaultMaxConnections,
-        'maxParallelDownloads': maxParallelDownloads,
-        'queueOnlyMode': queueOnlyMode,
-        'showCapturePopup': showCapturePopup,
-        'globalSpeedLimitKbps': globalSpeedLimitKbps,
-        'defaultSaveDir': defaultSaveDir,
-        'browserCaptureExts': browserCaptureExts,
-        'browserExcludePatterns': browserExcludePatterns,
-        'items': _items.map((e) => e.toJson()).toList(),
-      });
+      final stamp = DateTime.now().microsecondsSinceEpoch;
+      tmp = File('${file.path}.$rev.$stamp.tmp');
       await tmp.writeAsString(payload, flush: true);
-      await tmp.rename(file.path);
-    } catch (_) {}
+      try {
+        await tmp.rename(file.path);
+      } on FileSystemException {
+        // Fallback when another reader briefly holds a handle on Windows:
+        // write backup-safe replacement without ever truncating on failure.
+        if (await file.exists()) {
+          final bak = File('${file.path}.bak');
+          try {
+            await file.copy(bak.path);
+          } catch (_) {}
+        }
+        await tmp.copy(file.path);
+        try {
+          await tmp.delete();
+        } catch (_) {}
+      }
+      return true;
+    } on FileSystemException catch (e) {
+      lastStorageError =
+          'State persistence failed (OS error ${e.osError?.errorCode ?? 'unknown'}).';
+      try {
+        if (tmp != null && await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+      return false;
+    } catch (_) {
+      lastStorageError = 'State persistence failed due to a local I/O error.';
+      try {
+        if (tmp != null && await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+      return false;
+    }
   }
 
   /// Returns a filename that does not collide with existing files in [dirPath]
@@ -480,6 +598,125 @@ class DownloadController extends ChangeNotifier {
       final ffi = PakEngineFfi();
       return ffi.inspectTorrent(source: source, saveDir: dir);
     });
+  }
+
+  /// Durable awaited enqueue for automatic browser capture and confirmed popup
+  /// handoff. Persists the queued/paused task to disk BEFORE returning a real
+  /// positive `uiId` (and before dispatching active network I/O). Returns `-1`
+  /// and rolls back the in-memory record if durable persistence fails.
+  Future<int> addDownloadDurable({
+    required String url,
+    String? filename,
+    String? saveDir,
+    int? maxConnections,
+    int? speedLimitBps,
+    String? expectedSha256,
+    String? audioUrl,
+    String? sourcePageUrl,
+    String? ytDlpFormat,
+    String? userAgent,
+    String? referer,
+    String? cookies,
+    List<int>? torrentOnlyFiles,
+    bool startPaused = false,
+  }) async {
+    final trimmed = _normalizeDownloadUrl(url.trim());
+    if (trimmed.isEmpty) return -1;
+
+    final dir = (saveDir?.trim().isNotEmpty == true)
+        ? saveDir!.trim()
+        : (defaultSaveDir.isNotEmpty ? defaultSaveDir : Directory.current.path);
+    final conns = (maxConnections ?? defaultMaxConnections).clamp(1, 32);
+    // Keep per-job speedLimitBps independent from the process-wide shared
+    // aggregate global speed cap managed inside pak-ffi.
+    final limitBps = (speedLimitBps ?? 0).clamp(0, 1 << 30);
+
+    final explicitName = filename?.trim().isNotEmpty == true
+        ? filename!.trim()
+        : null;
+    final baseName = explicitName ?? _guessFilename(trimmed);
+    final lowerUrl = trimmed.toLowerCase();
+    final isTorrent =
+        lowerUrl.startsWith('magnet:') || lowerUrl.endsWith('.torrent');
+
+    if (!isTorrent) {
+      final exactExists = _items.any(
+        (i) =>
+            i.saveDir.toLowerCase() == dir.toLowerCase() &&
+            i.filename.toLowerCase() == baseName.toLowerCase(),
+      );
+      final diskExists =
+          File('$dir${Platform.pathSeparator}$baseName').existsSync();
+      if (exactExists || diskExists) {
+        if (duplicateRule == 'skip') {
+          return -1;
+        } else if (duplicateRule == 'overwrite') {
+          try {
+            final f = File('$dir${Platform.pathSeparator}$baseName');
+            if (f.existsSync()) f.deleteSync();
+          } catch (_) {}
+        }
+      }
+    }
+
+    final reserved = _items
+        .where((i) => i.saveDir.toLowerCase() == dir.toLowerCase())
+        .map((i) => i.filename)
+        .toSet();
+    final resolvedName = (isTorrent || duplicateRule == 'overwrite')
+        ? baseName
+        : resolveUniqueFilename(dir, baseName, reservedNames: reserved);
+
+    final inferredKind = isTorrent
+        ? TaskKind.torrent
+        : ((sourcePageUrl != null && sourcePageUrl.trim().isNotEmpty) ||
+                lowerUrl.contains('.m3u8') ||
+                lowerUrl.contains('.mpd'))
+            ? TaskKind.media
+            : TaskKind.http;
+
+    final item = DownloadItem(
+      uiId: _nextUiId++,
+      url: trimmed,
+      filename: resolvedName,
+      saveDir: dir,
+      category: DownloadCategory.fromFilename(resolvedName),
+      maxConnections: conns,
+      speedLimitBps: limitBps,
+      expectedSha256: expectedSha256?.trim().isEmpty == true
+          ? null
+          : expectedSha256?.trim(),
+      audioUrl: audioUrl?.trim().isEmpty == true ? null : audioUrl?.trim(),
+      sourcePageUrl: sourcePageUrl?.trim().isEmpty == true
+          ? null
+          : sourcePageUrl?.trim(),
+      ytDlpFormat:
+          ytDlpFormat?.trim().isEmpty == true ? null : ytDlpFormat?.trim(),
+      userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
+      referer: referer?.trim().isEmpty == true ? null : referer?.trim(),
+      cookies: cookies?.trim().isEmpty == true ? null : cookies?.trim(),
+      taskKind: inferredKind,
+      torrentOnlyFiles:
+          torrentOnlyFiles != null ? List<int>.from(torrentOnlyFiles) : null,
+      status: startPaused ? DownloadItemStatus.paused : DownloadItemStatus.queued,
+    );
+
+    _items.insert(0, item);
+    notifyListeners();
+
+    // Persist BEFORE dispatch and BEFORE acknowledging TASK_ACCEPTED / COMMITTED.
+    final persisted = await flushStateNow();
+    if (!persisted) {
+      _items.removeWhere((e) => e.uiId == item.uiId);
+      notifyListeners();
+      return -1;
+    }
+
+    if (!startPaused && !queueOnlyMode && activeCount < maxParallelDownloads) {
+      item.status = DownloadItemStatus.running;
+      _dispatchTask(item, explicitFilename: explicitName != null);
+    }
+    return item.uiId;
   }
 
   int addDownload({
@@ -533,8 +770,8 @@ class DownloadController extends ChangeNotifier {
         : resolveUniqueFilename(dir, baseName, reservedNames: activeReserved);
     final isGoogleVideo = trimmedUrl.contains('googlevideo.com');
     final conns = isGoogleVideo ? 1 : (maxConnections ?? defaultMaxConnections);
-    final limitBps =
-        ((speedLimitKbps ?? globalSpeedLimitKbps) * 1024).clamp(0, 1 << 30);
+    // Individual job limit only (0 = governed by shared aggregate global cap).
+    final limitBps = ((speedLimitKbps ?? 0) * 1024).clamp(0, 1 << 30);
 
     final isTorrent = trimmedUrl.startsWith('magnet:') ||
         trimmedUrl.toLowerCase().endsWith('.torrent');
@@ -594,7 +831,12 @@ class DownloadController extends ChangeNotifier {
     return item.uiId;
   }
 
+  static final Map<String, bool> _dirWritableCache = <String, bool>{};
+
   static bool _isDirDirectlyWritable(String dirPath) {
+    final key = dirPath.toLowerCase();
+    final cached = _dirWritableCache[key];
+    if (cached != null) return cached;
     try {
       final testDir = Directory(dirPath);
       if (!testDir.existsSync()) {
@@ -603,8 +845,10 @@ class DownloadController extends ChangeNotifier {
       final probeFile = File('$dirPath${Platform.pathSeparator}.pak_probe');
       probeFile.writeAsBytesSync(const [0], flush: true);
       probeFile.deleteSync();
+      _dirWritableCache[key] = true;
       return true;
     } catch (_) {
+      _dirWritableCache[key] = false;
       return false;
     }
   }
@@ -1783,41 +2027,92 @@ class DownloadController extends ChangeNotifier {
     _saveState();
   }
 
+  List<DownloadItem> get vaultedItems =>
+      _items.where((i) => i.isVaulted).toList(growable: false);
+
+  /// New Vault imports are disabled in v1.6.2 (transition build prior to v1.6.3 removal).
   Future<bool> moveToVault(DownloadItem item) async {
-    if (item.status != DownloadItemStatus.completed || item.isVaulted) {
-      return false;
-    }
-    final srcPath =
-        item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
+    return false;
+  }
+
+  /// Safely exports a single vaulted item non-destructively with read-back
+  /// SHA-256 verification and commits the updated path only after success.
+  /// Original `.pakv` backup is NEVER deleted.
+  Future<bool> restoreFromVault(
+    DownloadItem item, {
+    String? destDir,
+  }) async {
+    if (!item.isVaulted || item.finalPath == null) return false;
+    final targetDir = (destDir != null && destDir.trim().isNotEmpty)
+        ? destDir.trim()
+        : item.saveDir;
     try {
-      final vaultPath = await VaultService.moveFileToVault(srcPath);
-      item.finalPath = vaultPath;
-      item.isVaulted = true;
+      final res = await VaultService.safeExportFileNonDestructive(
+        vaultPath: item.finalPath!,
+        destDir: targetDir,
+        filename: item.filename,
+        expectedOriginalSha256: item.expectedSha256,
+      );
+      item.finalPath = res.exportedPath;
+      item.saveDir = targetDir;
+      item.isVaulted = false;
+      _notifyAndroidGallery(res.exportedPath);
       notifyListeners();
-      _saveState();
+      await flushStateNow();
       return true;
     } catch (_) {
       return false;
     }
   }
 
-  Future<bool> restoreFromVault(DownloadItem item) async {
-    if (!item.isVaulted || item.finalPath == null) return false;
-    try {
-      final restoredPath = await VaultService.restoreFileFromVault(
-        item.finalPath!,
-        item.saveDir,
-        item.filename,
-      );
-      item.finalPath = restoredPath;
-      item.isVaulted = false;
-      _notifyAndroidGallery(restoredPath);
-      notifyListeners();
-      _saveState();
-      return true;
-    } catch (_) {
-      return false;
+  /// Exports all currently vaulted items non-destructively to [destDir].
+  Future<({
+    int exportedCount,
+    int failedCount,
+    int verifiedOriginalCount,
+    int legacyNoChecksumCount,
+  })> exportAllVaultedItems({required String destDir}) async {
+    var exported = 0;
+    var failed = 0;
+    var verifiedOriginal = 0;
+    var legacyNoChecksum = 0;
+
+    for (final item in List<DownloadItem>.from(vaultedItems)) {
+      if (item.finalPath == null) {
+        failed++;
+        continue;
+      }
+      try {
+        final res = await VaultService.safeExportFileNonDestructive(
+          vaultPath: item.finalPath!,
+          destDir: destDir,
+          filename: item.filename,
+          expectedOriginalSha256: item.expectedSha256,
+        );
+        item.finalPath = res.exportedPath;
+        item.saveDir = destDir;
+        item.isVaulted = false;
+        _notifyAndroidGallery(res.exportedPath);
+        exported++;
+        if (res.verifiedAgainstOriginalChecksum) {
+          verifiedOriginal++;
+        } else {
+          legacyNoChecksum++;
+        }
+      } catch (_) {
+        failed++;
+      }
     }
+    if (exported > 0) {
+      notifyListeners();
+      await flushStateNow();
+    }
+    return (
+      exportedCount: exported,
+      failedCount: failed,
+      verifiedOriginalCount: verifiedOriginal,
+      legacyNoChecksumCount: legacyNoChecksum,
+    );
   }
 
   void setCategory(DownloadCategory cat) {
@@ -1955,6 +2250,7 @@ class DownloadController extends ChangeNotifier {
       queueOnlyMode = queueOnly;
     }
     globalSpeedLimitKbps = globalLimitKbps.clamp(0, 1000000);
+    _ffi.setGlobalSpeedLimit(globalSpeedLimitKbps * 1024);
     if (wifiOnly != null) wifiOnlyMode = wifiOnly;
     if (batteryGuard != null) batteryGuardEnabled = batteryGuard;
     if (clipboardDetect != null) clipboardAutoDetect = clipboardDetect;
@@ -2096,7 +2392,11 @@ class DownloadController extends ChangeNotifier {
     }
 
     if (changed) notifyListeners();
-    if (shouldSave) _saveState();
+    if (shouldSave) {
+      _saveState(immediate: true);
+    } else if (changed) {
+      _saveState(immediate: false);
+    }
   }
 
   String _guessFilename(String rawUrl) {
@@ -2278,6 +2578,10 @@ class DownloadController extends ChangeNotifier {
         '--no-warnings',
         '-N',
         '8',
+        if (globalSpeedLimitKbps > 0) ...[
+          '--limit-rate',
+          '${globalSpeedLimitKbps}K',
+        ],
         if (jsRuntime != null) ...['--js-runtimes', jsRuntime],
         if (isYouTube && (forceAndroidVrClient || jsRuntime == null)) ...[
           '--extractor-args',
@@ -2458,6 +2762,9 @@ class DownloadController extends ChangeNotifier {
   void dispose() {
     _pollTimer?.cancel();
     _schedulerTimer?.cancel();
+    _stateCoalesceTimer?.cancel();
+    unawaited(VaultService.cleanupPreviewDirectory());
+    unawaited(flushStateNow());
     super.dispose();
   }
 }

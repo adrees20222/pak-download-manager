@@ -33,13 +33,21 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   HANDLE single_instance_mutex = nullptr;
+#ifdef _DEBUG
+  const wchar_t* kMutexName = L"Local\\PakDM_SingleInstance_Mutex_Debug";
+  const wchar_t* kMainTitle = L"PakDM [DEBUG] - Pak Download Manager";
+  const wchar_t* kPopupTitle = L"PakDM [DEBUG] - Capture";
+#else
+  const wchar_t* kMutexName = L"Local\\PakDM_SingleInstance_Mutex";
+  const wchar_t* kMainTitle = L"PakDM - Pak Download Manager";
+  const wchar_t* kPopupTitle = L"PakDM - Capture";
+#endif
   if (!is_popup) {
-    single_instance_mutex =
-        CreateMutexW(nullptr, FALSE, L"Local\\PakDM_SingleInstance_Mutex");
+    single_instance_mutex = CreateMutexW(nullptr, FALSE, kMutexName);
     if (single_instance_mutex != nullptr &&
         GetLastError() == ERROR_ALREADY_EXISTS) {
       if (!start_minimized) {
-        HWND existing = FindWindowW(nullptr, L"PakDM - Pak Download Manager");
+        HWND existing = FindWindowW(nullptr, kMainTitle);
         if (existing != nullptr) {
           ShowWindow(existing, SW_RESTORE);
           SetForegroundWindow(existing);
@@ -61,9 +69,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   Win32Window::Point origin(is_popup ? (sw - w) / 2 : 10,
                             is_popup ? (sh - h) / 2 : 10);
   Win32Window::Size size(w, h);
-  if (!window.Create(
-          is_popup ? L"PakDM - Capture" : L"PakDM - Pak Download Manager",
-          origin, size)) {
+  if (!window.Create(is_popup ? kPopupTitle : kMainTitle, origin, size)) {
     if (single_instance_mutex != nullptr) CloseHandle(single_instance_mutex);
     return EXIT_FAILURE;
   }

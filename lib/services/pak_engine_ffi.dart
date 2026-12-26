@@ -10,6 +10,9 @@ typedef _StartDart = int Function(Pointer<Utf8>);
 typedef _CancelNative = Bool Function(Uint64);
 typedef _CancelDart = bool Function(int);
 
+typedef _SetGlobalSpeedNative = Void Function(Uint64);
+typedef _SetGlobalSpeedDart = void Function(int);
+
 typedef _PollNative = Pointer<Utf8> Function();
 typedef _PollDart = Pointer<Utf8> Function();
 
@@ -65,6 +68,7 @@ class PakEngineFfi {
   DynamicLibrary? _lib;
   _StartDart? _start;
   _CancelDart? _cancel;
+  _SetGlobalSpeedDart? _setGlobalSpeed;
   _PollDart? _poll;
   _FreeDart? _free;
   _ZipListDart? _zipList;
@@ -108,6 +112,10 @@ class PakEngineFfi {
         _start = lib.lookupFunction<_StartNative, _StartDart>('pak_start_download');
         _cancel =
             lib.lookupFunction<_CancelNative, _CancelDart>('pak_cancel_download');
+        try {
+          _setGlobalSpeed = lib.lookupFunction<_SetGlobalSpeedNative,
+              _SetGlobalSpeedDart>('pak_set_global_speed_limit');
+        } catch (_) {}
         _poll = lib.lookupFunction<_PollNative, _PollDart>('pak_poll_events');
         _free = lib.lookupFunction<_FreeNative, _FreeDart>('pak_free_string');
         _zipList = lib.lookupFunction<_ZipListNative, _ZipListDart>(
@@ -197,6 +205,11 @@ class PakEngineFfi {
   bool cancelDownload(int engineId) {
     if (_cancel == null) return false;
     return _cancel!(engineId);
+  }
+
+  /// Updates the process-wide shared aggregate bandwidth cap (bytes/sec, `0` = unlimited).
+  void setGlobalSpeedLimit(int bytesPerSecond) {
+    _setGlobalSpeed?.call(bytesPerSecond < 0 ? 0 : bytesPerSecond);
   }
 
   List<Map<String, dynamic>> pollEvents() {

@@ -25,6 +25,7 @@ pub use diagnostics::{redact_header, redact_url, DiagnosticEvent};
 pub use engine::{download_file, probe_url, DownloadConfig, ProbeInfo, ProgressSnapshot};
 pub use error::{InterruptionReason, PakError};
 pub use identity::DownloadIdentity;
+pub use limiter::SpeedLimiter;
 pub use multi_source::validate_verified_mirrors;
 pub use persistence::{load_state, save_state_atomic, AppStateFile, DownloadRecord, DownloadStatus};
 pub use planner::{Segment, SegmentPlanner};

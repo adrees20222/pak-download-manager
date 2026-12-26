@@ -26,6 +26,7 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        manifestPlaceholders["appName"] = "Pak Download Manager"
     }
 
     val keystorePropertiesFile = rootProject.file("key.properties")
@@ -33,6 +34,9 @@ android {
     if (keystorePropertiesFile.exists()) {
         keystoreProperties.load(FileInputStream(keystorePropertiesFile))
     }
+    val allowUnsignedCiBuild =
+        (project.findProperty("allowUnsignedCiBuild")?.toString()?.toBoolean() == true) ||
+            (System.getenv("PAKDM_ALLOW_UNSIGNED_CI_BUILD")?.equals("true", ignoreCase = true) == true)
 
     signingConfigs {
         create("release") {
@@ -46,15 +50,43 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Side-by-side debug package so wireless ADB debugging never
+            // overwrites or mutates installed production user data.
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appName"] = "PakDM Debug"
+        }
         release {
             isMinifyEnabled = false
             isShrinkResources = false
             signingConfig = if (keystorePropertiesFile.exists()) {
                 signingConfigs.getByName("release")
-            } else {
+            } else if (allowUnsignedCiBuild) {
                 signingConfigs.getByName("debug")
+            } else {
+                // Fail loudly on release tasks when production signing config
+                // is absent so a debug-signed APK can never be distributed.
+                null
             }
         }
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val isReleaseTask = allTasks.any { t ->
+        val n = t.name.lowercase()
+        (n.contains("assemblerelease") || n.contains("bundlerelease"))
+    }
+    val keystoreFile = rootProject.file("key.properties")
+    val allowUnsignedCi =
+        (project.findProperty("allowUnsignedCiBuild")?.toString()?.toBoolean() == true) ||
+            (System.getenv("PAKDM_ALLOW_UNSIGNED_CI_BUILD")?.equals("true", ignoreCase = true) == true)
+    if (isReleaseTask && !keystoreFile.exists() && !allowUnsignedCi) {
+        throw org.gradle.api.GradleException(
+            "Production android/key.properties is required for release builds to preserve signing continuity. " +
+                "Pass -PallowUnsignedCiBuild=true ONLY for non-distributed CI compilation checks."
+        )
     }
 }
 

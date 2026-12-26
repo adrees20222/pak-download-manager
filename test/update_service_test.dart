@@ -341,5 +341,174 @@ void main() {
         throwsA(isA<StateError>()),
       );
     });
+
+    test('rejects missing manifest (HTTP 404) cleanly', () async {
+      final tmp = await Directory.systemTemp.createTemp('pakdm_ota_404_');
+      try {
+        final mock = MockClient((_) async => http.Response('Not found', 404));
+        await expectLater(
+          UpdateService.downloadAndInstall(
+            const AppUpdateInfo(
+              tagName: 'v1.6.2',
+              name: 'PakDM',
+              body: '',
+              assetName: 'PakDownloadManager-Setup-v1.6.2.exe',
+              assetSize: 100,
+              downloadUrl: 'https://example.com/PakDownloadManager-Setup-v1.6.2.exe',
+            ),
+            onProgress: (_, _) {},
+            client: mock,
+            currentVersionOverride: '1.6.1',
+            tempDirOverride: tmp,
+          ),
+          throwsA(isA<HttpException>()),
+        );
+        expect(tmp.listSync(), isEmpty);
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('rejects oversized manifest and oversized installer stream early', () async {
+      final tmp = await Directory.systemTemp.createTemp('pakdm_ota_oversize_');
+      try {
+        // 1. Oversized manifest (> 512 KiB)
+        final hugeManifest = 'x' * (600 * 1024);
+        final mockHugeMan = MockClient((req) async {
+          if (req.url.path.endsWith('.sig')) return http.Response('sig', 200);
+          return http.Response(hugeManifest, 200);
+        });
+        await expectLater(
+          UpdateService.downloadAndInstall(
+            const AppUpdateInfo(
+              tagName: 'v1.6.2',
+              name: 'PakDM',
+              body: '',
+              assetName: 'PakDownloadManager-Setup-v1.6.2.exe',
+              assetSize: 16,
+              downloadUrl: 'https://example.com/PakDownloadManager-Setup-v1.6.2.exe',
+            ),
+            onProgress: (_, _) {},
+            client: mockHugeMan,
+            currentVersionOverride: '1.6.1',
+            tempDirOverride: tmp,
+            verifyEd25519Override: (_, _, _) => true,
+          ),
+          throwsA(isA<HttpException>()),
+        );
+
+        // 2. Oversized installer body exceeding signed manifest size
+        final expectedPayload = utf8.encode('SMALL_16_BYTES!!');
+        final oversizedBody = List<int>.filled(4096, 65);
+        final manifestJson = jsonEncode({
+          'version': 'v1.6.2',
+          'assets': {
+            'PakDownloadManager-Setup-v1.6.2.exe': {
+              'size': expectedPayload.length,
+              'sha256': UpdateService.sha256Hex(expectedPayload),
+              'url': 'https://example.com/PakDownloadManager-Setup-v1.6.2.exe',
+            },
+          },
+        });
+        final mockOver = MockClient((req) async {
+          if (req.url.path.endsWith('update-manifest.json')) {
+            return http.Response(manifestJson, 200);
+          }
+          if (req.url.path.endsWith('.sig')) return http.Response('ok', 200);
+          return http.Response.bytes(oversizedBody, 200);
+        });
+        await expectLater(
+          UpdateService.downloadAndInstall(
+            AppUpdateInfo(
+              tagName: 'v1.6.2',
+              name: 'PakDM',
+              body: '',
+              assetName: 'PakDownloadManager-Setup-v1.6.2.exe',
+              assetSize: expectedPayload.length,
+              downloadUrl: 'https://example.com/PakDownloadManager-Setup-v1.6.2.exe',
+            ),
+            onProgress: (_, _) {},
+            client: mockOver,
+            currentVersionOverride: '1.6.1',
+            tempDirOverride: tmp,
+            verifyEd25519Override: (_, _, _) => true,
+          ),
+          throwsA(isA<HttpException>()),
+        );
+        expect(tmp.listSync(), isEmpty);
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('preserves previous installer intact when interrupted or failing', () async {
+      final tmp = await Directory.systemTemp.createTemp('pakdm_ota_keep_prev_');
+      try {
+        final prevInstaller =
+            File('${tmp.path}${Platform.pathSeparator}PakDownloadManager-Setup-v1.6.2.exe');
+        await prevInstaller.writeAsString('PREVIOUS_GOOD_INSTALLER');
+
+        final payload = utf8.encode('NEW_INSTALLER_DATA_123456');
+        final manifestJson = jsonEncode({
+          'version': 'v1.6.2',
+          'assets': {
+            'PakDownloadManager-Setup-v1.6.2.exe': {
+              'size': payload.length,
+              'sha256': UpdateService.sha256Hex(payload),
+              'url': 'https://example.com/PakDownloadManager-Setup-v1.6.2.exe',
+            },
+          },
+        });
+
+        final mockInterrupted = MockClient.streaming((req, _) async {
+          if (req.url.path.endsWith('update-manifest.json')) {
+            return http.StreamedResponse(
+              Stream.value(utf8.encode(manifestJson)),
+              200,
+            );
+          }
+          if (req.url.path.endsWith('.sig')) {
+            return http.StreamedResponse(Stream.value(utf8.encode('ok')), 200);
+          }
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable([payload.sublist(0, 5)]).asyncExpand(
+              (chunk) async* {
+                yield chunk;
+                throw const SocketException('Connection reset mid-update');
+              },
+            ),
+            200,
+          );
+        });
+
+        await expectLater(
+          UpdateService.downloadAndInstall(
+            AppUpdateInfo(
+              tagName: 'v1.6.2',
+              name: 'PakDM',
+              body: '',
+              assetName: 'PakDownloadManager-Setup-v1.6.2.exe',
+              assetSize: payload.length,
+              downloadUrl: 'https://example.com/PakDownloadManager-Setup-v1.6.2.exe',
+            ),
+            onProgress: (_, _) {},
+            client: mockInterrupted,
+            currentVersionOverride: '1.6.1',
+            tempDirOverride: tmp,
+            verifyEd25519Override: (_, _, _) => true,
+          ),
+          throwsA(isA<SocketException>()),
+        );
+
+        // Previous installer MUST remain completely intact and .part deleted!
+        expect(await prevInstaller.readAsString(), 'PREVIOUS_GOOD_INSTALLER');
+        expect(
+          File('${prevInstaller.path}.part').existsSync(),
+          isFalse,
+        );
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
   });
 }

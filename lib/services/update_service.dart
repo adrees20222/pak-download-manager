@@ -422,6 +422,12 @@ class UpdateService {
           'Please download manually from GitHub Releases.',
         );
       }
+      if (manifestResp.bodyBytes.length > 512 * 1024 ||
+          sigResp.bodyBytes.length > 4096) {
+        throw const HttpException(
+          'Signed update manifest or signature exceeded maximum allowed size.',
+        );
+      }
 
       final manifestBody = manifestResp.body;
       final sigHex = sigResp.body.trim();
@@ -473,12 +479,23 @@ class UpdateService {
       }
 
       final total = streamed.contentLength ?? expectedSize;
+      if (streamed.contentLength != null &&
+          streamed.contentLength! > expectedSize) {
+        throw HttpException(
+          'Oversized update stream rejected early: advertised ${streamed.contentLength} bytes, expected $expectedSize bytes.',
+        );
+      }
       var received = 0;
 
       sink = partFile.openWrite();
       await for (final chunk in streamed.stream) {
-        sink.add(chunk);
         received += chunk.length;
+        if (received > expectedSize) {
+          throw HttpException(
+            'Oversized update stream rejected early after $received bytes (expected $expectedSize bytes).',
+          );
+        }
+        sink.add(chunk);
         onProgress(received, total > 0 ? total : expectedSize);
       }
       await sink.flush();
@@ -500,12 +517,37 @@ class UpdateService {
         );
       }
 
-      // 5. Atomic rename & safe launch.
+      // 5. Safe atomic rename preserving any previous installer if rename fails.
       final targetFile = File(filePath);
+      File? backupFile;
       if (await targetFile.exists()) {
-        await targetFile.delete();
+        backupFile = File('$filePath.prev_backup');
+        try {
+          if (await backupFile.exists()) await backupFile.delete();
+          await targetFile.rename(backupFile.path);
+        } catch (_) {
+          // If backup rename fails (e.g. target locked), fail before overwriting.
+          throw FileSystemException(
+            'Could not safely replace existing installer.',
+            filePath,
+          );
+        }
       }
-      await partFile.rename(filePath);
+      try {
+        await partFile.rename(filePath);
+        if (backupFile != null && await backupFile.exists()) {
+          try {
+            await backupFile.delete();
+          } catch (_) {}
+        }
+      } catch (_) {
+        if (backupFile != null && await backupFile.exists()) {
+          try {
+            await backupFile.rename(filePath);
+          } catch (_) {}
+        }
+        rethrow;
+      }
 
       if (launchInstallerOverride != null) {
         await launchInstallerOverride(filePath);

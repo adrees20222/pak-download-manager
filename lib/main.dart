@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
@@ -260,6 +261,32 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  final Map<String, Map<String, dynamic>> _pendingCaptures = {};
+
+  void _prunePendingCaptures() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _pendingCaptures.removeWhere(
+      (_, v) => (now - ((v['createdAt'] as int?) ?? 0)) > 5 * 60 * 1000,
+    );
+    while (_pendingCaptures.length > 128) {
+      _pendingCaptures.remove(_pendingCaptures.keys.first);
+    }
+  }
+
+  void _markPendingCapture(
+    String? captureId,
+    String status, {
+    String? taskId,
+    String? errorCode,
+  }) {
+    if (captureId == null || captureId.isEmpty) return;
+    final entry = _pendingCaptures[captureId];
+    if (entry == null) return;
+    entry['status'] = status;
+    if (taskId != null) entry['taskId'] = taskId;
+    if (errorCode != null) entry['errorCode'] = errorCode;
+  }
+
   Future<Map<String, dynamic>> _handleProtocolV3Rpc(
     Map<String, dynamic> rpc,
   ) async {
@@ -271,6 +298,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     Map<String, dynamic> okResp(
       String status, {
       String? taskId,
+      String? captureId,
       String? message,
       Map<String, dynamic>? config,
     }) =>
@@ -280,6 +308,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           'appVersion': _appVersion,
           'status': status,
           'taskId': ?taskId,
+          'captureId': ?captureId,
           'message': ?message,
           'config': ?config,
         };
@@ -320,6 +349,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
         return okResp('APP_RUNNING', message: 'PakDM window focused');
 
+      case 'getCaptureStatus':
+        _prunePendingCaptures();
+        final cid = (payload['captureId'] ?? '').toString().trim();
+        final rec = _pendingCaptures[cid];
+        if (rec == null) {
+          return okResp(
+            'UNKNOWN_CAPTURE',
+            captureId: cid,
+            message: 'Capture session unknown or expired.',
+          );
+        }
+        final st = (rec['status'] ?? 'DISMISSED').toString();
+        final tid = rec['taskId']?.toString();
+        return okResp(
+          st,
+          captureId: cid,
+          taskId: tid,
+          message: st == 'COMMITTED'
+              ? 'Task persisted in PakDM.'
+              : 'Capture status: $st',
+        );
+
       case 'enqueueDownload':
         final url = (payload['url'] ?? '').toString().trim();
         final lower = url.toLowerCase();
@@ -341,10 +392,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ? (payload['fileSize'] as num).toInt()
             : null;
 
-        // If the user disabled the IDM Capture Popup in Settings, silently
-        // enqueue auto_capture downloads directly into PakDM's durable queue.
+        // If the user disabled the IDM Capture Popup in Settings, durably
+        // persist the task BEFORE returning TASK_ACCEPTED with a real taskId.
         if (source == 'auto_capture' && !_controller.showCapturePopup) {
-          final uiId = _controller.addDownload(
+          final uiId = await _controller.addDownloadDurable(
             url: url,
             filename: filename.isNotEmpty ? filename : null,
             referer: referer.isNotEmpty ? referer : null,
@@ -353,21 +404,31 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           );
           if (uiId <= 0) {
             return errResp(
-              'INVALID_REQUEST',
-              'PakDM did not enqueue this download.',
+              'STORAGE_ERROR',
+              _controller.lastStorageError ??
+                  'PakDM could not durably save this download.',
             );
           }
           return okResp(
             'TASK_ACCEPTED',
             taskId: '$uiId',
-            message: 'Added to PakDM download queue',
+            message: 'Persisted in PakDM download queue',
           );
         }
 
-        // Default IDM-style behavior: immediately open the native PakDM
-        // Capture Popup (Filename, Size, Save Folder, Start Download / Download Later).
-        unawaited(_handleBrowserCapture({
+        // Default IDM-style behavior: open Capture Popup in PENDING_CAPTURE
+        // state. Extension pauses the browser download and only cancels after
+        // the user confirms AND PakDM persists a real numeric taskId.
+        _prunePendingCaptures();
+        final captureId =
+            'cap_${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(99999)}';
+        _pendingCaptures[captureId] = {
+          'status': 'PENDING_CAPTURE',
+          'createdAt': DateTime.now().millisecondsSinceEpoch,
+        };
+        final launchRes = await _handleBrowserCapture({
           'url': url,
+          'captureId': captureId,
           'saveDir': _controller.defaultSaveDir,
           if (kind.isNotEmpty) 'kind': kind,
           if (filename.isNotEmpty) 'filename': filename,
@@ -375,11 +436,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           if (referer.isNotEmpty) 'referer': referer,
           if (ua.isNotEmpty) 'ua': ua,
           if (cookies.isNotEmpty) 'cookies': cookies,
-        }));
+        });
+        if (launchRes != null && launchRes['ok'] == false) {
+          _markPendingCapture(captureId, 'ERROR', errorCode: 'POPUP_FAILED');
+          return errResp(
+            'POPUP_FAILED',
+            'Could not open PakDM Capture Popup.',
+          );
+        }
         return okResp(
-          'TASK_ACCEPTED',
-          taskId: 'capture_${DateTime.now().millisecondsSinceEpoch}',
-          message: 'Opened in PakDM Capture Popup',
+          'PENDING_CAPTURE',
+          captureId: captureId,
+          message: 'Awaiting user confirmation in PakDM Capture Popup',
         );
 
       default:
@@ -391,6 +459,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final action = payload['action'] as String? ?? '';
     final uiId = (payload['uiId'] as num?)?.toInt() ?? 0;
     if (!mounted) return;
+    if (action == 'capture_dismissed') {
+      final cid = payload['captureId']?.toString();
+      if (cid != null &&
+          _pendingCaptures[cid]?['status'] == 'PENDING_CAPTURE') {
+        _markPendingCapture(cid, 'DISMISSED');
+      }
+      return;
+    }
     if (action == 'open_browser') {
       final url = (payload['url'] as String? ?? '').trim();
       if (Platform.isWindows) {
@@ -554,20 +630,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
-  Future<void> _handleBrowserCapture(Map<String, dynamic> payload) async {
+  Future<Map<String, dynamic>?> _handleBrowserCapture(
+      Map<String, dynamic> payload) async {
     if (payload['kind'] == 'suppress_clipboard') {
       _suppressClipboardUntil =
           DateTime.now().add(const Duration(seconds: 4));
-      return;
+      return {'ok': true};
     }
     final url = payload['url']?.toString() ?? '';
-    if (url.isEmpty || !mounted) return;
+    final captureId = payload['captureId']?.toString();
+    if (url.isEmpty || !mounted) {
+      _markPendingCapture(captureId, 'DISMISSED');
+      return {'ok': false, 'error': 'Empty URL or unmounted state.'};
+    }
     _lastClipboardUrl = url;
     _suppressClipboardUntil = DateTime.now().add(const Duration(seconds: 4));
 
     // Confirmed downloads coming back from the separate popup window.
-    // Keep the main window minimized in the system tray if it was hidden so
-    // background downloads never interrupt the user's current browser window.
+    // Persist durably BEFORE returning ok & transitioning captureId -> COMMITTED.
     if (payload['confirmed'] == true) {
       var windowHidden = false;
       if (Platform.isWindows) {
@@ -586,7 +666,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             final entryUrl = entry['url']?.toString() ?? '';
             final title = entry['title']?.toString() ?? '';
             if (entryUrl.isNotEmpty) {
-              final id = _controller.addDownload(
+              final id = await _controller.addDownloadDurable(
                 url: entryUrl,
                 saveDir: customSaveDir,
                 filename: title.isNotEmpty
@@ -600,17 +680,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             }
           }
         }
-        if (firstId > 0 && mounted && !windowHidden && !queueOnly) {
+        if (firstId <= 0) {
+          _markPendingCapture(captureId, 'ERROR', errorCode: 'STORAGE_ERROR');
+          return {'ok': false, 'error': 'Failed to save playlist tasks.'};
+        }
+        _markPendingCapture(captureId, 'COMMITTED', taskId: '$firstId');
+        if (mounted && !windowHidden && !queueOnly) {
           await DownloadProgressDialog.show(
             context,
             controller: _controller,
             uiId: firstId,
           );
         }
-        return;
+        return {'ok': true, 'taskId': '$firstId'};
       }
 
-      final uiId = _controller.addDownload(
+      final uiId = await _controller.addDownloadDurable(
         url: url,
         filename: payload['filename']?.toString(),
         saveDir: customSaveDir,
@@ -622,14 +707,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         cookies: payload['cookies']?.toString(),
         startPaused: queueOnly,
       );
-      if (uiId > 0 && mounted && !windowHidden && !queueOnly) {
+      if (uiId <= 0) {
+        _markPendingCapture(captureId, 'ERROR', errorCode: 'STORAGE_ERROR');
+        return {
+          'ok': false,
+          'error': _controller.lastStorageError ??
+              'Could not persist download task.',
+        };
+      }
+      _markPendingCapture(captureId, 'COMMITTED', taskId: '$uiId');
+      if (mounted && !windowHidden && !queueOnly) {
         await DownloadProgressDialog.show(
           context,
           controller: _controller,
           uiId: uiId,
         );
       }
-      return;
+      return {'ok': true, 'taskId': '$uiId'};
     }
 
     // On Desktop, open a true separate OS popup window so the main window stays full-size and usable
@@ -648,12 +742,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
         if (Platform.isWindows) {
           final b64 = base64UrlEncode(utf8.encode(jsonEncode(normalized)));
-          await Process.start(
+          final proc = await Process.start(
             Platform.resolvedExecutable,
             ['--popup', b64],
-            mode: ProcessStartMode.detached,
+            mode: ProcessStartMode.normal,
           );
-          return;
+          if (captureId != null && captureId.isNotEmpty) {
+            unawaited(proc.exitCode.then((_) {
+              if (_pendingCaptures[captureId]?['status'] == 'PENDING_CAPTURE') {
+                _markPendingCapture(captureId, 'DISMISSED');
+              }
+            }));
+          }
+          return {'ok': true, 'captureId': captureId};
         }
         final popup = await WindowController.create(
           WindowConfiguration(
@@ -662,21 +763,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ),
         );
         await popup.show();
-        return;
+        return {'ok': true, 'captureId': captureId};
       } catch (_) {
         // Fall back to in-app dialog if multi-window creation fails
       }
     }
 
-    if (!mounted) return;
+    if (!mounted) {
+      _markPendingCapture(captureId, 'DISMISSED');
+      return {'ok': false};
+    }
     if (payload['kind'] == 'media' || MediaService.isMediaSiteUrl(url)) {
       await MediaDownloadDialog.show(
         context,
         controller: _controller,
         initialUrl: url,
       );
+      if (_pendingCaptures[captureId]?['status'] == 'PENDING_CAPTURE') {
+        _markPendingCapture(captureId, 'DISMISSED');
+      }
+      return {'ok': true};
     } else {
-      final uiId = _controller.addDownload(
+      final uiId = await _controller.addDownloadDurable(
         url: url,
         filename: payload['filename']?.toString(),
         audioUrl: payload['audioUrl']?.toString(),
@@ -686,13 +794,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         referer: payload['referer']?.toString(),
         cookies: payload['cookies']?.toString(),
       );
-      if (uiId > 0 && mounted) {
-        await DownloadProgressDialog.show(
-          context,
-          controller: _controller,
-          uiId: uiId,
-        );
+      if (uiId > 0) {
+        _markPendingCapture(captureId, 'COMMITTED', taskId: '$uiId');
+        if (mounted) {
+          await DownloadProgressDialog.show(
+            context,
+            controller: _controller,
+            uiId: uiId,
+          );
+        }
+        return {'ok': true, 'taskId': '$uiId'};
       }
+      _markPendingCapture(captureId, 'ERROR', errorCode: 'STORAGE_ERROR');
+      return {'ok': false, 'error': 'Could not persist download.'};
     }
   }
 
@@ -787,28 +901,36 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _toggleItemVault(DownloadItem item) async {
+    if (!item.isVaulted) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 4),
+          content: const Text(
+            'New Privacy Vault imports are disabled (feature retiring in v1.6.3).',
+          ),
+          action: _controller.vaultedItems.isNotEmpty
+              ? SnackBarAction(
+                  label: 'Safe Export',
+                  onPressed: () =>
+                      VaultDialog.showTransitionExporter(context, _controller),
+                )
+              : null,
+        ),
+      );
+      return;
+    }
     if (!await VaultService.hasPinConfigured()) {
+      return;
+    }
+    if (!_controller.vaultUnlocked) {
       if (!mounted) return;
       final ok = await VaultDialog.prompt(context);
       if (!ok) return;
       _controller.toggleVaultLock(true);
     }
-    final success = item.isVaulted
-        ? await _controller.restoreFromVault(item)
-        : await _controller.moveToVault(item);
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        duration: const Duration(seconds: 3),
-        content: Text(
-          success
-              ? (item.isVaulted
-                  ? 'Moved to encrypted Privacy Vault'
-                  : 'Restored to ${item.saveDir}')
-              : 'Could not update Vault for this file.',
-        ),
-      ),
-    );
+    await VaultDialog.showTransitionExporter(context, _controller);
   }
 
   Future<void> _openContainingFolder(DownloadItem item) async {
