@@ -616,9 +616,13 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ADBLOCK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn blocks_known_ad_domains_and_generates_cosmetic_css() {
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(should_block(
             "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
             "https://example.com/",
@@ -666,6 +670,7 @@ mod tests {
 
     #[test]
     fn classifies_ads_vs_trackers_accurately() {
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             check_block_kind(
                 "https://popads.net/pop.js",
@@ -694,6 +699,7 @@ mod tests {
 
     #[test]
     fn serialize_and_reload_rejects_corrupt_snapshot() {
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dat = serialize_engine();
         assert!(!dat.is_empty());
         assert!(load_serialized_engine(&dat).is_ok());
@@ -707,6 +713,7 @@ mod tests {
 
     #[test]
     fn corrupt_dat_cache_recovers_from_backup_and_rebuilds_when_both_corrupt() {
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pak_adblock_cache_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
