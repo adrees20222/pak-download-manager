@@ -179,6 +179,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             .where((e) => e.isNotEmpty)
             .toList(),
       },
+      getProgress: _controller.taskProgress,
       getTasks: () => _controller.items
           .map((it) => {
                 'uiId': it.uiId,

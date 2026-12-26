@@ -103,8 +103,12 @@ class PixeldrainService {
   }
 
   static bool isThirdPartyMirrorUrl(String rawUrl) {
-    final host = Uri.tryParse(rawUrl.trim())?.host.toLowerCase() ?? '';
-    return host == 'cdn.pixeldrain.eu.cc' || host.endsWith('.pixeldrain.eu.cc');
+    final host = Uri.tryParse(rawUrl.trim())
+            ?.host
+            .replaceFirst(RegExp(r'\.+$'), '')
+            .toLowerCase() ??
+        '';
+    return host == 'pixeldrain.eu.cc' || host.endsWith('.pixeldrain.eu.cc');
   }
 
   static PixeldrainFileInfo? parseOfficialInfoJson(

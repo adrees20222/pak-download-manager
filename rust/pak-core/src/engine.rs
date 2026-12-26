@@ -114,7 +114,8 @@ pub fn build_http_client_with_proxy(
         .no_deflate()
         .connect_timeout(Duration::from_secs(timeout_secs.max(10)))
         .read_timeout(Duration::from_secs(timeout_secs.max(45)))
-        .redirect(reqwest::redirect::Policy::limited(10));
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::none());
 
     if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(proxy) = reqwest::Proxy::all(p) {
@@ -129,6 +130,20 @@ fn common_headers(cfg: &DownloadConfig) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Ok(ua) = HeaderValue::from_str(&cfg.user_agent) {
         headers.insert(USER_AGENT, ua);
+    }
+    // Also cover restored jobs that predate header sanitation in the UI
+    // (both bare `pixeldrain.eu.cc` and any `*.pixeldrain.eu.cc` subdomain).
+    if Url::parse(&cfg.url)
+        .ok()
+        .and_then(|url| {
+            url.host_str().map(|h| {
+                let host = h.trim_end_matches('.').to_ascii_lowercase();
+                host == "pixeldrain.eu.cc" || host.ends_with(".pixeldrain.eu.cc")
+            })
+        })
+        .unwrap_or(false)
+    {
+        return headers;
     }
     if let Some(ref r) = cfg.referer {
         if !r.is_empty() {
@@ -169,13 +184,45 @@ fn parse_total_from_content_range(val: &str) -> Option<u64> {
     total.trim().parse::<u64>().ok()
 }
 
+/// Retain range validators across redirects, but never replay page credentials
+/// to a different origin (including workers starting on a resolved CDN URL).
+async fn send_download_get(
+    client: &Client,
+    source: &str,
+    mut url: Url,
+    mut headers: HeaderMap,
+) -> Result<reqwest::Response, PakError> {
+    let origin = validate_download_url(source)?.origin();
+    for hop in 0..=10 {
+        if url.origin() != origin {
+            headers.remove(COOKIE);
+            headers.remove(REFERER);
+            headers.remove(reqwest::header::AUTHORIZATION);
+        }
+        let response = client.get(url.clone()).headers(headers.clone()).send().await?;
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+            return Ok(response);
+        };
+        if hop == 10 {
+            break;
+        }
+        let next = location.to_str().ok().and_then(|s| url.join(s).ok())
+            .ok_or_else(|| PakError::InvalidUrl("Invalid download redirect".into()))?;
+        url = validate_download_url(next.as_str())?;
+    }
+    Err(PakError::InvalidUrl("Too many download redirects".into()))
+}
+
 /// Probes a URL using a 1-byte range request to detect file size, resumability, and filename.
 pub async fn probe_url(client: &Client, cfg: &DownloadConfig) -> Result<ProbeInfo, PakError> {
     let url = validate_download_url(&cfg.url)?;
     let mut headers = common_headers(cfg);
     headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
 
-    let resp = client.get(url.clone()).headers(headers).send().await?;
+    let resp = send_download_get(client, &cfg.url, url.clone(), headers).await?;
     let status = resp.status();
     if status.as_u16() == 429 {
         let retry_after_secs = resp
@@ -918,7 +965,7 @@ async fn fetch_segment_once(
 
     let resp = tokio::select! {
         _ = cancelled(&ctx.cancel, Some(&ctx.done_notify)) => return Err(PakError::Cancelled),
-        resp = ctx.client.get(ctx.url.clone()).headers(headers).send() => resp?,
+        resp = send_download_get(&ctx.client, &ctx.cfg.url, ctx.url.clone(), headers) => resp?,
     };
     let status = resp.status();
     if status.as_u16() == 429 {
@@ -1087,6 +1134,27 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn restored_mirror_omits_credentials() {
+        for url in [
+            "https://cdn.pixeldrain.eu.cc/sample",
+            "https://pixeldrain.eu.cc/sample",
+            "https://CDN.PIXELDRAIN.EU.CC./sample",
+        ] {
+            let cfg = DownloadConfig {
+                url: url.into(),
+                referer: Some("https://example.org/?session=fixture".into()),
+                cookies: Some("session=fixture".into()),
+                ..Default::default()
+            };
+            let headers = common_headers(&cfg);
+            assert!(
+                !headers.contains_key(REFERER) && !headers.contains_key(COOKIE),
+                "Expected mirror {url} to omit Referer and Cookie"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn external_file_verifies_content_and_length() {

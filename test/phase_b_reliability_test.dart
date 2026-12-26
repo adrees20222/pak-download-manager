@@ -80,13 +80,12 @@ void main() {
               },
             );
           }
-          if (method == 'GET' && path == '/tasks') {
+          if (method == 'GET' && path == '/tasks/42/progress') {
             return (
               statusCode: HttpStatus.ok,
               body: <String, dynamic>{
                 'ok': true,
-                'tasks': [
-                  {
+                'task': {
                     'uiId': 42,
                     'filename': 'Ubuntu.iso',
                     'url': 'https://example.org/Ubuntu.iso',
@@ -95,7 +94,6 @@ void main() {
                     'totalBytes': 10485760,
                     'speedBps': 1048576,
                   },
-                ],
               },
             );
           }
@@ -199,6 +197,7 @@ void main() {
         expect(item.bundleAssetsFailed, 0);
         // Completed asset /a1.css MUST NOT be re-downloaded during Retry Failed
         expect(hits['/a1.css'], a1HitsAfterFirstRun);
+        expect(await ctrl.flushStateNow(), isTrue);
         ctrl.dispose();
       } finally {
         await server.close(force: true);

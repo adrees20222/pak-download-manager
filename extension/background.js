@@ -1,5 +1,5 @@
 /**
- * PakDM Companion — Zero-Friction IDM-Grade MV3 Service Worker (Protocol v3).
+ * PakDM Companion — Zero-Friction MV3 Download Bridge Service Worker (Protocol v3).
  *
  * - Primary transport: Authenticated Native Messaging (`com.pakdm.host` -> `pak-nmhost.exe`)
  * - Instant auto-capture of browser file downloads ON by default (durable accept-before-cancel)
@@ -9,9 +9,10 @@
  */
 
 const HOST_NAME = "com.pakdm.host";
+const STORE_COMPLIANCE_MODE = false;
 const PROTOCOL_VERSION = 3;
 const CLIENT_NAME = "pakdm-companion";
-const CLIENT_VERSION = chrome.runtime.getManifest()?.version || "1.6.2";
+const CLIENT_VERSION = chrome.runtime.getManifest()?.version || "1.6.3";
 const RPC_TIMEOUT_MS = 6500;
 const MAX_COOKIE_LEN = 7500;
 
@@ -67,6 +68,28 @@ function isSupportedScheme(url) {
     lower.startsWith("https://") ||
     lower.startsWith("magnet:")
   );
+}
+
+/**
+ * In the Chrome/Edge Web Store edition (`STORE_COMPLIANCE_MODE === true`),
+ * YouTube / GoogleVideo URLs are strictly excluded from media sniffing,
+ * context menus, and download handoff per Chrome Web Store program policies.
+ */
+function isStoreRestrictedUrl(rawUrl) {
+  if (!STORE_COMPLIANCE_MODE || !rawUrl) return false;
+  try {
+    const host = new URL(String(rawUrl)).hostname.toLowerCase();
+    return (
+      host === "youtube.com" ||
+      host.endsWith(".youtube.com") ||
+      host === "youtu.be" ||
+      host.endsWith(".youtu.be") ||
+      host === "googlevideo.com" ||
+      host.endsWith(".googlevideo.com")
+    );
+  } catch (_) {
+    return false;
+  }
 }
 
 function extractExtension(url, filename) {
@@ -298,6 +321,8 @@ if (chrome.webRequest) {
       const refLower = String(reqMeta.referer || "").toLowerCase();
       const urlLower = String(details.url || "").toLowerCase();
       if (
+        isStoreRestrictedUrl(details.url) ||
+        isStoreRestrictedUrl(reqMeta.referer) ||
         refLower.includes("instagram.com") ||
         urlLower.includes("cdninstagram.com") ||
         (refLower.includes("tiktok.com") && info.ext !== "torrent")
@@ -684,6 +709,7 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const url = info.linkUrl || info.srcUrl || info.pageUrl || "";
   if (!isSupportedScheme(url)) return;
+  if (isStoreRestrictedUrl(url) || isStoreRestrictedUrl(tab?.url)) return;
   const isTorrent =
     url.toLowerCase().startsWith("magnet:") ||
     extractExtension(url, "") === "torrent";
@@ -763,6 +789,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           status: "ERROR",
           errorCode: "UNSUPPORTED_URL",
           message: "Only http://, https://, and magnet: URLs are supported."
+        });
+        return;
+      }
+      if (
+        isStoreRestrictedUrl(url) ||
+        isStoreRestrictedUrl(item?.referer) ||
+        isStoreRestrictedUrl(msg.tabUrl) ||
+        isStoreRestrictedUrl(sender.tab?.url)
+      ) {
+        sendResponse({
+          ok: false,
+          status: "STORE_RESTRICTED",
+          errorCode: "STORE_RESTRICTED",
+          message:
+            "YouTube downloading is disabled in the Chrome Web Store edition per store policy."
         });
         return;
       }

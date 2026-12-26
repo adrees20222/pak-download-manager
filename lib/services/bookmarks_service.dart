@@ -243,7 +243,12 @@ class BookmarksService extends ChangeNotifier {
     _bookmarks.sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
   }
 
-  Future<void> _persist() async {
+  Future<void>? _pendingSave;
+
+  // Serialize rapid edits so two operations never share the staging file.
+  Future<void> _persist() => _pendingSave = (_pendingSave ?? Future<void>.value()).then((_) => _writeBookmarks());
+
+  Future<void> _writeBookmarks() async {
     try {
       final file = await _storageFile();
       final tmp = File('${file.path}.tmp');
@@ -254,11 +259,6 @@ class BookmarksService extends ChangeNotifier {
         'bookmarks': _bookmarks.map((b) => b.toJson()).toList(),
       });
       await tmp.writeAsString(payload, flush: true);
-      if (await file.exists()) {
-        try {
-          await file.delete();
-        } catch (_) {}
-      }
       await tmp.rename(file.path);
     } catch (_) {}
   }

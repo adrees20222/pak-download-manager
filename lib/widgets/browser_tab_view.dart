@@ -10,6 +10,7 @@ import 'package:pak_download_manager/services/browser_sniffer_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/element_rules_service.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/services/offline_bundle_runner.dart';
 import 'package:pak_download_manager/services/pixeldrain_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/blocked_elements_dialog.dart';
@@ -27,6 +28,7 @@ class _BrowserTabState {
   final List<SniffedMedia> detected = [];
   bool loading = false;
   double progress = 0;
+  Future<void> scriptWork = Future.value();
 
   _BrowserTabState({
     required this.id,
@@ -51,7 +53,7 @@ class BrowserTabView extends StatefulWidget {
   State<BrowserTabView> createState() => _BrowserTabViewState();
 }
 
-class _BrowserTabViewState extends State<BrowserTabView> {
+class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObserver {
   final List<_BrowserTabState> _tabs = [];
   int _activeIndex = 0;
   int _nextTabId = 1;
@@ -104,16 +106,18 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   Future<void> _syncTabShieldScripts(
     _BrowserTabState tab,
     String targetUrl,
-  ) async {
+  ) => tab.scriptWork = tab.scriptWork.then((_) async {
+    if (!mounted || !_tabs.contains(tab) || tab.url != targetUrl) return;
     final ctrl = tab.webCtrl;
     if (ctrl == null) return;
     try {
-      await ctrl.removeAllUserScripts();
+      await ctrl.removeUserScriptsByGroupName(groupName: 'pakdm-shield');
     } catch (_) {}
     if (!tab.isOfflineBundle && _isShieldActiveFor(targetUrl)) {
       try {
         await ctrl.addUserScript(
           userScript: UserScript(
+            groupName: 'pakdm-shield',
             source: BrowserSnifferService.buildDocumentStartShieldJs(
               earlyCss: BrowserSnifferService.cosmeticCss(targetUrl),
             ),
@@ -121,6 +125,28 @@ class _BrowserTabViewState extends State<BrowserTabView> {
           ),
         );
       } catch (_) {}
+    }
+  });
+
+  Future<void> _applyShieldChange({String? host}) async {
+    for (final tab in List.of(_tabs)) {
+      final url = tab.url;
+      if (tab.isOfflineBundle || tab.webCtrl == null ||
+          (host != null && Uri.tryParse(url)?.host != host)) { continue; }
+      await _syncTabShieldScripts(tab, url);
+      if (!mounted || tab.url != url || !_tabs.contains(tab)) continue;
+      try {
+        await tab.webCtrl?.evaluateJavascript(source:
+          'window.__pakdmShieldCleanup?.();');
+        if (_isShieldActiveFor(url)) {
+          await tab.webCtrl?.evaluateJavascript(source:
+              BrowserSnifferService.buildDocumentStartShieldJs(
+                earlyCss: BrowserSnifferService.cosmeticCss(url)));
+        }
+      } catch (_) {
+        // Navigation may have replaced the document. The registered script
+        // handles the next load without discarding form input.
+      }
     }
   }
 
@@ -132,12 +158,13 @@ class _BrowserTabViewState extends State<BrowserTabView> {
     final next = _tabs[index];
     if (Platform.isAndroid) {
       prev.webCtrl?.pause().catchError((_) {});
-      next.webCtrl?.resume().catchError((_) {});
+
     }
     setState(() {
       _activeIndex = index;
       _urlCtrl.text = next.url;
     });
+    _resumeVisibleTab();
   }
 
   Future<void> _launchElementPicker() async {
@@ -232,6 +259,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _bookmarksService.init();
     _shieldService.init();
     final startUrl = (widget.initialUrl ?? '').trim();
@@ -266,6 +294,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   @override
   void dispose() {
     _counterFlushTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _urlCtrl.dispose();
     super.dispose();
   }
@@ -292,6 +321,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   }
 
   void _closeTab(int index) {
+    final previous = _activeTab;
     final victim = _tabs[index];
     victim.webCtrl?.stopLoading().catchError((_) {});
     victim.webCtrl = null;
@@ -308,11 +338,27 @@ class _BrowserTabViewState extends State<BrowserTabView> {
     }
     setState(() {
       _tabs.removeAt(index);
-      if (_activeIndex >= _tabs.length) {
-        _activeIndex = _tabs.length - 1;
-      }
+      _activeIndex = previous == victim
+          ? index.clamp(0, _tabs.length - 1)
+          : _tabs.indexOf(previous);
       _urlCtrl.text = _activeTab.url;
     });
+    if (previous == victim) _resumeVisibleTab();
+  }
+
+  void _resumeVisibleTab() {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (Platform.isAndroid &&
+        mounted &&
+        _tabs.isNotEmpty &&
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed)) {
+      _activeTab.webCtrl?.resume().catchError((_) {});
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _resumeVisibleTab();
   }
 
   String? _lastHandledTorrent;
@@ -453,7 +499,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   }
 
   Future<void> _showManualShareFallbackDialog(String reason) async {
-    final linkCtrl = TextEditingController();
+    var shareLink = '';
     final submitted = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -464,8 +510,8 @@ class _BrowserTabViewState extends State<BrowserTabView> {
           children: [
             Text(reason, style: const TextStyle(fontSize: 13)),
             const SizedBox(height: 12),
-            TextField(
-              controller: linkCtrl,
+            TextFormField(
+              onChanged: (v) => shareLink = v,
               decoration: const InputDecoration(
                 labelText: 'Paste copied Share link (optional)',
                 hintText: 'https://www.tiktok.com/... or https://www.instagram.com/reel/...',
@@ -481,13 +527,13 @@ class _BrowserTabViewState extends State<BrowserTabView> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, linkCtrl.text.trim()),
+            onPressed: () => Navigator.pop(ctx, shareLink.trim()),
             child: const Text('Inspect Link'),
           ),
         ],
       ),
     );
-    linkCtrl.dispose();
+
     if (submitted != null && submitted.isNotEmpty && mounted) {
       await MediaDownloadDialog.show(
         context,
@@ -500,9 +546,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   Future<void> _promptPixeldrainInspectDownload(String rawUrl) async {
     final info = await PixeldrainService.inspect(rawUrl);
     if (!mounted) return;
-    final nameCtrl = TextEditingController(
-      text: info?.name ?? PixeldrainService.extractFileId(rawUrl) ?? 'pixeldrain_file',
-    );
+    var name = info?.name ?? PixeldrainService.extractFileId(rawUrl) ?? 'pixeldrain_file';
     var useFastMirror = widget.controller.pixeldrainFastMirror;
     final confirmed = await showDialog<bool>(
       context: context,
@@ -513,8 +557,9 @@ class _BrowserTabViewState extends State<BrowserTabView> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              TextField(
-                controller: nameCtrl,
+              TextFormField(
+                initialValue: name,
+                onChanged: (v) => name = v,
                 decoration: const InputDecoration(
                   labelText: 'File Name',
                   border: OutlineInputBorder(),
@@ -556,16 +601,14 @@ class _BrowserTabViewState extends State<BrowserTabView> {
         ),
       ),
     );
-    final chosenName = nameCtrl.text.trim();
-    nameCtrl.dispose();
+    final chosenName = name.trim();
     if (confirmed == true && mounted) {
-      final uiId = widget.controller.addDownload(
-        url: rawUrl,
+      final uiId = await _capturePixeldrain(rawUrl,
         filename: chosenName.isNotEmpty ? chosenName : info?.name,
         expectedSha256: info?.sha256,
-        usePixeldrainFastMirror: useFastMirror,
+        mirror: useFastMirror,
       );
-      if (uiId > 0) {
+      if (mounted && uiId > 0) {
         await DownloadProgressDialog.show(
           context,
           controller: widget.controller,
@@ -598,13 +641,70 @@ class _BrowserTabViewState extends State<BrowserTabView> {
     }
   }
 
+  final _activeCaptures = <String, Future<int>>{};
+
+  Future<int> _capturePixeldrain(String url, {String? filename, String? referer,
+      String? userAgent, String? cookies, String? expectedSha256, bool? mirror}) {
+    final id = PixeldrainService.extractFileId(url) ?? url;
+    final key = 'web-${DateTime.now().microsecondsSinceEpoch}';
+    final controller = widget.controller;
+    final messages = ScaffoldMessenger.of(context);
+    return _activeCaptures.putIfAbsent(id, () async {
+      try {
+        while (mounted) {
+          var outcome = CaptureOutcome.failed;
+          var uiId = -1;
+          try {
+            uiId = await controller.addDownloadDurable(url: url,
+              captureKey: key, filename: filename, referer: referer,
+              userAgent: userAgent, cookies: cookies, expectedSha256: expectedSha256,
+              usePixeldrainFastMirror: mirror, onOutcome: (v) => outcome = v);
+          } catch (_) {
+            uiId = controller.acceptedTask(key) ?? -1;
+          }
+          if (uiId > 0) return uiId;
+          if (outcome == CaptureOutcome.duplicateSkipped) {
+            if (messages.mounted) {
+              messages.showSnackBar(const SnackBar(content: Text('Duplicate skipped by download settings.')));
+            }
+            break;
+          }
+          if (!mounted) {
+            if (messages.mounted) {
+              messages.showSnackBar(const SnackBar(content: Text('Download not saved. Retry from Add Download.')));
+            }
+            break;
+          }
+          final retry = await showDialog<bool>(
+            context: context, barrierDismissible: false,
+            builder: (ctx) => AlertDialog(
+              title: const Text('Download not saved'),
+              content: const Text('Check the destination and available storage, then retry.'),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+                FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Retry')),
+              ],
+            ));
+          if (retry != true) break;
+        }
+        return -1;
+      } finally {
+        _activeCaptures.remove(id);
+      }
+    });
+  }
+
   Future<void> _downloadMedia(SniffedMedia media) async {
     final pageUrl = _activeTab.url;
+    final mediaUri = Uri.tryParse(media.url);
+    final pageUri = Uri.tryParse(pageUrl);
+    final sameOriginPage = mediaUri != null &&
+        pageUri != null &&
+        OfflineBundleRunner.isSameOrigin(mediaUri, pageUri);
     final cookies = await _readCookiesForUrl(media.url) ??
-        (pageUrl.isNotEmpty ? await _readCookiesForUrl(pageUrl) : null);
+        (sameOriginPage ? await _readCookiesForUrl(pageUrl) : null);
     if (PixeldrainService.isPixeldrainFileUrl(media.url)) {
-      final uiId = await widget.controller.addDownloadDurable(
-        url: media.url,
+      final uiId = await _capturePixeldrain(media.url,
         referer: media.referer ?? (pageUrl.isNotEmpty ? pageUrl : null),
         cookies: cookies,
       );
@@ -1027,17 +1127,14 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                         if (choice == 'mode_aggressive') {
                           await _shieldService
                               .setGlobalMode(BrowserShieldMode.aggressive);
-                          await _syncTabShieldScripts(tab, tab.url);
-                          tab.webCtrl?.reload();
+                          await _applyShieldChange();
                         } else if (choice == 'mode_off') {
                           await _shieldService
                               .setGlobalMode(BrowserShieldMode.off);
-                          await _syncTabShieldScripts(tab, tab.url);
-                          tab.webCtrl?.reload();
+                          await _applyShieldChange();
                         } else if (choice == 'toggle_site' && host.isNotEmpty) {
                           await _shieldService.toggleHostDisabled(host);
-                          await _syncTabShieldScripts(tab, tab.url);
-                          tab.webCtrl?.reload();
+                          await _applyShieldChange(host: host);
                         } else if (choice == 'block_element') {
                           await _launchElementPicker();
                         } else if (choice == 'manage_rules') {
@@ -1047,8 +1144,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                             service: _shieldService,
                             currentHost: host,
                             onRulesChanged: () async {
-                              await _syncTabShieldScripts(tab, tab.url);
-                              tab.webCtrl?.reload();
+                              await _applyShieldChange(host: host);
                             },
                           );
                         }
@@ -1418,6 +1514,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                     initialUserScripts: (!t.isOfflineBundle && _isShieldActiveFor(t.url))
                         ? UnmodifiableListView<UserScript>([
                             UserScript(
+                              groupName: 'pakdm-shield',
                               source: BrowserSnifferService.buildDocumentStartShieldJs(
                                 earlyCss: BrowserSnifferService.cosmeticCss(t.url),
                               ),
@@ -1568,9 +1665,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                         final pageUrl = url.toString();
                         if (_isShieldActiveFor(pageUrl)) {
                           final css = BrowserSnifferService.cosmeticCss(pageUrl);
-                          if (css.isNotEmpty) {
-                            await ctrl.injectCSSCode(source: css);
-                          }
+
                           await ctrl.evaluateJavascript(
                             source: BrowserSnifferService.buildDocumentStartShieldJs(
                               earlyCss: css,
@@ -1578,6 +1673,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                           );
                         }
                       }
+                      if (t.isOfflineBundle) return;
                       await ctrl.evaluateJavascript(
                         source: BrowserSnifferService.snifferJs,
                       );
@@ -1713,8 +1809,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                       }
                       final cookies = await _readCookiesForUrl(u);
                       if (PixeldrainService.isPixeldrainFileUrl(u)) {
-                        final uiId = await widget.controller.addDownloadDurable(
-                          url: u,
+                        final uiId = await _capturePixeldrain(u,
                           filename: fname,
                           referer: t.url,
                           cookies: cookies,

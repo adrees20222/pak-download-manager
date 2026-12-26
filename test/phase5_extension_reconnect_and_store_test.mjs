@@ -166,8 +166,46 @@ function createReconnectEnv({ desktopUpRef }) {
 
   const storeBg = fs.readFileSync(path.join(storeDbgDir, "background.js"), "utf8");
   assert.ok(storeBg.includes('const HOST_NAME = "com.pakdm.host.debug";'));
+  assert.ok(storeBg.includes("const STORE_COMPLIANCE_MODE = true;"));
   assert.equal(storeBg.includes('const HOST_NAME = "com.pakdm.host";'), false);
-  console.log("[PASS] Store-equivalent debug package verified (zero ad-block, no site_adapters, isolated com.pakdm.host.debug)");
+  assert.equal(fs.existsSync(path.join(storeDbgDir, "guide.html")), false);
+
+  // Verify STORE_COMPLIANCE_MODE actively refuses YouTube URLs while allowing normal URLs
+  const storeCtx = {
+    chrome: {
+      runtime: {
+        id: "store_test_id",
+        getManifest: () => ({ version: "1.6.3" }),
+        onInstalled: { addListener() {} },
+        onStartup: { addListener() {} },
+        onMessage: { addListener(fn) { storeCtx._onMsg = fn; } },
+        sendNativeMessage(_h, _e, cb) { cb({ ok: true, status: "TASK_ACCEPTED", taskId: "55" }); }
+      },
+      storage: { local: { get(_d, cb) { cb && cb({}); return Promise.resolve({}); }, set() { return Promise.resolve(); } }, onChanged: { addListener() {} } },
+      tabs: { onRemoved: { addListener() {} }, onUpdated: { addListener() {} } },
+      contextMenus: { removeAll(cb) { cb && cb(); }, create() {}, onClicked: { addListener() {} } },
+      alarms: { create() {}, onAlarm: { addListener() {} } },
+      downloads: { onCreated: { addListener() {} } }
+    },
+    navigator: { userAgent: "Chrome/132.0" },
+    crypto: globalThis.crypto,
+    URL,
+    setTimeout,
+    clearTimeout,
+    Date,
+    console
+  };
+  vm.runInNewContext(storeBg, storeCtx);
+  const ytResp = await new Promise((resolve) =>
+    storeCtx._onMsg({ action: "downloadMedia", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }, {}, resolve)
+  );
+  assert.equal(ytResp.ok, false);
+  assert.equal(ytResp.errorCode, "STORE_RESTRICTED");
+  const okResp = await new Promise((resolve) =>
+    storeCtx._onMsg({ action: "downloadDirect", url: "https://example.org/file.zip" }, {}, resolve)
+  );
+  assert.equal(okResp.ok, true);
+  console.log("[PASS] Store-equivalent debug package verified (zero ad-block, YouTube restricted, isolated com.pakdm.host.debug)");
 }
 
 // 4. Privacy Policy document exists and discloses Native Messaging + zero ad-block

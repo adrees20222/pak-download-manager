@@ -14,6 +14,7 @@ void main() {
       enqueueCalls = 0;
       server = LocalIpcServer(
         onCapture: (_) => null,
+        getProgress: (id) => id == 42 ? {'uiId': id, 'status':'running'} : null,
         onRpc: (rpc) async {
           final action = rpc['action']?.toString() ?? '';
           final payload = rpc['payload'] is Map
@@ -84,6 +85,25 @@ void main() {
         client.close(force: true);
       }
     }
+
+    test('task progress requires authentication and reports removal', () async {
+      final client = HttpClient();
+      try {
+        for (final entry in [(42,false,401),(42,true,200),(99,true,404)]) {
+          final req = await client.getUrl(Uri.parse(
+              'http://127.0.0.1:${server.boundPort}/tasks/${entry.$1}/progress'));
+          if (entry.$2) req.headers.set('x-pak-token', server.token);
+          final response = await req.close();
+          final body = await utf8.decoder.bind(response).join();
+          expect(response.statusCode, entry.$3);
+          if (entry.$3 == 200) {
+            expect(jsonDecode(body)['task'], {'uiId':42,'status':'running'});
+          }
+        }
+      } finally {
+        client.close(force:true);
+      }
+    });
 
     test('rejects unauthenticated requests and third-party browser extension origins', () async {
       final noToken = await postRpc({

@@ -288,6 +288,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
   }
 
   Future<void> _closePopupWindow() async {
+    _progressClosed = true;
     _progressPollTimer?.cancel();
     _progressPollTimer = null;
     if (widget.onCloseForTest != null) {
@@ -344,65 +345,60 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
       };
     });
     unawaited(_pollProgressTask());
-    _progressPollTimer = Timer.periodic(
-      const Duration(milliseconds: 400),
-      (_) => unawaited(_pollProgressTask()),
-    );
   }
+
+  bool _polling = false;
+  int _pollFailures = 0;
+  bool _progressClosed = false;
 
   Future<void> _pollProgressTask() async {
     final tid = _progressTaskId;
-    if (tid == null || !mounted) return;
-    if (widget.ipcTransportForTest != null) {
-      try {
-        final res = await widget.ipcTransportForTest!('GET', '/tasks', null);
-        if (res.statusCode == HttpStatus.ok &&
-            mounted &&
-            res.body['tasks'] is List) {
-          for (final raw in (res.body['tasks'] as List)) {
-            if (raw is Map && (raw['uiId'] as num?)?.toInt() == tid) {
-              setState(() {
-                _progressTask = Map<String, dynamic>.from(raw);
-              });
-              final st = raw['status']?.toString() ?? '';
-              if (st == 'completed' || st == 'failed') {
-                _progressPollTimer?.cancel();
-              }
-              return;
-            }
-          }
-        }
-      } catch (_) {}
-      return;
-    }
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+    if (tid == null || !mounted || _progressClosed || _polling) return;
+    _progressPollTimer?.cancel();
+    _polling = true;
+    var terminal = false;
+    HttpClient? client;
     try {
-      final req = await client.getUrl(
-        Uri.parse('http://127.0.0.1:$_ipcPort/tasks'),
-      );
-      if (_ipcToken.isNotEmpty) req.headers.set('x-pak-token', _ipcToken);
-      final resp = await req.close().timeout(const Duration(seconds: 2));
-      final body = await utf8.decoder.bind(resp).join();
-      if (resp.statusCode == HttpStatus.ok && mounted) {
-        final decoded = jsonDecode(body);
-        if (decoded is Map && decoded['tasks'] is List) {
-          for (final raw in (decoded['tasks'] as List)) {
-            if (raw is Map && (raw['uiId'] as num?)?.toInt() == tid) {
-              setState(() {
-                _progressTask = Map<String, dynamic>.from(raw);
-              });
-              final st = raw['status']?.toString() ?? '';
-              if (st == 'completed' || st == 'failed') {
-                _progressPollTimer?.cancel();
-              }
-              return;
-            }
-          }
-        }
+      final path = '/tasks/$tid/progress';
+      final transport = widget.ipcTransportForTest;
+      final int status;
+      final Map<String, dynamic> body;
+      if (transport != null) {
+        final res = await transport('GET', path, null).timeout(const Duration(seconds: 2));
+        status = res.statusCode;
+        body = res.body;
+      } else {
+        client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+        final req = await client.getUrl(Uri.parse('http://127.0.0.1:$_ipcPort$path'));
+        req.headers.set('x-pak-token', _ipcToken);
+        final resp = await req.close().timeout(const Duration(seconds: 2));
+        status = resp.statusCode;
+        body = jsonDecode(await utf8.decoder.bind(resp).join().timeout(const Duration(seconds: 2))) as Map<String,dynamic>;
       }
+      if (!mounted || _progressClosed || _progressTaskId != tid) return;
+      if (status == 404) {
+        terminal = true;
+        setState(() => _progressTask = {...?_progressTask, 'status':'removed'});
+        return;
+      }
+      final raw = body['task'];
+      if (status != 200 || raw is! Map || raw['uiId'] != tid) {
+        throw const FormatException('Missing task progress');
+      }
+      terminal = const {'completed','failed','cancelled'}.contains(raw['status']);
+      setState(() {
+        _progressTask = Map<String,dynamic>.from(raw);
+        _pollFailures = 0;
+      });
     } catch (_) {
+      if (mounted && !_progressClosed) setState(() => _pollFailures++);
     } finally {
-      client.close(force: true);
+      client?.close(force: true);
+      _polling = false;
+      if (!terminal && mounted && !_progressClosed && _progressTaskId == tid) {
+        _progressPollTimer = Timer(Duration(milliseconds: 400 << _pollFailures.clamp(0, 4)),
+            () => unawaited(_pollProgressTask()));
+      }
     }
   }
 
@@ -603,6 +599,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     final speed = (t['speedBps'] as num?)?.toInt() ?? 0;
     final err = t['error']?.toString();
     final sha = t['expectedSha256']?.toString();
+    final removed = status == 'removed' || status == 'cancelled';
     final isRunning = status == 'running';
     final isDone = status == 'completed';
     final isFailed = status == 'failed';
@@ -666,6 +663,8 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
               style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 12),
+            if (removed) const Text('Task removed')
+            else if (_pollFailures > 0) const Text('Connection lost. Reconnecting…'),
             LinearProgressIndicator(
               value: progress,
               minHeight: 8,
@@ -716,7 +715,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
               runSpacing: 8,
               alignment: WrapAlignment.end,
               children: [
-                if (!isDone)
+                if (!isDone && !removed && _pollFailures == 0)
                   OutlinedButton.icon(
                     onPressed: () async {
                       await _sendRemoteAction({
@@ -731,7 +730,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                     ),
                     label: Text(isRunning ? 'Pause' : 'Resume'),
                   ),
-                if (!isDone)
+                if (!isDone && !removed && _pollFailures == 0)
                   OutlinedButton.icon(
                     onPressed: _confirmCancelFromProgress,
                     icon: const Icon(Icons.cancel_outlined, size: 18),

@@ -242,6 +242,14 @@ class BrowserSnifferService {
 
   if (window.__pakdmAdShieldV3) return;
   window.__pakdmAdShieldV3 = true;
+  const lifetime = new AbortController();
+  const hiddenByShield = new Map();
+  const hideAd = el => {
+    if (!hiddenByShield.has(el)) {
+      hiddenByShield.set(el, [el.style.display, el.style.getPropertyPriority('display')]);
+    }
+    el.style.setProperty('display','none','important');
+  };
 
   const notifyPopupBlocked = () => {
     try {
@@ -319,8 +327,19 @@ class BrowserSnifferService {
   // Incremental, rAF-budgeted, WeakSet-cached DOM overlay cleaner.
   // Never re-scans the entire document on dynamic mutations and pauses when
   // the tab is backgrounded (`document.hidden`).
+  const guardedOpen = window.open;
   const checkedNodes = new WeakSet();
   const pendingQueue = [];
+  const queued = new WeakSet();
+  let missedChanges = false;
+  const queueCandidate = (el, changed = false) => {
+    if (!el || el.nodeType !== 1 || el.closest('#pakdm-picker-host')) return;
+    if (changed) checkedNodes.delete(el);
+    if (queued.has(el) || checkedNodes.has(el)) return;
+    if (pendingQueue.length >= MAX_QUEUE_SIZE) { missedChanges = true; return; }
+    queued.add(el);
+    pendingQueue.push(el);
+  };
   const MAX_NODES_PER_FRAME = 60;
   const MAX_QUEUE_SIZE = 400;
   let rafScheduled = false;
@@ -349,9 +368,10 @@ class BrowserSnifferService {
     checkedNodes.add(el);
 
     const tag = el.tagName;
+    if (el.style && el.style.display === 'none') return;
     if (tag === 'INS' && el.classList && el.classList.contains('adsbygoogle')) {
       if (!isProtectedLegitDialog(el)) {
-        el.style.setProperty('display', 'none', 'important');
+        hideAd(el);
       }
       return;
     }
@@ -363,7 +383,7 @@ class BrowserSnifferService {
       idCls.includes('adbanner')
     ) {
       if (!isProtectedLegitDialog(el) && el.offsetHeight > 0 && el.offsetHeight <= 400) {
-        el.style.setProperty('display', 'none', 'important');
+        hideAd(el);
         return;
       }
     }
@@ -434,28 +454,39 @@ class BrowserSnifferService {
     if (!node || node.nodeType !== 1 || pendingQueue.length >= MAX_QUEUE_SIZE) return;
     const tag = node.tagName;
     if (tag === 'DIV' || tag === 'A' || tag === 'IFRAME' || tag === 'INS') {
-      if (!checkedNodes.has(node)) pendingQueue.push(node);
+      queueCandidate(node);
     }
     if (node.querySelectorAll && pendingQueue.length < MAX_QUEUE_SIZE) {
       const sub = node.querySelectorAll('div,a,iframe,ins.adsbygoogle');
       const limit = Math.min(sub.length, 48);
       for (let i = 0; i < limit && pendingQueue.length < MAX_QUEUE_SIZE; i++) {
-        if (!checkedNodes.has(sub[i])) pendingQueue.push(sub[i]);
+        queueCandidate(sub[i]);
       }
     }
   };
 
   const flushPending = () => {
     rafScheduled = false;
+    if (lifetime.signal.aborted) return;
     if (document.hidden || !document.body) return;
     let processed = 0;
     try {
       while (pendingQueue.length > 0 && processed < MAX_NODES_PER_FRAME) {
         const el = pendingQueue.shift();
+        queued.delete(el);
         inspectCandidate(el);
         processed++;
       }
     } catch (_) {}
+    if (missedChanges && pendingQueue.length < MAX_QUEUE_SIZE / 2) {
+      missedChanges = false;
+      // Bounded hit testing catches overlays even after a mutation burst.
+      for (const x of [0.25, 0.5, 0.75]) {
+        for (const y of [0.25, 0.5, 0.75]) {
+          queueCandidate(document.elementFromPoint(innerWidth*x, innerHeight*y), true);
+        }
+      }
+    }
     if (pendingQueue.length > 0) {
       scheduleFlush();
     }
@@ -485,9 +516,24 @@ class BrowserSnifferService {
         location.href = href;
       }
     }
-  }, true);
+  }, {capture:true, signal:lifetime.signal});
 
   let shieldObserver = null;
+  window.__pakdmShieldCleanup = () => {
+    lifetime.abort();
+    shieldObserver?.disconnect();
+    pendingQueue.length = 0;
+    if (window.open === guardedOpen) window.open = origOpen;
+    document.getElementById('pakdm-early-cosmetic')?.remove();
+    for (const [el, [value, priority]] of hiddenByShield) {
+      if (el.isConnected && el.style.display === 'none') {
+        el.style.setProperty('display', value, priority);
+      }
+    }
+    hiddenByShield.clear();
+    delete window.__pakdmAdShieldV3;
+    delete window.__pakdmShieldCleanup;
+  };
   const attachObserver = () => {
     if (document.body) {
       const initial = document.querySelectorAll(
@@ -495,19 +541,29 @@ class BrowserSnifferService {
       );
       const initCap = Math.min(initial.length, 200);
       for (let i = 0; i < initCap; i++) {
-        if (!checkedNodes.has(initial[i])) pendingQueue.push(initial[i]);
+        queueCandidate(initial[i]);
       }
       // Also check direct body children for CSS-classed fixed overlays
       const bodyKids = document.body.children || [];
       for (let i = 0; i < Math.min(bodyKids.length, 80); i++) {
-        if (!checkedNodes.has(bodyKids[i])) pendingQueue.push(bodyKids[i]);
+        queueCandidate(bodyKids[i]);
       }
       scheduleFlush();
     }
     if (document.documentElement) {
       shieldObserver = new MutationObserver((mutations) => {
-        if (document.hidden) return;
+        if (document.hidden) missedChanges = true;
         for (let m = 0; m < mutations.length; m++) {
+          if (mutations[m].removedNodes.length && hiddenByShield.size) {
+            for (const el of hiddenByShield.keys()) {
+              if (!el.isConnected) hiddenByShield.delete(el);
+            }
+          }
+          if (mutations[m].type === 'attributes') {
+            const el = mutations[m].target;
+            if (el.style && el.style.display !== 'none') queueCandidate(el, true);
+            continue;
+          }
           const added = mutations[m].addedNodes;
           if (!added || added.length === 0) continue;
           for (let j = 0; j < added.length; j++) {
@@ -519,14 +575,16 @@ class BrowserSnifferService {
       shieldObserver.observe(document.documentElement, {
         childList: true,
         subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class', 'hidden'],
       });
     }
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && pendingQueue.length > 0) scheduleFlush();
-    });
+      if (!document.hidden && (missedChanges || pendingQueue.length)) scheduleFlush();
+    }, {signal:lifetime.signal});
   };
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', attachObserver, { once: true });
+    document.addEventListener('DOMContentLoaded', attachObserver, { once: true, signal:lifetime.signal });
   } else {
     attachObserver();
   }

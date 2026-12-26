@@ -50,6 +50,7 @@ class OfflineBundleManifest {
   final String pageUrl;
   final String pageTitle;
   final String rawHtmlFile;
+  int generation = 0;
   final List<BundleAssetRecord> assets;
 
   OfflineBundleManifest({
@@ -62,6 +63,7 @@ class OfflineBundleManifest {
 
   Map<String, dynamic> toJson() => {
         'ownerMarker': ownerMarker,
+        'generation': generation,
         'pageUrl': pageUrl,
         'pageTitle': pageTitle,
         'rawHtmlFile': rawHtmlFile,
@@ -587,6 +589,7 @@ class OfflineBundleRunner {
     var lastCheckpointAt = DateTime.now();
     Future<void> manifestSaveChain = Future<void>.value();
 
+    Object? checkpointFailure;
     Future<void> checkpointManifest({bool force = false}) {
       final now = DateTime.now();
       if (!force &&
@@ -599,7 +602,10 @@ class OfflineBundleRunner {
       manifestSaveChain = manifestSaveChain.then((_) async {
         try {
           await _saveManifest(bundleDirPath, manifest);
-        } catch (_) {}
+          checkpointFailure = null;
+        } catch (error) {
+          checkpointFailure = error;
+        }
       });
       return manifestSaveChain;
     }
@@ -699,7 +705,13 @@ class OfflineBundleRunner {
     }
 
     await manifestSaveChain;
-    await _saveManifest(bundleDirPath, manifest);
+    if (!token.isCancelled) {
+      if (checkpointFailure != null) {
+        // One final synchronous retry. Propagate failure to the task controller.
+        debugPrint('Retrying failed offline checkpoint');
+      }
+      await _saveManifest(bundleDirPath, manifest);
+    }
 
     final doneCount = manifest.assets.where((a) => a.status == 'done').length;
     final failedCount = manifest.assets.where((a) => a.status == 'failed').length;
@@ -788,6 +800,7 @@ class OfflineBundleRunner {
     var current = Uri.tryParse(startUrl);
     final originUri = Uri.tryParse(pageUrl);
     var crossedOrigin = false;
+    final elapsed = Stopwatch()..start();
 
     for (var hop = 0; hop < 5; hop++) {
       if (token.isStopped || current == null) return null;
@@ -825,7 +838,7 @@ class OfflineBundleRunner {
       final resp = await req.close().timeout(const Duration(seconds: 12));
       if (resp.isRedirect &&
           resp.headers.value(HttpHeaders.locationHeader) != null) {
-        await resp.drain<void>();
+        await resp.listen(null).cancel();
         final next =
             current.resolve(resp.headers.value(HttpHeaders.locationHeader)!);
         if (originUri != null && !isSameOrigin(originUri, next)) {
@@ -835,14 +848,14 @@ class OfflineBundleRunner {
         continue;
       }
       if (resp.statusCode != HttpStatus.ok) {
-        await resp.drain<void>();
+        await resp.listen(null).cancel();
         return null;
       }
 
       // Fast-fail if Content-Length already exceeds remaining shared budget.
       if (resp.contentLength > 0 && resp.contentLength > budget.remainingBytes) {
         budget.capHit = true;
-        await resp.drain<void>();
+        await resp.listen(null).cancel();
         throw const _BudgetExceededException();
       }
 
@@ -854,11 +867,17 @@ class OfflineBundleRunner {
         sink = tmpFile.openWrite();
         await for (final chunk in resp.timeout(const Duration(seconds: 15))) {
           if (token.isStopped) return null;
+          if (elapsed.elapsed > const Duration(minutes: 5)) {
+            throw TimeoutException('Offline resource transfer timed out');
+          }
           if (!budget.tryReserve(chunk.length)) {
             throw const _BudgetExceededException();
           }
           written += chunk.length;
           sink.add(chunk);
+          if (written ~/ 524288 != (written - chunk.length) ~/ 524288) {
+            await sink.flush();
+          }
         }
         await sink.flush();
         await sink.close();
@@ -899,25 +918,68 @@ class OfflineBundleRunner {
   ) async {
     final file = File('$bundleDirPath${Platform.pathSeparator}$manifestFilename');
     final tmp = File('${file.path}.tmp');
-    await tmp.writeAsString(jsonEncode(manifest.toJson()), flush: true);
-    if (await file.exists()) {
-      try {
-        await file.delete();
-      } catch (_) {}
+    final generation = manifest.generation + 1;
+    final snapshot = jsonEncode({...manifest.toJson(), 'generation': generation});
+    await tmp.writeAsString(snapshot, flush: true);
+    final staged = await _readCandidate(tmp);
+    if (staged == null || staged.generation != generation) {
+      throw const FormatException('Invalid offline checkpoint');
     }
+    if (await _readCandidate(file) != null) {
+      final backup = File('${file.path}.bak');
+      await (await file.copy('${backup.path}.tmp')).rename(backup.path);
+    }
+    // Same-directory replacement. Never unlink the primary first.
     await tmp.rename(file.path);
+    manifest.generation = generation;
+  }
+
+  static Future<OfflineBundleManifest?> _readCandidate(File file) async {
+    try {
+      if (await FileSystemEntity.type(file.path, followLinks: false) !=
+          FileSystemEntityType.file) { return null; }
+      final data = jsonDecode(await file.readAsString());
+      if (data is! Map<String, dynamic> ||
+          data['ownerMarker'] != ownerMarker ||
+          data['assets'] is! List ||
+          data['pageUrl'] is! String) { return null; }
+      final result = OfflineBundleManifest.fromJson(data);
+      final page = Uri.tryParse(result.pageUrl);
+      if (page == null || !page.hasAuthority ||
+          !const ['http', 'https'].contains(page.scheme) ||
+          result.rawHtmlFile != '.pakdm_raw.html' ||
+          result.assets.length != (data['assets'] as List).length) { return null; }
+      final names = <String>{};
+      for (final asset in result.assets) {
+        if (!RegExp(r'^asset_\d+\.[a-zA-Z0-9]{1,8}$').hasMatch(asset.localName) ||
+            !names.add(asset.localName) || asset.bytes < 0 ||
+            !const ['done','pending','failed'].contains(asset.status)) { return null; }
+      }
+      result.generation = (data['generation'] ?? 0) as int;
+      return result.generation < 0 ? null : result;
+    } catch (_) {
+      return null;
+    }
   }
 
   static Future<OfflineBundleManifest?> _loadManifest(String bundleDirPath) async {
-    try {
-      final file = File('$bundleDirPath${Platform.pathSeparator}$manifestFilename');
-      if (!await file.exists()) return null;
-      final decoded = jsonDecode(await file.readAsString());
-      if (decoded is Map<String, dynamic> &&
-          decoded['ownerMarker'] == ownerMarker) {
-        return OfflineBundleManifest.fromJson(decoded);
-      }
-    } catch (_) {}
-    return null;
+    final file = File('$bundleDirPath${Platform.pathSeparator}$manifestFilename');
+    final primary = await _readCandidate(file);
+    var best = primary;
+    File? recovery;
+    for (final suffix in ['.tmp', '.bak']) {
+      final candidate = File('${file.path}$suffix');
+      final parsed = await _readCandidate(candidate);
+      if (parsed == null) { continue; }
+      if (best != null && (parsed.pageUrl != best.pageUrl ||
+          parsed.generation <= best.generation)) { continue; }
+      best = parsed;
+      recovery = candidate;
+    }
+    if (recovery != null) {
+      final copy = await recovery.copy('${file.path}.recover');
+      await copy.rename(file.path);
+    }
+    return best;
   }
 }

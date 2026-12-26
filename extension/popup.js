@@ -54,7 +54,7 @@ function loadDetectedStreams() {
         }
         streamsBox.style.display = "block";
         streamsTitle.textContent = `Detected Media (${items.length})`;
-        streamsEl.innerHTML = "";
+        streamsEl.textContent = "";
         items.slice(0, 12).forEach((it) => {
           const row = document.createElement("div");
           row.className = "stream-row";
@@ -215,7 +215,7 @@ autoCaptureToggle.addEventListener("change", () => {
       autoCaptureToggle.checked = Boolean(resp?.autoCaptureEnabled);
       setFeedback(
         autoCaptureToggle.checked
-          ? "Instant IDM download capture enabled."
+          ? "Instant download capture enabled."
           : "Auto-capture paused."
       );
     }

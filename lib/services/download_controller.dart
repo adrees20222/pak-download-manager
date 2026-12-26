@@ -37,9 +37,33 @@ enum OnFinishAction {
   const OnFinishAction(this.label);
 }
 
+enum CaptureOutcome { committed, alreadyAccepted, duplicateSkipped, failed }
+
 class DownloadController extends ChangeNotifier {
   final PakEngineFfi _ffi;
   final List<DownloadItem> _items = [];
+  final Map<int, DownloadItem> _byUiId = {};
+
+  Map<String, dynamic>? taskProgress(int id) {
+    final item = _byUiId[id];
+    if (item == null) return null;
+    return {
+      'uiId': id,
+      'filename': item.filename,
+      'status': item.status.name,
+      'downloadedBytes': item.downloadedBytes,
+      'totalBytes': item.totalBytes,
+      'speedBps': item.speedBps,
+      'expectedSha256': item.expectedSha256,
+      if (item.status == DownloadItemStatus.failed)
+        'error': 'Download failed. Open the main window for details.',
+    };
+  }
+
+  void _prepend(DownloadItem item) {
+    _byUiId[item.uiId] = item;
+    _items.insert(0,item);
+  }
   /// Raw records from any legacy pre-v1.6.3 Privacy Vault items preserved
   /// verbatim outside the active download list on upgrade so user metadata is
   /// never shown as broken ordinary downloads and never discarded on save.
@@ -401,13 +425,16 @@ class DownloadController extends ChangeNotifier {
         final list = raw['items'];
         if (list is List) {
           _items.clear();
+          _byUiId.clear();
           for (final entry in list.whereType<Map>()) {
             final map = Map<String, dynamic>.from(entry);
             // Segregate any pre-v1.6.3 vaulted items without mutating or deleting them.
             if (map['isVaulted'] == true) {
               _legacyVaultItems.add(map);
             } else {
-              _items.add(DownloadItem.fromJson(map));
+              final loaded = DownloadItem.fromJson(map);
+              _items.add(loaded);
+              _byUiId[loaded.uiId] = loaded;
             }
           }
           var maxId =
@@ -566,7 +593,7 @@ class DownloadController extends ChangeNotifier {
       if (ok) {
         if (pendingBatch != null && pendingBatch.isNotEmpty) {
           for (final item in pendingBatch.reversed) {
-            _items.insert(0, item);
+            _prepend(item);
           }
           if (key != null) {
             _acceptedTasks[key] = pendingBatch.first.uiId;
@@ -576,7 +603,7 @@ class DownloadController extends ChangeNotifier {
           }
         }
         if(pending!=null) {
-          _items.insert(0,pending);
+          _prepend(pending);
           if(key!=null) {
             _acceptedTasks[key]=pending.uiId;
             if(_acceptedTasks.length>512) _acceptedTasks.remove(_acceptedTasks.keys.first);
@@ -840,6 +867,7 @@ class DownloadController extends ChangeNotifier {
   /// positive `uiId` (and before dispatching active network I/O). Returns `-1`
   /// and rolls back the in-memory record if durable persistence fails.
   Future<int> addDownloadDurable({
+    void Function(CaptureOutcome outcome)? onOutcome,
     String? captureKey,
     required String url,
     String? filename,
@@ -857,6 +885,13 @@ class DownloadController extends ChangeNotifier {
     bool? usePixeldrainFastMirror,
     bool startPaused = false,
   }) async {
+    if (captureKey != null && captureKey.isNotEmpty) {
+      final existing = acceptedTask(captureKey);
+      if (existing != null) {
+        onOutcome?.call(CaptureOutcome.alreadyAccepted);
+        return existing;
+      }
+    }
     var effectiveUrl = url.trim();
     var effectiveFilename = filename;
     var effectiveSha256 = expectedSha256;
@@ -915,6 +950,7 @@ class DownloadController extends ChangeNotifier {
           await File('$dir${Platform.pathSeparator}$baseName').exists();
       if (exactExists || diskExists) {
         if (duplicateRule == 'skip') {
+          onOutcome?.call(CaptureOutcome.duplicateSkipped);
           return -1;
         }
       }
@@ -958,7 +994,7 @@ class DownloadController extends ChangeNotifier {
       ytDlpFormat:
           ytDlpFormat?.trim().isEmpty == true ? null : ytDlpFormat?.trim(),
       userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
-      referer: referer?.trim().isEmpty == true ? null : referer?.trim(),
+      referer: stripMirrorAuth || referer?.trim().isEmpty == true ? null : referer?.trim(),
       cookies: safeCookies?.trim().isEmpty == true ? null : safeCookies?.trim(),
       taskKind: inferredKind,
       torrentOnlyFiles:
@@ -969,7 +1005,11 @@ class DownloadController extends ChangeNotifier {
     _pendingWrites.add(item);
     final persisted = await flushStateNow(pending:item,key:captureKey);
     _pendingWrites.remove(item);
-    if (!persisted) return -1;
+    if (!persisted) {
+      onOutcome?.call(CaptureOutcome.failed);
+      return -1;
+    }
+    onOutcome?.call(CaptureOutcome.committed);
     notifyListeners();
 
     if (!startPaused && !queueOnlyMode && activeCount < maxParallelDownloads) {
@@ -1075,7 +1115,7 @@ class DownloadController extends ChangeNotifier {
       ytDlpFormat:
           ytDlpFormat?.trim().isEmpty == true ? null : ytDlpFormat?.trim(),
       userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
-      referer: referer?.trim().isEmpty == true ? null : referer?.trim(),
+      referer: stripMirrorAuth || referer?.trim().isEmpty == true ? null : referer?.trim(),
       cookies: safeCookies?.trim().isEmpty == true ? null : safeCookies?.trim(),
       taskKind: inferredKind,
       torrentOnlyFiles: torrentOnlyFiles != null ? List<int>.from(torrentOnlyFiles) : null,
@@ -1086,7 +1126,7 @@ class DownloadController extends ChangeNotifier {
               : DownloadItemStatus.running,
     );
 
-    _items.insert(0, item);
+    _prepend(item);
     if (item.status == DownloadItemStatus.queued ||
         item.status == DownloadItemStatus.paused) {
       notifyListeners();
@@ -1619,7 +1659,7 @@ class DownloadController extends ChangeNotifier {
         videoId: entry.videoId.isNotEmpty ? entry.videoId : null,
         status: DownloadItemStatus.queued,
       );
-      _items.insert(0, item);
+      _prepend(item);
       queuedItems.add((item, entry));
     }
     notifyListeners();
@@ -2515,6 +2555,7 @@ class DownloadController extends ChangeNotifier {
       _ffi.cancelDownload(item.engineId!);
     }
     _ffi.deleteTask(item.uiId);
+    _byUiId.remove(item.uiId);
     _items.removeWhere((e) => e.uiId == item.uiId);
     notifyListeners();
     _saveState();
@@ -2566,6 +2607,7 @@ class DownloadController extends ChangeNotifier {
   }
 
   void clearCompleted() {
+    _byUiId.removeWhere((_, i) => i.status == DownloadItemStatus.completed);
     _items.removeWhere((i) => i.status == DownloadItemStatus.completed);
     notifyListeners();
     _saveState();

@@ -21,7 +21,8 @@ import zipfile
 from pathlib import Path
 
 SKIP_ALWAYS = {"build_firefox.py", "build_packages.py"}
-STORE_EXCLUDED_FILES = SKIP_ALWAYS | {"site_adapters.js"}
+STORE_EXCLUDED_FILES = SKIP_ALWAYS | {"site_adapters.js", "guide.html"}
+FIREFOX_EXCLUDED_FILES = SKIP_ALWAYS | {"guide.html"}
 
 
 def write_zip(src_dir: Path, out_zip: Path, skip_names: set[str]):
@@ -86,8 +87,36 @@ def validate_store_dir(store_dir: Path, expected_host: str) -> None:
     undocumented = perms - ALLOWED_STORE_PERMISSIONS
     assert not undocumented, f"Undocumented Store permissions: {sorted(undocumented)}"
     assert not (store_dir / "site_adapters.js").exists(), "Store build must NOT contain site_adapters.js"
+    assert not (store_dir / "guide.html").exists(), "Store build must NOT contain sideload guide.html"
     bg_src = (store_dir / "background.js").read_text(encoding="utf-8")
     assert f'const HOST_NAME = "{expected_host}";' in bg_src, f"Expected HOST_NAME={expected_host}"
+    assert "const STORE_COMPLIANCE_MODE = true;" in bg_src, "Store build MUST enforce STORE_COMPLIANCE_MODE = true"
+    popup_js = (store_dir / "popup.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in popup_js, "Store popup.js must avoid innerHTML"
+
+
+def validate_firefox_dir(ff_dir: Path) -> None:
+    manifest = json.loads((ff_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest.get("manifest_version") == 3, "Firefox AMO must be MV3"
+    assert "key" not in manifest, "Firefox manifest must NOT include Chromium key"
+    bg = manifest.get("background", {})
+    assert bg.get("scripts") == ["background.js"] and "service_worker" not in bg, (
+        "Firefox MV3 must use background.scripts"
+    )
+    gecko = manifest.get("browser_specific_settings", {}).get("gecko", {})
+    assert gecko.get("id") == "pakdm@madreesdigipro.com", "Missing Firefox gecko ID"
+    assert gecko.get("data_collection_permissions") == {"required": ["none"]}, (
+        "Firefox AMO requires data_collection_permissions"
+    )
+    perms = set(manifest.get("permissions", []))
+    assert "declarativeNetRequest" not in perms, "Firefox build must have ZERO ad-blocking"
+    undocumented = perms - ALLOWED_STORE_PERMISSIONS
+    assert not undocumented, f"Undocumented Firefox permissions: {sorted(undocumented)}"
+    assert not (ff_dir / "guide.html").exists(), "Firefox AMO build must NOT contain sideload guide.html"
+    bg_src = (ff_dir / "background.js").read_text(encoding="utf-8")
+    assert 'const HOST_NAME = "com.pakdm.host";' in bg_src
+    popup_js = (ff_dir / "popup.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in popup_js, "Firefox popup.js must avoid innerHTML for AMO linter"
 
 
 def copy_tree(src_dir: Path, dest_dir: Path, skip_names: set[str]) -> None:
@@ -118,12 +147,20 @@ def main():
         write_zip(ext_dir, full_zip, SKIP_ALWAYS)
         print(f"[1/3] Full Power ZIP:   {full_zip} ({full_zip.stat().st_size} bytes)")
 
-        # 2. Chrome / Edge Web Store Edition (static validation only during debug)
+        # 2. Chrome / Edge Web Store Edition
         cws_dir = build_dir / "pakdm-extension-chrome-store"
         copy_tree(ext_dir, cws_dir, STORE_EXCLUDED_FILES)
         cws_manifest = build_store_manifest(base_manifest, debug_variant=False)
         (cws_dir / "manifest.json").write_text(
             json.dumps(cws_manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        cws_bg = cws_dir / "background.js"
+        cws_bg.write_text(
+            cws_bg.read_text(encoding="utf-8").replace(
+                "const STORE_COMPLIANCE_MODE = false;",
+                "const STORE_COMPLIANCE_MODE = true;",
+            ),
+            encoding="utf-8",
         )
         validate_store_dir(cws_dir, "com.pakdm.host")
         cws_zip = build_dir / f"pakdm-extension-chrome-store-v{ver}.zip"
@@ -132,7 +169,7 @@ def main():
 
         # 3. Firefox AMO Edition
         ff_dir = build_dir / "pakdm-extension-firefox"
-        copy_tree(ext_dir, ff_dir, SKIP_ALWAYS)
+        copy_tree(ext_dir, ff_dir, FIREFOX_EXCLUDED_FILES)
         ff_manifest = json.loads(json.dumps(base_manifest))
         ff_manifest.pop("key", None)
         ff_manifest["background"] = {"scripts": ["background.js"]}
@@ -146,6 +183,7 @@ def main():
         (ff_dir / "manifest.json").write_text(
             json.dumps(ff_manifest, indent=2) + "\n", encoding="utf-8"
         )
+        validate_firefox_dir(ff_dir)
         ff_zip = build_dir / f"pakdm-firefox-v{ver}.zip"
         write_zip(ff_dir, ff_zip, set())
         try:
@@ -184,9 +222,14 @@ def main():
     )
     sbg_path = store_dbg_dir / "background.js"
     sbg_path.write_text(
-        sbg_path.read_text(encoding="utf-8").replace(
+        sbg_path.read_text(encoding="utf-8")
+        .replace(
             'const HOST_NAME = "com.pakdm.host";',
             'const HOST_NAME = "com.pakdm.host.debug";',
+        )
+        .replace(
+            "const STORE_COMPLIANCE_MODE = false;",
+            "const STORE_COMPLIANCE_MODE = true;",
         ),
         encoding="utf-8",
     )

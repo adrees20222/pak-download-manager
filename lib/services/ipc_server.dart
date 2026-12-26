@@ -34,6 +34,7 @@ class LocalIpcServer {
   final Future<Map<String, dynamic>> Function(Map<String, dynamic> rpc)? onRpc;
   final Map<String, dynamic> Function()? getConfig;
   final void Function()? onExtensionPing;
+  final Map<String, dynamic>? Function(int)? getProgress;
   final List<Map<String, dynamic>> Function()? getTasks;
   final void Function(Map<String, dynamic> action)? onWindowAction;
 
@@ -43,6 +44,7 @@ class LocalIpcServer {
     this.getConfig,
     this.onExtensionPing,
     this.getTasks,
+    this.getProgress,
     this.onWindowAction,
   });
 
@@ -258,6 +260,16 @@ class LocalIpcServer {
       if (req.method == 'GET' && req.uri.path == '/config') {
         final cfg = getConfig?.call() ?? <String, dynamic>{};
         await _sendJson(req.response, HttpStatus.ok, cfg);
+        return;
+      }
+
+      final parts = req.uri.pathSegments;
+      if (req.method == 'GET' && parts.length == 3 &&
+          parts.first == 'tasks' && parts.last == 'progress') {
+        final id = int.tryParse(parts[1]);
+        final task = id == null || id <= 0 ? null : getProgress?.call(id);
+        await _sendJson(req.response, task == null ? 404 : 200,
+            {'ok': task != null, 'task': ?task});
         return;
       }
 

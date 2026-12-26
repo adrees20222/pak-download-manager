@@ -11,7 +11,8 @@ import 'package:pak_download_manager/services/app_profile.dart';
 Future<void> main(List<String> args) async {
   if(!kDebugMode) throw StateError('Debug only');
   WidgetsFlutterBinding.ensureInitialized();
-  if (args.contains('--popup')) {
+  final isolated = Platform.isWindows && args.contains('--fixture-only');
+  if (args.contains('--popup') && !isolated) {
     await app.main(args);
     return;
   }
@@ -21,6 +22,7 @@ Future<void> main(List<String> args) async {
     report.writeAsStringSync('$value\n',mode:FileMode.append);
     debugPrint('PAK_TEST $value');
   }
+  var passed = false;
   log('begin ${AppProfile.buildCommit}');
   const channel=MethodChannel('com.pakdm/share');
   const base='http://127.0.0.1:18923';
@@ -60,6 +62,7 @@ Future<void> main(List<String> args) async {
         }
       }
     }
+    passed = true;
     log('PASS all');
   } catch(e) {log('FAIL $e');}
   for (final entity in root.listSync(followLinks:false)) {
@@ -67,5 +70,6 @@ Future<void> main(List<String> args) async {
       await entity.delete();
     }
   }
+  if (isolated) exit(passed ? 0 : 1);
   await app.main(args);
 }

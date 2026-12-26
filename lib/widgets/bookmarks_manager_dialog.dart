@@ -49,13 +49,13 @@ class _BookmarksManagerDialogState extends State<BookmarksManagerDialog> {
   }
 
   Future<void> _promptCreateFolder() async {
-    final ctrl = TextEditingController();
+    var folderName = '';
     final name = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('New Bookmark Folder'),
-        content: TextField(
-          controller: ctrl,
+        content: TextFormField(
+          onChanged: (v) => folderName = v,
           autofocus: true,
           decoration: const InputDecoration(
             labelText: 'Folder name',
@@ -68,31 +68,32 @@ class _BookmarksManagerDialogState extends State<BookmarksManagerDialog> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            onPressed: () => Navigator.pop(ctx, folderName.trim()),
             child: const Text('Create'),
           ),
         ],
       ),
     );
-    ctrl.dispose();
-    if (name != null && name.isNotEmpty) {
+    if (mounted && name != null && name.isNotEmpty) {
       await widget.service.createFolder(name);
     }
   }
 
   Future<void> _promptEditBookmark(BrowserBookmark bm) async {
-    final titleCtrl = TextEditingController(text: bm.title);
+    var title = bm.title;
     var folderId = bm.folderId;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModal) => AlertDialog(
           title: const Text('Edit Bookmark'),
+          scrollable: true,
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(
-                controller: titleCtrl,
+              TextFormField(
+                initialValue: bm.title,
+                onChanged: (v) => title = v,
                 decoration: const InputDecoration(
                   labelText: 'Title',
                   border: OutlineInputBorder(),
@@ -100,6 +101,7 @@ class _BookmarksManagerDialogState extends State<BookmarksManagerDialog> {
               ),
               const SizedBox(height: 10),
               DropdownButtonFormField<String>(
+                isExpanded: true,
                 initialValue: widget.service.folders.any((f) => f.id == folderId)
                     ? folderId
                     : 'default',
@@ -129,9 +131,8 @@ class _BookmarksManagerDialogState extends State<BookmarksManagerDialog> {
         ),
       ),
     );
-    final newTitle = titleCtrl.text.trim();
-    titleCtrl.dispose();
-    if (ok == true) {
+    final newTitle = title.trim();
+    if (mounted && ok == true) {
       await widget.service.addOrUpdate(
         url: bm.url,
         title: newTitle.isNotEmpty ? newTitle : bm.title,
@@ -162,16 +163,14 @@ class _BookmarksManagerDialogState extends State<BookmarksManagerDialog> {
   }
 
   Future<void> _importHtml() async {
-    final ctrl = TextEditingController(
-      text:
-          '${widget.defaultExportDir}${Platform.pathSeparator}pakdm_bookmarks.html',
-    );
+    var importPath = '${widget.defaultExportDir}${Platform.pathSeparator}pakdm_bookmarks.html';
     final path = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Import HTML Bookmarks'),
-        content: TextField(
-          controller: ctrl,
+        content: TextFormField(
+          initialValue: importPath,
+          onChanged: (v) => importPath = v,
           decoration: const InputDecoration(
             labelText: 'Path to bookmarks.html file',
             border: OutlineInputBorder(),
@@ -183,14 +182,13 @@ class _BookmarksManagerDialogState extends State<BookmarksManagerDialog> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            onPressed: () => Navigator.pop(ctx, importPath.trim()),
             child: const Text('Import'),
           ),
         ],
       ),
     );
-    ctrl.dispose();
-    if (path == null || path.isEmpty) return;
+    if (!mounted || path == null || path.isEmpty) return;
     try {
       final f = File(path);
       if (!await f.exists()) {
