@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
+import '../services/legacy_recovery.dart';
 
 import 'package:flutter/material.dart';
 import 'package:pak_download_manager/services/autostart_service.dart';
@@ -38,6 +40,44 @@ class _SettingsDialogState extends State<SettingsDialog>
   late TextEditingController _excludePatternsCtrl;
 
   bool _autostart = false;
+  late final _legacyFiles = LegacyRecovery.sources();
+  bool _exporting = false;
+
+  Future<void> _recover(int count) async {
+    final root = widget.controller.defaultSaveDir;
+    if (root.isEmpty || _exporting) return;
+    final destination = Directory('$root${Platform.pathSeparator}Vault_Export');
+    final pin = TextEditingController();
+    final ok = await showDialog<bool>(context: context, builder: (dialog) =>
+      AlertDialog(title: const Text('Recover legacy files'), content: Column(
+        mainAxisSize: MainAxisSize.min, children: [
+          Text('Export $count unencrypted copies to ${destination.path} in a new folder? Original files will be kept.'),
+          TextField(controller:pin, obscureText:true, enableSuggestions:false,
+            autocorrect:false,decoration:const InputDecoration(labelText:'Existing PIN')),
+        ]),actions:[
+          TextButton(onPressed:()=>Navigator.pop(dialog,false),child:const Text('Cancel')),
+          FilledButton(onPressed:()=>Navigator.pop(dialog,true),child:const Text('Export copies')),
+        ]));
+    final value=pin.text;
+    pin.clear();
+    if(!mounted || ok!=true) return;
+    setState(()=>_exporting=true);
+    String message;
+    try {
+      final n = await LegacyRecovery.export(
+        value,
+        destination,
+        legacyItems: widget.controller.legacyVaultItemsSnapshot,
+      );
+      message='Verified $n copies in ${destination.path}';
+    } catch (_) {
+      message='Recovery failed. Check your PIN, storage and legacy files. Originals were kept.';
+    }
+    if(mounted) {
+      setState(()=>_exporting=false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(message)));
+    }
+  }
   MediaToolStatus? _toolStatus;
   String? _denoInstallStatus;
   late bool _wifiOnly;
@@ -151,6 +191,16 @@ class _SettingsDialogState extends State<SettingsDialog>
                   // 1. General
                   ListView(
                     children: [
+                      if (widget.controller.lastRecoveryNotice != null || widget.controller.lastStorageError != null)
+                        Text(widget.controller.lastStorageError ?? widget.controller.lastRecoveryNotice!),
+                      if (kDebugMode)
+                        FutureBuilder<List<File>>(future:_legacyFiles,builder:(context,snapshot){
+                          final count=snapshot.data?.length ?? 0;
+                          if (count==0 && widget.controller.legacyVaultItemCount==0) return const SizedBox.shrink();
+                          return ListTile(title:const Text('Recover legacy files'),
+                            subtitle: Text(count==0 ? 'Legacy records exist but original files are unavailable.' : '$count files available'),
+                            onTap: count==0 || _exporting ? null : ()=>_recover(count));
+                        }),
                       if (Platform.isWindows)
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,

@@ -193,6 +193,9 @@ void main() {
       ctrl.defaultSaveDir = dlDir.path;
       ctrl.queueOnlyMode = true;
 
+      ctrl.duplicateRule = 'overwrite';
+      final original = File('${dlDir.path}/secret.bin');
+      await original.writeAsString('original');
       final id = await ctrl.addDownloadDurable(
         url: 'https://example.com/secret.bin?token=do_not_log_me',
         filename: 'secret.bin',
@@ -200,6 +203,7 @@ void main() {
         startPaused: true,
       );
       expect(id, -1);
+      expect(await original.readAsString(), 'original');
       expect(ctrl.items, isEmpty);
       expect(ctrl.lastStorageError, isNotNull);
       expect(ctrl.lastStorageError!.contains('do_not_log_me'), isFalse);
