@@ -1,18 +1,12 @@
 import 'dart:convert';
-
-import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
+import 'package:pak_download_manager/services/element_rules_service.dart';
+import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 
-enum BrowserShieldMode {
-  standard('Standard'),
-  strict('Strict'),
-  off('Off');
-
-  final String label;
-  const BrowserShieldMode(this.label);
-}
+export 'package:pak_download_manager/services/element_rules_service.dart'
+    show BrowserShieldMode;
 
 class SniffedMedia {
   final String url;
@@ -30,7 +24,8 @@ class SniffedMedia {
   }) : detectedAt = detectedAt ?? DateTime.now();
 }
 
-/// Ad/Popup host filter, Hybrid Media Classifier, JS Sniffer, and Offline Study Bundle saver.
+/// 5-Layer Ad/Tracker/Popup Shield, Hybrid Media Classifier, Element Picker JS,
+/// and JS Sniffer for PakDM Built-in Browser.
 class BrowserSnifferService {
   static const Set<String> defaultBlockedHosts = {
     'doubleclick.net',
@@ -49,6 +44,7 @@ class BrowserSnifferService {
     'adsterra.com',
     'onclickads.net',
     'my.rtmark.net',
+    'rtmark.net',
     'llvpn.com',
     'luugy.com',
     'ads.mixrootmod.com',
@@ -59,11 +55,31 @@ class BrowserSnifferService {
     'vinnyvower.cfd',
     'potencetoph.cfd',
     'ixoraarsheen.rest',
+    'monetag.com',
+    'hilltopads.net',
+    'clickadu.com',
+    'admaven.com',
+  };
+
+  static const Set<String> defaultTrackerHosts = {
+    'google-analytics.com',
+    'googletagmanager.com',
+    'scorecardresearch.com',
+    'quantserve.com',
+    'hotjar.com',
+    'mixpanel.com',
+    'segment.io',
+    'segment.com',
+    'amplitude.com',
+    'sentry.io',
+    'clarity.ms',
+    'mc.yandex.ru',
+    'pixel.facebook.com',
+    'analytics.tiktok.com',
+    'histats.com',
   };
 
   static final Set<String> allowedExceptions = <String>{};
-  static final Map<String, BrowserShieldMode> siteShieldOverrides =
-      <String, BrowserShieldMode>{};
 
   static const Set<String> _dangerousExtensions = {
     'exe',
@@ -80,8 +96,6 @@ class BrowserSnifferService {
     'apk',
   };
 
-  /// Returns true if a filename or download URL points to a runnable executable
-  /// that should trigger a user safety warning before downloading from web pages.
   static bool isDangerousExecutable(String filenameOrUrl) {
     final trimmed = filenameOrUrl.trim().toLowerCase();
     if (trimmed.isEmpty) return false;
@@ -98,9 +112,10 @@ class BrowserSnifferService {
   ) {
     final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
     if (host.isNotEmpty) {
-      if (allowedExceptions.contains(host)) return BrowserShieldMode.off;
-      final override = siteShieldOverrides[host];
-      if (override != null) return override;
+      if (allowedExceptions.contains(host) ||
+          ElementRulesService.shared.isHostDisabled(host)) {
+        return BrowserShieldMode.off;
+      }
     }
     return globalMode;
   }
@@ -112,143 +127,281 @@ class BrowserSnifferService {
     return uri != null && uri.path.endsWith('.torrent');
   }
 
-  static bool shouldBlockUrl(
+  /// Fast-path network classification minimizing unnecessary Dart <-> Rust FFI calls:
+  /// returns `0` = allow, `1` = ad, `2` = tracker.
+  static int classifyBlockKind(
     String rawUrl, {
     String sourceUrl = '',
     String requestType = 'other',
   }) {
+    if (rawUrl.isEmpty) return 0;
+    final lower = rawUrl.toLowerCase();
+    // Fast-path skip non-network schemes before parsing or FFI crossing.
+    if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+      return 0;
+    }
     final uri = Uri.tryParse(rawUrl);
-    if (uri == null) return false;
+    if (uri == null) return 0;
     final host = uri.host.toLowerCase();
-    if (host.isEmpty || allowedExceptions.contains(host)) return false;
+    if (host.isEmpty ||
+        allowedExceptions.contains(host) ||
+        ElementRulesService.shared.isHostDisabled(host)) {
+      return 0;
+    }
     if (sourceUrl.isNotEmpty) {
       final srcHost = Uri.tryParse(sourceUrl)?.host.toLowerCase() ?? '';
-      if (srcHost.isNotEmpty && allowedExceptions.contains(srcHost)) {
-        return false;
+      if (srcHost.isNotEmpty &&
+          (allowedExceptions.contains(srcHost) ||
+              ElementRulesService.shared.isHostDisabled(srcHost))) {
+        return 0;
       }
     }
-    if (PakEngineFfi.shared.isAvailable &&
-        PakEngineFfi.shared.adblockShouldBlock(
-          rawUrl,
-          sourceUrl: sourceUrl,
-          requestType: requestType,
-        )) {
-      return true;
+    if (PakEngineFfi.shared.isAvailable) {
+      final kind = PakEngineFfi.shared.adblockCheckKind(
+        rawUrl,
+        sourceUrl: sourceUrl,
+        requestType: requestType,
+      );
+      if (kind != 0) return kind;
+    }
+    for (final tr in defaultTrackerHosts) {
+      if (host == tr || host.endsWith('.$tr')) return 2;
     }
     for (final blocked in defaultBlockedHosts) {
-      if (host == blocked || host.endsWith('.$blocked')) {
-        return true;
-      }
+      if (host == blocked || host.endsWith('.$blocked')) return 1;
     }
-    return false;
+    return 0;
   }
+
+  static bool shouldBlockUrl(
+    String rawUrl, {
+    String sourceUrl = '',
+    String requestType = 'other',
+  }) =>
+      classifyBlockKind(
+        rawUrl,
+        sourceUrl: sourceUrl,
+        requestType: requestType,
+      ) !=
+      0;
 
   static String cosmeticCss(String pageUrl) {
     final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
-    if (host.isNotEmpty && allowedExceptions.contains(host)) return '';
-    return PakEngineFfi.shared.adblockCosmeticCss(pageUrl);
+    if (host.isNotEmpty &&
+        (allowedExceptions.contains(host) ||
+            ElementRulesService.shared.isHostDisabled(host))) {
+      return '';
+    }
+    final engineCss = PakEngineFfi.shared.adblockCosmeticCss(pageUrl);
+    final customCss = ElementRulesService.shared.customCosmeticCssForUrl(pageUrl);
+    if (engineCss.isEmpty) return customCss;
+    if (customCss.isEmpty) return engineCss;
+    return '$engineCss\n$customCss';
   }
 
-  /// Anti-popunder & targeted multi-signature ad-overlay remover injected when
-  /// Shield is ON. Preserves legitimate cookie consents, login forms & real CAPTCHAs.
-  static String buildAntiPopunderJs({bool strict = false}) =>
-      antiPopunderJs.replaceAll('__PAKDM_STRICT_MODE__', strict ? 'true' : 'false');
+  /// Layer 2 + 3 + 4: Document-start shield injected via `initialUserScripts`
+  /// (`AT_DOCUMENT_START`) before page scripts run.
+  ///
+  /// Safety invariants:
+  /// - NEVER performs automatic synthetic click replay.
+  /// - Strictly protects login forms, password fields, payment frames, video
+  ///   controls, cookie consent notices, and real CAPTCHAs.
+  static String buildDocumentStartShieldJs({String earlyCss = ''}) {
+    final escapedCss = jsonEncode(earlyCss);
+    return _documentStartShieldJs.replaceAll('__PAKDM_EARLY_CSS__', escapedCss);
+  }
 
-  static const String antiPopunderJs = r'''
+  static String buildAntiPopunderJs({bool strict = true}) =>
+      buildDocumentStartShieldJs();
+
+  static const String _documentStartShieldJs = r'''
 (() => {
-  const STRICT = __PAKDM_STRICT_MODE__;
-  if (window.__pakdmAdShield && window.__pakdmAdShieldStrict === STRICT) return;
-  window.__pakdmAdShield = true;
-  window.__pakdmAdShieldStrict = STRICT;
-  const pageHost = location.hostname;
+  const EARLY_CSS = __PAKDM_EARLY_CSS__;
+  function applyEarlyCss(cssText) {
+    if (!cssText) return;
+    try {
+      const mount = () => {
+        const parent = document.head || document.documentElement;
+        if (!parent) return;
+        let st = document.getElementById('pakdm-early-cosmetic');
+        if (!st) {
+          st = document.createElement('style');
+          st.id = 'pakdm-early-cosmetic';
+          parent.appendChild(st);
+        }
+        st.textContent = cssText;
+      };
+      if (document.head || document.documentElement) {
+        mount();
+      } else {
+        document.addEventListener('DOMContentLoaded', mount, { once: true });
+      }
+    } catch (_) {}
+  }
+  applyEarlyCss(EARLY_CSS);
+
+  if (window.__pakdmAdShieldV3) return;
+  window.__pakdmAdShieldV3 = true;
+
+  const notifyPopupBlocked = () => {
+    try {
+      if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
+        window.flutter_inappwebview.callHandler('pakdmShieldEvent', { kind: 'popup' });
+      }
+    } catch (_) {}
+  };
+
+  const pageHost = (location.hostname || '').toLowerCase();
   const origOpen = window.open;
   window.open = function(url, target, features) {
     try {
-      const s = String(url || '');
+      const s = String(url || '').trim();
       if (s.startsWith('magnet:')) {
         location.href = s;
         return null;
       }
-      if (!s) return null;
+      if (!s || s === 'about:blank') {
+        notifyPopupBlocked();
+        return null;
+      }
       const u = new URL(s, location.href);
       const h = (u.hostname || '').toLowerCase();
       const isAuthPopup =
         h.includes('accounts.google.') ||
         h.includes('login.microsoftonline.') ||
         h.includes('appleid.apple.') ||
+        h.includes('paypal.com') ||
+        h.includes('stripe.com') ||
         s.includes('/oauth') ||
         s.includes('dialog/oauth') ||
         (h === 'github.com' && s.includes('/login'));
       if (!isAuthPopup && h && h !== pageHost && !h.endsWith('.' + pageHost)) {
+        notifyPopupBlocked();
         return null;
       }
       return origOpen ? origOpen.apply(window, arguments) : null;
     } catch (_) {
+      notifyPopupBlocked();
       return null;
     }
   };
+
   const isProtectedLegitDialog = (el) => {
     try {
-      if (el.querySelector('input[type="password"], form[action*="login"], iframe[src*="challenges.cloudflare.com"], iframe[src*="hcaptcha.com"], iframe[src*="recaptcha"]')) {
+      if (el.id === 'pakdm-picker-host') return true;
+      if (el.querySelector && el.querySelector(
+        'input[type="password"], form[action*="login"], form[action*="signin"], ' +
+        'video, audio, [role="dialog"] input, ' +
+        'iframe[src*="challenges.cloudflare.com"], iframe[src*="hcaptcha.com"], ' +
+        'iframe[src*="recaptcha"], iframe[src*="stripe.com"], iframe[src*="paypal.com"]'
+      )) {
         return true;
       }
       const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
-      if (idCls.includes('cookie') || idCls.includes('consent') || idCls.includes('gdpr') || idCls.includes('onetrust')) {
+      if (
+        idCls.includes('cookie') ||
+        idCls.includes('consent') ||
+        idCls.includes('gdpr') ||
+        idCls.includes('onetrust') ||
+        idCls.includes('login') ||
+        idCls.includes('signin') ||
+        idCls.includes('checkout') ||
+        idCls.includes('payment') ||
+        idCls.includes('player') ||
+        idCls.includes('controls')
+      ) {
         return true;
       }
     } catch (_) {}
     return false;
   };
+
   const cleanOverlays = () => {
-    document.querySelectorAll('div,a,iframe').forEach(el => {
-      const st = getComputedStyle(el);
-      const z = parseInt(st.zIndex || '0', 10);
-      if (z >= 999999 && (st.position === 'fixed' || st.position === 'absolute')) {
-        if (isProtectedLegitDialog(el)) return;
-        const txt = (el.innerText || '').trim();
-        // Signature 1: Invisible full-screen click-hijack trap
-        if (txt === '' && !el.querySelector('input,button,video,form') &&
-            el.offsetWidth >= window.innerWidth * 0.6 && el.offsetHeight >= window.innerHeight * 0.5) {
-          el.remove();
-          return;
-        }
-        // Signature 2: Multi-signal fake verification / ad vignette wrapper
-        // (max-int z-index fixed wrapper hosting a sandboxed srcdoc iframe with allow-popups)
-        if (st.position === 'fixed' && z >= 2000000000) {
-          const sdFrame = el.tagName === 'IFRAME'
-            ? (el.hasAttribute('srcdoc') ? el : null)
-            : el.querySelector('iframe[srcdoc]');
-          if (sdFrame) {
-            const sb = (sdFrame.getAttribute('sandbox') || '').toLowerCase();
-            if (sb.includes('allow-popups') || STRICT) {
+    try {
+      if (!document.body) return;
+      const vw = window.innerWidth || 1;
+      const vh = window.innerHeight || 1;
+      document.querySelectorAll('div,a,iframe').forEach(el => {
+        if (el.id === 'pakdm-picker-host') return;
+        const st = getComputedStyle(el);
+        if (st.display === 'none') return;
+        const z = parseInt(st.zIndex || '0', 10) || 0;
+
+        if (z >= 99999 && (st.position === 'fixed' || st.position === 'absolute')) {
+          if (isProtectedLegitDialog(el)) return;
+          const txt = (el.innerText || '').trim();
+          const bg = (st.backgroundColor || '').replace(/\s+/g, '');
+          const isTransparent =
+            parseFloat(st.opacity || '1') <= 0.05 ||
+            bg === 'transparent' ||
+            bg === 'rgba(0,0,0,0)';
+          // Signature 1: Invisible full-viewport click-hijack trap
+          if (
+            txt === '' &&
+            isTransparent &&
+            !el.querySelector('input,button,video,audio,form,canvas') &&
+            el.offsetWidth >= vw * 0.55 &&
+            el.offsetHeight >= vh * 0.45
+          ) {
+            el.remove();
+            return;
+          }
+          // Signature 2: Max-int fixed vignette wrapper with sandboxed srcdoc iframe
+          if (st.position === 'fixed' && z >= 2000000000) {
+            const sdFrame = el.tagName === 'IFRAME'
+              ? (el.hasAttribute('srcdoc') ? el : null)
+              : el.querySelector('iframe[srcdoc]');
+            if (sdFrame) {
               el.remove();
               return;
             }
           }
         }
-      }
-      if (el.tagName === 'IFRAME') {
-        const src = (el.getAttribute('src') || '').toLowerCase();
-        if (src.includes('ads') || src.includes('pop') || src.includes('banner') ||
-            src.includes('doubleclick') || src.includes('googlesyndication') ||
-            src.includes('rtmark.net') || src.includes('luugy.com')) {
-          el.remove();
+
+        if (el.tagName === 'IFRAME') {
+          const src = (el.getAttribute('src') || '').toLowerCase();
+          if (
+            src.includes('doubleclick.net') ||
+            src.includes('googlesyndication') ||
+            src.includes('adsterra') ||
+            src.includes('popads') ||
+            src.includes('rtmark.net') ||
+            src.includes('luugy.com') ||
+            src.includes('exoclick') ||
+            src.includes('hilltopads') ||
+            src.includes('monetag')
+          ) {
+            el.remove();
+            return;
+          }
         }
-      }
-      if (STRICT && (st.position === 'fixed' || st.position === 'sticky')) {
-        const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
-        if ((idCls.includes('popunder') || idCls.includes('ad-overlay') || idCls.includes('interstitial-ad')) && !isProtectedLegitDialog(el)) {
-          el.remove();
+
+        if (st.position === 'fixed' || st.position === 'sticky') {
+          const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+          if (
+            (idCls.includes('popunder') ||
+              idCls.includes('ad-overlay') ||
+              idCls.includes('interstitial-ad')) &&
+            !isProtectedLegitDialog(el)
+          ) {
+            el.remove();
+          }
         }
-      }
-    });
-    document.querySelectorAll('ins.adsbygoogle, [id^="div-gpt-ad"], [class*="ad-banner"], [class*="adbanner"], [id*="adbanner"], a[href*="bet"], a[href*="casino"]').forEach(el => {
-      if (el.offsetHeight > 0 && el.offsetHeight <= 350) {
-        el.style.setProperty('display', 'none', 'important');
-      }
-    });
+      });
+
+      document.querySelectorAll(
+        'ins.adsbygoogle, [id^="div-gpt-ad"], [class*="ad-banner"], [class*="adbanner"], [id*="adbanner"]'
+      ).forEach(el => {
+        if (!isProtectedLegitDialog(el) && el.offsetHeight > 0 && el.offsetHeight <= 400) {
+          el.style.setProperty('display', 'none', 'important');
+        }
+      });
+    } catch (_) {}
   };
+
+  // Capture-phase magnet / .torrent handoff (never replays synthetic clicks)
   document.addEventListener('click', function(e) {
+    if (window.__pakdmPickerActive) return;
     const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     if (!a) return;
     const href = (a.getAttribute('href') || '').trim();
@@ -264,11 +417,269 @@ class BrowserSnifferService {
       }
     }
   }, true);
-  cleanOverlays();
-  if (document.documentElement) {
-    new MutationObserver(cleanOverlays).observe(document.documentElement, { childList: true, subtree: true });
+
+  let cleanTimer = null;
+  const scheduleClean = () => {
+    if (cleanTimer) return;
+    cleanTimer = setTimeout(() => {
+      cleanTimer = null;
+      cleanOverlays();
+    }, 140);
+  };
+
+  const attachObserver = () => {
+    cleanOverlays();
+    if (document.documentElement) {
+      new MutationObserver(scheduleClean).observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+      });
+    }
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', attachObserver, { once: true });
+  } else {
+    attachObserver();
   }
-  setInterval(cleanOverlays, 1200);
+})();
+''';
+
+  /// Interactive Shadow-DOM Custom Block Element Picker supporting mouse hover/click
+  /// (Windows) and touch tap + confirm (Android), Parent/Child traversal, Preview,
+  /// Temporary vs Permanent save, and optional Network Source blocking.
+  static const String elementPickerJs = r'''
+(() => {
+  if (window.__pakdmPickerCleanup) {
+    window.__pakdmPickerCleanup();
+    return 'stopped';
+  }
+  window.__pakdmPickerActive = true;
+
+  const host = document.createElement('div');
+  host.id = 'pakdm-picker-host';
+  host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;pointer-events:none;border:2px solid #ef4444;background:rgba(239,68,68,0.22);border-radius:4px;display:none;transition:all 60ms ease;';
+
+  const bar = document.createElement('div');
+  bar.style.cssText = [
+    'position:fixed;left:12px;right:12px;bottom:14px;pointer-events:auto;',
+    'background:#111827;color:#f9fafb;border:1px solid #10b981;border-radius:12px;',
+    'padding:10px 12px;font:13px system-ui,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,0.45);',
+    'max-width:640px;margin:0 auto;'
+  ].join('');
+  bar.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+      <strong style="color:#34d399;">PakDM Element Picker</strong>
+      <span id="pk-hint" style="font-size:11px;color:#9ca3af;">Hover or tap any element to select</span>
+    </div>
+    <div id="pk-sel" style="font:12px monospace;background:#1f2937;padding:6px 8px;border-radius:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-bottom:8px;">(none selected)</div>
+    <label id="pk-net-wrap" style="display:none;align-items:center;gap:6px;font-size:12px;margin-bottom:8px;cursor:pointer;">
+      <input id="pk-net" type="checkbox" />
+      <span id="pk-net-lbl">Also block external network source</span>
+    </label>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;">
+      <button id="pk-up" type="button">Parent ↑</button>
+      <button id="pk-down" type="button">Child ↓</button>
+      <button id="pk-preview" type="button">Preview</button>
+      <button id="pk-temp" type="button">Hide Session</button>
+      <button id="pk-perm" type="button" style="background:#059669;color:#fff;border-color:#059669;font-weight:600;">Block Permanently</button>
+      <button id="pk-cancel" type="button">Cancel</button>
+    </div>
+  `;
+  const btnStyle = 'padding:5px 10px;border-radius:7px;border:1px solid #374151;background:#1f2937;color:#f3f4f6;cursor:pointer;font-size:12px;';
+  bar.querySelectorAll('button').forEach(b => {
+    if (b.id !== 'pk-perm') b.style.cssText = btnStyle;
+    else b.style.cssText = btnStyle + 'background:#059669;border-color:#059669;font-weight:600;';
+  });
+
+  shadow.appendChild(box);
+  shadow.appendChild(bar);
+  document.documentElement.appendChild(host);
+
+  let currentEl = null;
+  let childStack = [];
+  let locked = false;
+  let previewHidden = [];
+
+  const selEl = shadow.getElementById('pk-sel');
+  const netWrap = shadow.getElementById('pk-net-wrap');
+  const netCb = shadow.getElementById('pk-net');
+  const netLbl = shadow.getElementById('pk-net-lbl');
+
+  function escapeIdent(s) {
+    return String(s).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+  }
+
+  function buildSelector(el) {
+    if (!el || el === document.body || el === document.documentElement) return '';
+    if (el.id && /^[a-zA-Z][a-zA-Z0-9_-]{1,40}$/.test(el.id)) {
+      return '#' + escapeIdent(el.id);
+    }
+    const parts = [];
+    let cur = el;
+    for (let depth = 0; cur && cur !== document.body && depth < 4; depth++) {
+      let part = cur.tagName.toLowerCase();
+      if (cur.id && /^[a-zA-Z][a-zA-Z0-9_-]{1,40}$/.test(cur.id)) {
+        parts.unshift('#' + escapeIdent(cur.id));
+        break;
+      }
+      const cls = typeof cur.className === 'string'
+        ? cur.className.trim().split(/\s+/).filter(c => c && c.length <= 32 && !/\d{4,}/.test(c)).slice(0, 2)
+        : [];
+      if (cls.length) {
+        part += '.' + cls.map(escapeIdent).join('.');
+      } else if (cur.parentElement) {
+        const siblings = Array.from(cur.parentElement.children).filter(c => c.tagName === cur.tagName);
+        if (siblings.length > 1) {
+          part += ':nth-of-type(' + (siblings.indexOf(cur) + 1) + ')';
+        }
+      }
+      parts.unshift(part);
+      const joined = parts.join(' > ');
+      try {
+        if (document.querySelectorAll(joined).length <= 3) return joined;
+      } catch (_) {}
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ');
+  }
+
+  function externalSrcOf(el) {
+    if (!el) return '';
+    const candidate = el.getAttribute?.('src') || el.querySelector?.('img[src],iframe[src]')?.getAttribute('src') || '';
+    if (!candidate) return '';
+    try {
+      const u = new URL(candidate, location.href);
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname !== location.hostname) {
+        return u.href;
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  function clearPreview() {
+    for (const [el, prev] of previewHidden) {
+      el.style.display = prev;
+    }
+    previewHidden = [];
+  }
+
+  function highlight(el) {
+    if (!el || el === host || host.contains(el) || el === document.body || el === document.documentElement) return;
+    currentEl = el;
+    const r = el.getBoundingClientRect();
+    box.style.display = 'block';
+    box.style.left = r.left + 'px';
+    box.style.top = r.top + 'px';
+    box.style.width = r.width + 'px';
+    box.style.height = r.height + 'px';
+    const sel = buildSelector(el);
+    selEl.textContent = sel || el.tagName.toLowerCase();
+    const extSrc = externalSrcOf(el);
+    if (extSrc) {
+      netWrap.style.display = 'flex';
+      netLbl.textContent = 'Also block network source: ' + new URL(extSrc).hostname;
+      netCb.dataset.src = extSrc;
+    } else {
+      netWrap.style.display = 'none';
+      netCb.checked = false;
+      netCb.dataset.src = '';
+    }
+  }
+
+  function onMove(e) {
+    if (locked) return;
+    const t = document.elementFromPoint(e.clientX, e.clientY);
+    if (t && t !== host && !host.contains(t)) {
+      childStack = [];
+      highlight(t);
+    }
+  }
+
+  function onClick(e) {
+    if (e.target === host || host.contains(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    const t = document.elementFromPoint(e.clientX, e.clientY);
+    if (t && t !== host && !host.contains(t)) {
+      locked = true;
+      childStack = [];
+      highlight(t);
+    }
+  }
+
+  function cleanup() {
+    clearPreview();
+    document.removeEventListener('mousemove', onMove, true);
+    document.removeEventListener('click', onClick, true);
+    host.remove();
+    window.__pakdmPickerActive = false;
+    delete window.__pakdmPickerCleanup;
+  }
+  window.__pakdmPickerCleanup = cleanup;
+
+  shadow.getElementById('pk-up').onclick = () => {
+    if (currentEl && currentEl.parentElement && currentEl.parentElement !== document.body) {
+      clearPreview();
+      childStack.push(currentEl);
+      locked = true;
+      highlight(currentEl.parentElement);
+    }
+  };
+  shadow.getElementById('pk-down').onclick = () => {
+    if (childStack.length > 0) {
+      clearPreview();
+      highlight(childStack.pop());
+    }
+  };
+  shadow.getElementById('pk-preview').onclick = () => {
+    if (previewHidden.length > 0) {
+      clearPreview();
+      return;
+    }
+    const sel = selEl.textContent;
+    if (!sel || sel === '(none selected)') return;
+    try {
+      document.querySelectorAll(sel).forEach(el => {
+        if (el !== host && !host.contains(el)) {
+          previewHidden.push([el, el.style.display]);
+          el.style.setProperty('display', 'none', 'important');
+        }
+      });
+    } catch (_) {}
+  };
+  const submit = (temporary) => {
+    const sel = selEl.textContent;
+    if (!sel || sel === '(none selected)') return;
+    const netUrl = netCb.checked ? (netCb.dataset.src || '') : '';
+    try {
+      document.querySelectorAll(sel).forEach(el => {
+        if (el !== host && !host.contains(el)) {
+          el.style.setProperty('display', 'none', 'important');
+        }
+      });
+    } catch (_) {}
+    if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
+      window.flutter_inappwebview.callHandler('pakdmElementPicked', {
+        host: location.hostname,
+        selector: sel,
+        networkSourceUrl: netUrl,
+        temporary: temporary,
+      });
+    }
+    cleanup();
+  };
+  shadow.getElementById('pk-temp').onclick = () => submit(true);
+  shadow.getElementById('pk-perm').onclick = () => submit(false);
+  shadow.getElementById('pk-cancel').onclick = cleanup;
+
+  document.addEventListener('mousemove', onMove, true);
+  document.addEventListener('click', onClick, true);
+  return 'started';
 })();
 ''';
 
@@ -285,6 +696,7 @@ class BrowserSnifferService {
       const st = getComputedStyle(el);
       if (st.display === 'none' || st.visibility === 'hidden') return;
       if (st.position !== 'fixed' && st.position !== 'sticky') return;
+      if (el.querySelector && el.querySelector('input[type="password"], form[action*="login"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')) return;
       const rect = el.getBoundingClientRect();
       const areaRatio = (rect.width * rect.height) / (vw * vh);
       const z = parseInt(st.zIndex || '0', 10) || 0;
@@ -353,7 +765,7 @@ class BrowserSnifferService {
     );
   }
 
-  /// Lightweight TrustedTypes-safe JS sniffer injected into pages (SnapTube loader.js style).
+  /// Lightweight TrustedTypes-safe JS sniffer injected into pages.
   static const String snifferJs = r'''
 (function() {
   if (window.__pakdmSnifferInstalled) return;
@@ -409,7 +821,8 @@ class BrowserSnifferService {
 })();
 ''';
 
-  /// Out-of-the-Box #3: Saves current page HTML + linked non-DRM images/media into an offline bundle folder.
+  /// Legacy helper kept for compatibility; new flows use `DownloadController.addOfflineBundle`
+  /// backed by `OfflineBundleRunner`.
   static Future<Map<String, dynamic>> saveOfflineStudyBundle({
     required String pageUrl,
     required String pageTitle,
@@ -428,7 +841,8 @@ class BrowserSnifferService {
     final bundleDir = Directory(
       '$saveRootDir${Platform.pathSeparator}$folderName',
     );
-    final assetsDir = Directory('${bundleDir.path}${Platform.pathSeparator}assets');
+    final assetsDir =
+        Directory('${bundleDir.path}${Platform.pathSeparator}assets');
     await assetsDir.create(recursive: true);
 
     var rewrittenHtml = htmlContent;
@@ -440,7 +854,8 @@ class BrowserSnifferService {
         final raw = unique[i];
         if (raw.startsWith('blob:') || raw.startsWith('data:')) continue;
         final resolved = Uri.tryParse(pageUrl)?.resolve(raw);
-        if (resolved == null || (resolved.scheme != 'http' && resolved.scheme != 'https')) {
+        if (resolved == null ||
+            (resolved.scheme != 'http' && resolved.scheme != 'https')) {
           continue;
         }
         try {
@@ -452,11 +867,16 @@ class BrowserSnifferService {
             },
           ).timeout(const Duration(seconds: 10));
           if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
-            final ext = resolved.pathSegments.isNotEmpty && resolved.pathSegments.last.contains('.')
-                ? resolved.pathSegments.last.split('.').last.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '')
+            final ext = resolved.pathSegments.isNotEmpty &&
+                    resolved.pathSegments.last.contains('.')
+                ? resolved.pathSegments.last
+                    .split('.')
+                    .last
+                    .replaceAll(RegExp(r'[^a-zA-Z0-9]'), '')
                 : 'bin';
             final localName = 'asset_$i.${ext.isEmpty ? 'bin' : ext}';
-            final outFile = File('${assetsDir.path}${Platform.pathSeparator}$localName');
+            final outFile =
+                File('${assetsDir.path}${Platform.pathSeparator}$localName');
             await outFile.writeAsBytes(resp.bodyBytes, flush: true);
             rewrittenHtml = rewrittenHtml.replaceAll(raw, 'assets/$localName');
             savedCount++;
@@ -464,7 +884,8 @@ class BrowserSnifferService {
         } catch (_) {}
       }
 
-      final indexFile = File('${bundleDir.path}${Platform.pathSeparator}index.html');
+      final indexFile =
+          File('${bundleDir.path}${Platform.pathSeparator}index.html');
       await indexFile.writeAsString(rewrittenHtml, encoding: utf8, flush: true);
       return {
         'ok': true,

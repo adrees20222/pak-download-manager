@@ -703,8 +703,18 @@ pub extern "C" fn pak_adblock_should_block(
     source_url_ptr: *const c_char,
     req_type_ptr: *const c_char,
 ) -> bool {
+    pak_adblock_check_kind(url_ptr, source_url_ptr, req_type_ptr) != 0
+}
+
+/// Returns block classification: `0` = allow, `1` = ad, `2` = tracker.
+#[no_mangle]
+pub extern "C" fn pak_adblock_check_kind(
+    url_ptr: *const c_char,
+    source_url_ptr: *const c_char,
+    req_type_ptr: *const c_char,
+) -> i32 {
     if url_ptr.is_null() {
-        return false;
+        return 0;
     }
     let url = unsafe { CStr::from_ptr(url_ptr) }.to_string_lossy();
     let source_url = if source_url_ptr.is_null() {
@@ -717,7 +727,57 @@ pub extern "C" fn pak_adblock_should_block(
     } else {
         unsafe { CStr::from_ptr(req_type_ptr) }.to_string_lossy()
     };
-    adblock_engine::should_block(url.as_ref(), source_url.as_ref(), req_type.as_ref())
+    adblock_engine::check_block_kind(url.as_ref(), source_url.as_ref(), req_type.as_ref()) as i32
+}
+
+/// Initializes versioned `.dat` adblock cache with `.bak` corruption recovery.
+/// Caller must free with `pak_free_string`.
+#[no_mangle]
+pub extern "C" fn pak_adblock_init_cache(
+    cache_dir_ptr: *const c_char,
+    extra_rules_ptr: *const c_char,
+) -> *mut c_char {
+    let json = if cache_dir_ptr.is_null() {
+        "{\"ok\":false,\"error\":\"Null cache dir\"}".to_string()
+    } else {
+        let dir = PathBuf::from(unsafe { CStr::from_ptr(cache_dir_ptr) }.to_string_lossy().as_ref());
+        let extra = if extra_rules_ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(extra_rules_ptr) }.to_string_lossy().into_owned()
+        };
+        let status = adblock_engine::init_cache_dir(&dir, &extra);
+        serde_json::json!({ "ok": true, "status": status }).to_string()
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
+}
+
+/// Rebuilds and atomically persists custom user/network adblock rules with rollback on error.
+/// Caller must free with `pak_free_string`.
+#[no_mangle]
+pub extern "C" fn pak_adblock_reload_rules(
+    cache_dir_ptr: *const c_char,
+    extra_rules_ptr: *const c_char,
+) -> *mut c_char {
+    let json = if cache_dir_ptr.is_null() {
+        "{\"ok\":false,\"error\":\"Null cache dir\"}".to_string()
+    } else {
+        let dir = PathBuf::from(unsafe { CStr::from_ptr(cache_dir_ptr) }.to_string_lossy().as_ref());
+        let extra = if extra_rules_ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(extra_rules_ptr) }.to_string_lossy().into_owned()
+        };
+        match adblock_engine::reload_and_persist(&dir, &extra) {
+            Ok(status) => serde_json::json!({ "ok": true, "status": status }).to_string(),
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        }
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
 }
 
 /// Returns cosmetic CSS hiding rules (`display: none !important`) for the given page URL.

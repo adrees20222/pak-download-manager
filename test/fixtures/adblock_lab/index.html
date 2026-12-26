@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>PakDM Adblock &amp; Element Picker Verification Lab</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 24px; background: #121517; color: #e8ecef; }
+    .card { border: 1px solid #2d3439; border-radius: 10px; padding: 16px; margin-bottom: 16px; background: #1a2024; }
+    .ad-banner { background: #b91c1c; color: #fff; padding: 14px; margin: 10px 0; border-radius: 8px; }
+    #transparent-trap {
+      position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
+      z-index: 9999999; background: rgba(0,0,0,0); cursor: pointer;
+    }
+    .legit-login {
+      position: fixed; right: 16px; bottom: 16px; z-index: 1000001;
+      background: #0f3b2e; border: 1px solid #14b8a6; border-radius: 8px; padding: 12px; width: 220px;
+    }
+    .cookie-consent {
+      position: fixed; left: 16px; bottom: 16px; z-index: 1000001;
+      background: #1e293b; border: 1px solid #64748b; border-radius: 8px; padding: 10px; width: 240px;
+    }
+    #custom-promo-box {
+      background: #7c2d12; border: 1px solid #f97316; padding: 12px; border-radius: 8px; margin-top: 10px;
+    }
+    #status { color: #34d399; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>PakDM Adblock Lab (Controlled Deterministic Fixture)</h1>
+  <p id="status">Waiting for interaction...</p>
+
+  <!-- 1. Known Ad Container (should collapse via cosmetic CSS before paint) -->
+  <div class="ad-banner" id="static-ad-banner">STATIC AD BANNER (should be hidden)</div>
+  <ins class="adsbygoogle" style="display:block;height:60px;">ADSBYGOOGLE SLOT</ins>
+
+  <!-- 2. Real Content Link Underneath Invisible Overlay Trap -->
+  <div class="card">
+    <h2>Real Post Card</h2>
+    <a id="real-post-link" href="#post-opened" onclick="document.getElementById('status').textContent='POST_CLICKED_FIRST_TRY'; return false;">
+      Open Movie Post (Must Work On 1st Click)
+    </a>
+    <button id="popunder-btn" onclick="var w = window.open('https://popads.net/popunder', '_blank'); document.getElementById('status').textContent = w ? 'POPUP_ESCAPED' : 'POPUP_BLOCKED';">
+      Trigger Popunder Test
+    </button>
+  </div>
+
+  <!-- 3. Custom Unwanted Element for Permanent Block Element Picker Testing -->
+  <div id="custom-promo-box" class="promo-widget">
+    <strong>Custom Promo Widget</strong> — Use PakDM Block Element Picker to hide permanently.
+  </div>
+
+  <!-- 4. Invisible Full-Screen Click-Hijack Trap (must be removed by shield) -->
+  <div id="transparent-trap" onclick="document.getElementById('status').textContent='TRAP_ATE_CLICK';"></div>
+
+  <!-- 5. Protected Legitimate Login Dialog (MUST NEVER be removed by shield) -->
+  <div class="legit-login" id="legit-login-dialog">
+    <form action="/login" method="post">
+      <strong>Sign In</strong><br />
+      <input type="password" placeholder="Password" />
+    </form>
+  </div>
+
+  <!-- 6. Protected Legitimate Cookie Consent Notice (MUST NEVER be removed by shield) -->
+  <div class="cookie-consent" id="cookie-consent-banner">
+    <span>We use cookies to remember preferences.</span>
+    <button type="button" onclick="this.parentElement.remove()">Accept</button>
+  </div>
+
+  <!-- 7. Dynamically Injected Ad Banner -->
+  <script>
+    setTimeout(function() {
+      var dyn = document.createElement('div');
+      dyn.className = 'ad-banner';
+      dyn.id = 'dynamic-ad-banner';
+      dyn.textContent = 'DYNAMICALLY INJECTED AD (should be hidden)';
+      document.body.appendChild(dyn);
+    }, 250);
+  </script>
+</body>
+</html>

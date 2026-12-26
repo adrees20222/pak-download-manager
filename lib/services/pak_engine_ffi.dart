@@ -55,6 +55,16 @@ typedef _AdblockShouldBlockNative = Bool Function(
 typedef _AdblockShouldBlockDart = bool Function(
     Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
 
+typedef _AdblockCheckKindNative = Int32 Function(
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _AdblockCheckKindDart = int Function(
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+
+typedef _AdblockCacheOpNative = Pointer<Utf8> Function(
+    Pointer<Utf8>, Pointer<Utf8>);
+typedef _AdblockCacheOpDart = Pointer<Utf8> Function(
+    Pointer<Utf8>, Pointer<Utf8>);
+
 typedef _AdblockCosmeticCssNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _AdblockCosmeticCssDart = Pointer<Utf8> Function(Pointer<Utf8>);
 
@@ -83,6 +93,9 @@ class PakEngineFfi {
   _VerifyFileDart? _verifyFile;
   _SafeExtractZipDart? _safeExtractZip;
   _AdblockShouldBlockDart? _adblockShouldBlock;
+  _AdblockCheckKindDart? _adblockCheckKind;
+  _AdblockCacheOpDart? _adblockInitCache;
+  _AdblockCacheOpDart? _adblockReloadRules;
   _AdblockCosmeticCssDart? _adblockCosmeticCss;
   _VerifyEd25519Dart? _verifyEd25519;
 
@@ -152,6 +165,12 @@ class PakEngineFfi {
               _AdblockShouldBlockDart>('pak_adblock_should_block');
           _adblockCosmeticCss = lib.lookupFunction<_AdblockCosmeticCssNative,
               _AdblockCosmeticCssDart>('pak_adblock_cosmetic_css');
+          _adblockCheckKind = lib.lookupFunction<_AdblockCheckKindNative,
+              _AdblockCheckKindDart>('pak_adblock_check_kind');
+          _adblockInitCache = lib.lookupFunction<_AdblockCacheOpNative,
+              _AdblockCacheOpDart>('pak_adblock_init_cache');
+          _adblockReloadRules = lib.lookupFunction<_AdblockCacheOpNative,
+              _AdblockCacheOpDart>('pak_adblock_reload_rules');
         } catch (_) {}
         try {
           _verifyEd25519 = lib.lookupFunction<_VerifyEd25519Native,
@@ -389,6 +408,68 @@ class PakEngineFfi {
     } finally {
       malloc.free(zPtr);
       malloc.free(dPtr);
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  int adblockCheckKind(
+    String url, {
+    String sourceUrl = '',
+    String requestType = 'other',
+  }) {
+    if (_adblockCheckKind != null) {
+      final uPtr = url.toNativeUtf8();
+      final sPtr = sourceUrl.toNativeUtf8();
+      final tPtr = requestType.toNativeUtf8();
+      try {
+        return _adblockCheckKind!(uPtr, sPtr, tPtr);
+      } catch (_) {
+        return 0;
+      } finally {
+        malloc.free(uPtr);
+        malloc.free(sPtr);
+        malloc.free(tPtr);
+      }
+    }
+    return adblockShouldBlock(url, sourceUrl: sourceUrl, requestType: requestType)
+        ? 1
+        : 0;
+  }
+
+  Map<String, dynamic> adblockInitCache(String cacheDir, String extraRules) {
+    if (_adblockInitCache == null || _free == null) {
+      return const {'ok': false};
+    }
+    final dPtr = cacheDir.toNativeUtf8();
+    final rPtr = extraRules.toNativeUtf8();
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _adblockInitCache!(dPtr, rPtr);
+      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
+    } catch (_) {
+      return const {'ok': false};
+    } finally {
+      malloc.free(dPtr);
+      malloc.free(rPtr);
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  Map<String, dynamic> adblockReloadRules(String cacheDir, String extraRules) {
+    if (_adblockReloadRules == null || _free == null) {
+      return const {'ok': false};
+    }
+    final dPtr = cacheDir.toNativeUtf8();
+    final rPtr = extraRules.toNativeUtf8();
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _adblockReloadRules!(dPtr, rPtr);
+      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
+    } catch (_) {
+      return const {'ok': false};
+    } finally {
+      malloc.free(dPtr);
+      malloc.free(rPtr);
       if (outPtr != null && outPtr != nullptr) _free!(outPtr);
     }
   }

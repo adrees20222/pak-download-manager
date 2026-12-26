@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -6,8 +7,10 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:pak_download_manager/services/bookmarks_service.dart';
 import 'package:pak_download_manager/services/browser_sniffer_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/element_rules_service.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
+import 'package:pak_download_manager/widgets/blocked_elements_dialog.dart';
 import 'package:pak_download_manager/widgets/bookmarks_manager_dialog.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
@@ -51,17 +54,55 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   int _activeIndex = 0;
   int _nextTabId = 1;
   final TextEditingController _urlCtrl = TextEditingController();
-  BrowserShieldMode _shieldMode = BrowserShieldMode.standard;
+  final ElementRulesService _shieldService = ElementRulesService.shared;
   int _blockedAdsCount = 0;
+  int _blockedTrackersCount = 0;
+  int _blockedPopupsCount = 0;
   bool _webView2Missing = false;
+
+  BrowserShieldMode get _shieldMode => _shieldService.globalMode;
 
   bool _isShieldActiveFor(String pageUrl) =>
       BrowserSnifferService.effectiveShieldMode(pageUrl, _shieldMode) !=
       BrowserShieldMode.off;
 
-  bool _isStrictShieldFor(String pageUrl) =>
-      BrowserSnifferService.effectiveShieldMode(pageUrl, _shieldMode) ==
-      BrowserShieldMode.strict;
+  Future<void> _launchElementPicker() async {
+    final ctrl = _activeTab.webCtrl;
+    if (ctrl == null || _activeTab.url.isEmpty || _activeTab.isOfflineBundle) {
+      return;
+    }
+    try {
+      await ctrl.evaluateJavascript(
+        source: BrowserSnifferService.elementPickerJs,
+      );
+    } catch (_) {}
+  }
+
+  WebResourceResponse _blockedResponseFor(String reqType) {
+    switch (reqType) {
+      case 'script':
+        return WebResourceResponse(
+          contentType: 'application/javascript',
+          statusCode: 200,
+          reasonPhrase: 'OK',
+          data: Uint8List(0),
+        );
+      case 'stylesheet':
+        return WebResourceResponse(
+          contentType: 'text/css',
+          statusCode: 200,
+          reasonPhrase: 'OK',
+          data: Uint8List(0),
+        );
+      default:
+        return WebResourceResponse(
+          contentType: 'text/plain',
+          statusCode: 204,
+          reasonPhrase: 'Blocked',
+          data: Uint8List(0),
+        );
+    }
+  }
 
   Future<void> _zapBlockingOverlay() async {
     final ctrl = _activeTab.webCtrl;
@@ -118,6 +159,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   void initState() {
     super.initState();
     _bookmarksService.init();
+    _shieldService.init();
     final startUrl = (widget.initialUrl ?? '').trim();
     final isOffline = startUrl.toLowerCase().startsWith('file://');
     _tabs.add(_BrowserTabState(
@@ -677,88 +719,116 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                   onOpenUrl: _navigateActive,
                 ),
               ),
-              PopupMenuButton<String>(
-                tooltip:
-                    'Shield: ${_shieldMode.label} ($_blockedAdsCount blocked)',
-                icon: Icon(
-                  _shieldMode == BrowserShieldMode.off
-                      ? Icons.shield_outlined
-                      : (_shieldMode == BrowserShieldMode.strict
-                          ? Icons.verified_user_rounded
-                          : Icons.shield),
-                  size: 20,
-                  color: _shieldMode == BrowserShieldMode.off
-                      ? null
-                      : const Color(0xFF0E7C5B),
-                ),
-                onSelected: (choice) {
+              ListenableBuilder(
+                listenable: _shieldService,
+                builder: (context, _) {
+                  final totalBlocked = _blockedAdsCount +
+                      _blockedTrackersCount +
+                      _blockedPopupsCount;
                   final host = Uri.tryParse(tab.url)?.host.toLowerCase() ?? '';
-                  setState(() {
-                    if (choice == 'mode_standard') {
-                      _shieldMode = BrowserShieldMode.standard;
-                    } else if (choice == 'mode_strict') {
-                      _shieldMode = BrowserShieldMode.strict;
-                    } else if (choice == 'mode_off') {
-                      _shieldMode = BrowserShieldMode.off;
-                    } else if (choice == 'toggle_site' && host.isNotEmpty) {
-                      if (BrowserSnifferService.allowedExceptions.contains(host)) {
-                        BrowserSnifferService.allowedExceptions.remove(host);
-                      } else {
-                        BrowserSnifferService.allowedExceptions.add(host);
+                  final siteOff = _shieldService.isHostDisabled(host);
+                  final active = _shieldMode == BrowserShieldMode.aggressive &&
+                      !siteOff;
+                  final siteRulesCount =
+                      _shieldService.allRulesForHost(host).length;
+                  return PopupMenuButton<String>(
+                    tooltip:
+                        'PakDM Shield: ${active ? 'Aggressive' : 'Off'} ($totalBlocked blocked)',
+                    icon: Icon(
+                      active ? Icons.verified_user_rounded : Icons.shield_outlined,
+                      size: 20,
+                      color: active ? const Color(0xFF0E7C5B) : null,
+                    ),
+                    onSelected: (choice) async {
+                      if (choice == 'mode_aggressive') {
+                        await _shieldService
+                            .setGlobalMode(BrowserShieldMode.aggressive);
+                        tab.webCtrl?.reload();
+                      } else if (choice == 'mode_off') {
+                        await _shieldService.setGlobalMode(BrowserShieldMode.off);
+                        tab.webCtrl?.reload();
+                      } else if (choice == 'toggle_site' && host.isNotEmpty) {
+                        await _shieldService.toggleHostDisabled(host);
+                        tab.webCtrl?.reload();
+                      } else if (choice == 'block_element') {
+                        await _launchElementPicker();
+                      } else if (choice == 'manage_rules') {
+                        if (!mounted) return;
+                        await BlockedElementsDialog.show(
+                          this.context,
+                          service: _shieldService,
+                          currentHost: host,
+                          onRulesChanged: () => tab.webCtrl?.reload(),
+                        );
                       }
-                    }
-                  });
-                  tab.webCtrl?.reload();
-                },
-                itemBuilder: (_) {
-                  final host = Uri.tryParse(tab.url)?.host.toLowerCase() ?? '';
-                  final siteWhitelisted = host.isNotEmpty &&
-                      BrowserSnifferService.allowedExceptions.contains(host);
-                  return [
-                    CheckedPopupMenuItem(
-                      value: 'mode_standard',
-                      checked: _shieldMode == BrowserShieldMode.standard,
-                      child: const Text('Shield: Standard (Balanced)'),
-                    ),
-                    CheckedPopupMenuItem(
-                      value: 'mode_strict',
-                      checked: _shieldMode == BrowserShieldMode.strict,
-                      child: const Text('Shield: Strict (Aggressive)'),
-                    ),
-                    CheckedPopupMenuItem(
-                      value: 'mode_off',
-                      checked: _shieldMode == BrowserShieldMode.off,
-                      child: const Text('Shield: Off (Global)'),
-                    ),
-                    const PopupMenuDivider(),
-                    if (host.isNotEmpty)
+                    },
+                    itemBuilder: (_) => [
+                      CheckedPopupMenuItem(
+                        value: 'mode_aggressive',
+                        checked: _shieldMode == BrowserShieldMode.aggressive,
+                        child: const Text('PakDM Shield: Aggressive'),
+                      ),
+                      CheckedPopupMenuItem(
+                        value: 'mode_off',
+                        checked: _shieldMode == BrowserShieldMode.off,
+                        child: const Text('PakDM Shield: Off'),
+                      ),
+                      const PopupMenuDivider(),
                       PopupMenuItem(
-                        value: 'toggle_site',
+                        enabled: false,
                         child: Text(
-                          siteWhitelisted
-                              ? 'Enable Shield on $host'
-                              : 'Turn Shield Off for $host',
+                          'Ads: $_blockedAdsCount  •  Trackers: $_blockedTrackersCount  •  Popups: $_blockedPopupsCount',
+                          style: const TextStyle(fontSize: 12),
                         ),
                       ),
-                    PopupMenuItem(
-                      enabled: false,
-                      child: Text(
-                        Platform.isAndroid
-                            ? 'Blocked: $_blockedAdsCount • Note: Android WebView cannot inspect blob:/redirect sub-chains'
-                            : 'Blocked: $_blockedAdsCount ad/tracker requests',
-                        style: const TextStyle(fontSize: 12),
+                      const PopupMenuDivider(),
+                      if (tab.url.isNotEmpty && !tab.isOfflineBundle)
+                        const PopupMenuItem(
+                          value: 'block_element',
+                          child: Row(
+                            children: [
+                              Icon(Icons.ads_click_rounded, size: 18),
+                              SizedBox(width: 8),
+                              Text('Block Element...'),
+                            ],
+                          ),
+                        ),
+                      PopupMenuItem(
+                        value: 'manage_rules',
+                        child: Row(
+                          children: [
+                            const Icon(Icons.rule_rounded, size: 18),
+                            const SizedBox(width: 8),
+                            Text('Manage Rules${siteRulesCount > 0 ? ' ($siteRulesCount)' : ''}'),
+                          ],
+                        ),
                       ),
-                    ),
-                  ];
+                      if (host.isNotEmpty)
+                        PopupMenuItem(
+                          value: 'toggle_site',
+                          child: Text(
+                            siteOff
+                                ? 'Enable Shield on $host'
+                                : 'Turn Shield Off for $host',
+                          ),
+                        ),
+                    ],
+                  );
                 },
               ),
-              if (tab.url.isNotEmpty)
+              if (tab.url.isNotEmpty && !tab.isOfflineBundle)
+                IconButton(
+                  tooltip: 'Block Element (Picker)',
+                  icon: const Icon(Icons.ads_click_rounded, size: 20),
+                  onPressed: _launchElementPicker,
+                ),
+              if (tab.url.isNotEmpty && !tab.isOfflineBundle)
                 IconButton(
                   tooltip: 'Hide Blocking Overlay (Zapper)',
                   icon: const Icon(Icons.layers_clear_outlined, size: 20),
                   onPressed: _zapBlockingOverlay,
                 ),
-              if (tab.url.isNotEmpty)
+              if (tab.url.isNotEmpty && !tab.isOfflineBundle)
                 IconButton(
                   tooltip: 'Save Offline Study Bundle',
                   icon: const Icon(Icons.save_alt_rounded, size: 20),
@@ -811,6 +881,16 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                 children: [
                   InAppWebView(
                     initialUrlRequest: URLRequest(url: WebUri(t.url)),
+                    initialUserScripts: (!t.isOfflineBundle && _isShieldActiveFor(t.url))
+                        ? UnmodifiableListView<UserScript>([
+                            UserScript(
+                              source: BrowserSnifferService.buildDocumentStartShieldJs(
+                                earlyCss: BrowserSnifferService.cosmeticCss(t.url),
+                              ),
+                              injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                            ),
+                          ])
+                        : UnmodifiableListView<UserScript>(const []),
                     initialSettings: InAppWebViewSettings(
                       javaScriptEnabled: !t.isOfflineBundle,
                       mediaPlaybackRequiresUserGesture: false,
@@ -831,6 +911,52 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                               _handleTorrentOrMagnet(u);
                             }
                           }
+                        },
+                      );
+                      ctrl.addJavaScriptHandler(
+                        handlerName: 'pakdmShieldEvent',
+                        callback: (args) {
+                          if (!mounted) return;
+                          if (args.isNotEmpty && args.first is Map) {
+                            final kind = (args.first as Map)['kind']?.toString();
+                            if (kind == 'popup') {
+                              setState(() => _blockedPopupsCount++);
+                            }
+                          }
+                        },
+                      );
+                      ctrl.addJavaScriptHandler(
+                        handlerName: 'pakdmElementPicked',
+                        callback: (args) async {
+                          if (args.isEmpty || args.first is! Map) return;
+                          final m = Map<String, dynamic>.from(args.first as Map);
+                          final host = (m['host'] ?? '').toString();
+                          final selector = (m['selector'] ?? '').toString();
+                          final netUrl = (m['networkSourceUrl'] ?? '').toString();
+                          final temporary = m['temporary'] == true;
+                          final rule = await _shieldService.addElementRule(
+                            host: host,
+                            selector: selector,
+                            networkSourceUrl: netUrl.isNotEmpty ? netUrl : null,
+                            temporary: temporary,
+                          );
+                          if (!mounted || rule == null) return;
+                          ScaffoldMessenger.of(this.context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                temporary
+                                    ? 'Hidden for this session: ${rule.selector}'
+                                    : 'Blocked permanently on ${rule.host}: ${rule.selector}',
+                              ),
+                              action: SnackBarAction(
+                                label: 'Undo',
+                                onPressed: () async {
+                                  await _shieldService.removeRule(rule.id);
+                                  t.webCtrl?.reload();
+                                },
+                              ),
+                            ),
+                          );
                         },
                       );
                       ctrl.addJavaScriptHandler(
@@ -858,13 +984,13 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                           if (t == _activeTab) _urlCtrl.text = t.url;
                         }
                       });
-                      if (url != null) {
+                      if (url != null && !t.isOfflineBundle) {
                         final pageUrl = url.toString();
                         if (_isShieldActiveFor(pageUrl)) {
                           await ctrl
                               .evaluateJavascript(
-                                source: BrowserSnifferService.buildAntiPopunderJs(
-                                  strict: _isStrictShieldFor(pageUrl),
+                                source: BrowserSnifferService.buildDocumentStartShieldJs(
+                                  earlyCss: BrowserSnifferService.cosmeticCss(pageUrl),
                                 ),
                               )
                               .catchError((_) => null);
@@ -903,7 +1029,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                     },
                     onLoadStop: (ctrl, url) async {
                       setState(() => t.loading = false);
-                      if (url != null) {
+                      if (url != null && !t.isOfflineBundle) {
                         final pageUrl = url.toString();
                         if (_isShieldActiveFor(pageUrl)) {
                           final css = BrowserSnifferService.cosmeticCss(pageUrl);
@@ -911,8 +1037,8 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                             await ctrl.injectCSSCode(source: css);
                           }
                           await ctrl.evaluateJavascript(
-                            source: BrowserSnifferService.buildAntiPopunderJs(
-                              strict: _isStrictShieldFor(pageUrl),
+                            source: BrowserSnifferService.buildDocumentStartShieldJs(
+                              earlyCss: css,
                             ),
                           );
                         }
@@ -947,7 +1073,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                               sourceUrl: t.url,
                               requestType: 'popup',
                             )) {
-                          if (mounted) setState(() => _blockedAdsCount++);
+                          if (mounted) setState(() => _blockedPopupsCount++);
                           return false;
                         }
                       }
@@ -975,19 +1101,37 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                     },
                     shouldInterceptRequest: (_, req) async {
                       final u = req.url.toString();
-                      if (_isShieldActiveFor(t.url) &&
-                          BrowserSnifferService.shouldBlockUrl(
-                            u,
-                            sourceUrl: t.url,
-                            requestType: _guessRequestType(u),
-                          )) {
-                        if (mounted) setState(() => _blockedAdsCount++);
-                        return WebResourceResponse(
-                          contentType: 'text/plain',
-                          statusCode: 204,
-                          reasonPhrase: 'Blocked',
-                          data: Uint8List(0),
+                      if (t.isOfflineBundle) {
+                        // Offline bundle viewer blocks ALL external network requests.
+                        if (u.startsWith('http://') || u.startsWith('https://')) {
+                          return WebResourceResponse(
+                            contentType: 'text/plain',
+                            statusCode: 204,
+                            reasonPhrase: 'Offline Blocked',
+                            data: Uint8List(0),
+                          );
+                        }
+                        return null;
+                      }
+                      if (_isShieldActiveFor(t.url)) {
+                        final reqType = _guessRequestType(u);
+                        final kind = BrowserSnifferService.classifyBlockKind(
+                          u,
+                          sourceUrl: t.url,
+                          requestType: reqType,
                         );
+                        if (kind != 0) {
+                          if (mounted) {
+                            setState(() {
+                              if (kind == 2) {
+                                _blockedTrackersCount++;
+                              } else {
+                                _blockedAdsCount++;
+                              }
+                            });
+                          }
+                          return _blockedResponseFor(reqType);
+                        }
                       }
                       final classified = BrowserSnifferService.classifyUrl(
                         u,
