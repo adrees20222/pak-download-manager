@@ -12,6 +12,7 @@ import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
+import 'package:pak_download_manager/services/pixeldrain_service.dart';
 import 'package:path_provider/path_provider.dart';
 
 enum StatusFilter {
@@ -79,6 +80,8 @@ class DownloadController extends ChangeNotifier {
   int maxParallelDownloads = 3;
   bool queueOnlyMode = false;
   bool showCapturePopup = true;
+  bool pixeldrainFastMirror = false;
+  bool torrentPublicTrackersOptIn = false;
   int globalSpeedLimitKbps = 0;
   String defaultSaveDir = '';
   String _pakDmDefaultDir = '';
@@ -466,6 +469,13 @@ class DownloadController extends ChangeNotifier {
         if (raw['showCapturePopup'] is bool) {
           showCapturePopup = raw['showCapturePopup'] as bool;
         }
+        if (raw['pixeldrainFastMirror'] is bool) {
+          pixeldrainFastMirror = raw['pixeldrainFastMirror'] as bool;
+        }
+        if (raw['torrentPublicTrackersOptIn'] is bool) {
+          torrentPublicTrackersOptIn =
+              raw['torrentPublicTrackersOptIn'] as bool;
+        }
         notifyListeners();
       }
     } catch (_) {
@@ -477,9 +487,17 @@ class DownloadController extends ChangeNotifier {
   final Map<String,int> _acceptedTasks = {};
   int? acceptedTask(String id) => _acceptedTasks[id];
   final Set<DownloadItem> _pendingWrites = {};
-  Map<String,dynamic> _snapshot(DownloadItem? pending,String? key) {
+  Map<String,dynamic> _snapshot(DownloadItem? pending,String? key, {List<DownloadItem>? pendingBatch}) {
+    final extraItems = <Map<String, dynamic>>[
+      if (pendingBatch != null)
+        for (final e in pendingBatch.reversed) e.toJson(),
+      if (pending != null) pending.toJson(),
+    ];
+    final firstBatchId =
+        (pendingBatch != null && pendingBatch.isNotEmpty) ? pendingBatch.first.uiId : null;
+    final keyId = pending?.uiId ?? firstBatchId;
     return {
-      'acceptedTasks': {..._acceptedTasks, if (key != null && pending != null) key: pending.uiId},
+      'acceptedTasks': {..._acceptedTasks, if (key != null && keyId != null) key: keyId},
       'schemaVersion': 2,
       'proMode': proMode,
       'welcomeDismissedV2': welcomeShown,
@@ -489,11 +507,13 @@ class DownloadController extends ChangeNotifier {
       'maxParallelDownloads': maxParallelDownloads,
       'queueOnlyMode': queueOnlyMode,
       'showCapturePopup': showCapturePopup,
+      'pixeldrainFastMirror': pixeldrainFastMirror,
+      'torrentPublicTrackersOptIn': torrentPublicTrackersOptIn,
       'globalSpeedLimitKbps': globalSpeedLimitKbps,
       'defaultSaveDir': defaultSaveDir,
       'browserCaptureExts': browserCaptureExts,
       'browserExcludePatterns': browserExcludePatterns,
-      'items': [if(pending!=null) pending.toJson(), for(final e in _items) e.toJson()],
+      'items': [...extraItems, for(final e in _items) e.toJson()],
       if (_legacyVaultItems.isNotEmpty) 'legacyVaultItems': _legacyVaultItems.toList(),
     };
   }
@@ -519,7 +539,11 @@ class DownloadController extends ChangeNotifier {
   /// through a single serialized writer queue using a unique sibling `.tmp`
   /// file and atomic replacement. Returns `true` iff the snapshot was durably
   /// written to disk.
-  Future<bool> flushStateNow({DownloadItem? pending,String? key}) {
+  Future<bool> flushStateNow({
+    DownloadItem? pending,
+    List<DownloadItem>? pendingBatch,
+    String? key,
+  }) {
     _stateCoalesceTimer?.cancel();
     _stateCoalesceTimer = null;
     final targetRev = ++_stateRevision;
@@ -530,11 +554,23 @@ class DownloadController extends ChangeNotifier {
         completer.complete(true);
         return;
       }
-      final snapshot = _snapshot(pending,key);
-      final payload = _items.length < 200 ? jsonEncode(snapshot)
+      final snapshot = _snapshot(pending, key, pendingBatch: pendingBatch);
+      final payload = (_items.length + (pendingBatch?.length ?? 0)) < 200
+          ? jsonEncode(snapshot)
           : await compute(_encodeQueue, snapshot);
       final ok = await _writeStateAtomically(payload, targetRev);
       if (ok) {
+        if (pendingBatch != null && pendingBatch.isNotEmpty) {
+          for (final item in pendingBatch.reversed) {
+            _items.insert(0, item);
+          }
+          if (key != null) {
+            _acceptedTasks[key] = pendingBatch.first.uiId;
+            if (_acceptedTasks.length > 512) {
+              _acceptedTasks.remove(_acceptedTasks.keys.first);
+            }
+          }
+        }
         if(pending!=null) {
           _items.insert(0,pending);
           if(key!=null) {
@@ -638,17 +674,161 @@ class DownloadController extends ChangeNotifier {
     return '$stem (${DateTime.now().millisecondsSinceEpoch})$ext';
   }
 
-  Future<Map<String, dynamic>> inspectTorrent(String source) async {
+  int _nextInspectId = 1;
+  int allocateInspectId() => _nextInspectId++;
+
+  Future<Map<String, dynamic>> inspectTorrent(
+    String source, {
+    bool? allowPublicTrackers,
+    int timeoutSecs = 30,
+    int inspectId = 0,
+  }) async {
     var dir = defaultSaveDir;
     if (Platform.isAndroid) {
       final base =
           await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
       dir = '${base.path}${Platform.pathSeparator}Torrents';
     }
+    final usePublic = allowPublicTrackers ?? torrentPublicTrackersOptIn;
     return Isolate.run(() {
       final ffi = PakEngineFfi();
-      return ffi.inspectTorrent(source: source, saveDir: dir);
+      return ffi.inspectTorrent(
+        source: source,
+        saveDir: dir,
+        allowPublicTrackers: usePublic,
+        timeoutSecs: timeoutSecs,
+        inspectId: inspectId,
+      );
     });
+  }
+
+  bool cancelTorrentInspect(int inspectId) =>
+      _ffi.cancelTorrentInspect(inspectId);
+
+  Map<String, dynamic> pollTorrentInspectStatus(int inspectId) =>
+      _ffi.pollTorrentInspectStatus(inspectId);
+
+  /// Atomic single-flush batch registration for playlists (100+ items persist in
+  /// ONE durable write so capture popups never stall sequentially).
+  Future<({bool ok, List<int> acceptedIds, List<int> failedIndices, String? error})>
+      addDownloadsBatchDurable({
+    String? batchKey,
+    required List<Map<String, dynamic>> entries,
+    String? saveDir,
+    bool startPaused = false,
+  }) async {
+    if (batchKey != null && batchKey.isNotEmpty) {
+      final existingId = _acceptedTasks[batchKey];
+      if (existingId != null) {
+        return (
+          ok: true,
+          acceptedIds: [existingId],
+          failedIndices: const <int>[],
+          error: null,
+        );
+      }
+    }
+    if (entries.isEmpty) {
+      return (
+        ok: false,
+        acceptedIds: const <int>[],
+        failedIndices: const <int>[],
+        error: 'Playlist has no entries.',
+      );
+    }
+
+    final dir = (saveDir?.trim().isNotEmpty == true)
+        ? saveDir!.trim()
+        : (defaultSaveDir.isNotEmpty ? defaultSaveDir : Directory.current.path);
+    try {
+      await Directory(dir).create(recursive: true);
+    } catch (_) {}
+
+    final reserved = _items
+        .followedBy(_pendingWrites)
+        .where((i) => i.saveDir.toLowerCase() == dir.toLowerCase())
+        .map((i) => i.filename)
+        .toSet();
+    final batchItems = <DownloadItem>[];
+    final failedIndices = <int>[];
+    final conns = defaultMaxConnections.clamp(1, 32);
+
+    for (var idx = 0; idx < entries.length; idx++) {
+      final entry = entries[idx];
+      final rawUrl = (entry['url'] ?? '').toString().trim();
+      final trimmed = _normalizeDownloadUrl(rawUrl);
+      if (trimmed.isEmpty) {
+        failedIndices.add(idx);
+        continue;
+      }
+      final rawTitle = (entry['title'] ?? '').toString().trim();
+      final rawFilename = (entry['filename'] ?? '').toString().trim();
+      final baseName = rawFilename.isNotEmpty
+          ? rawFilename
+          : (rawTitle.isNotEmpty
+              ? '${MediaService.sanitizeTitle(rawTitle)}.mp4'
+              : _guessFilename(trimmed));
+      final resolvedName =
+          await resolveUniqueFilenameAsync(dir, baseName, reservedNames: reserved);
+      reserved.add(resolvedName);
+      final item = DownloadItem(
+        uiId: _nextUiId++,
+        url: trimmed,
+        filename: resolvedName,
+        saveDir: dir,
+        category: DownloadCategory.fromFilename(resolvedName),
+        maxConnections: conns,
+        speedLimitBps: 0,
+        sourcePageUrl: (entry['sourcePageUrl'] ?? rawUrl).toString().trim(),
+        ytDlpFormat: (entry['ytDlpFormat'] ?? 'bv*+ba/b').toString(),
+        playlistId: entry['playlistId']?.toString(),
+        playlistTitle: entry['playlistTitle']?.toString(),
+        videoId: entry['videoId']?.toString(),
+        taskKind: TaskKind.media,
+        status: startPaused ? DownloadItemStatus.paused : DownloadItemStatus.queued,
+      );
+      batchItems.add(item);
+    }
+
+    if (batchItems.isEmpty) {
+      return (
+        ok: false,
+        acceptedIds: const <int>[],
+        failedIndices: failedIndices,
+        error: 'No valid entries found in playlist.',
+      );
+    }
+
+    _pendingWrites.addAll(batchItems);
+    final persisted = await flushStateNow(
+      pendingBatch: batchItems,
+      key: batchKey,
+    );
+    _pendingWrites.removeAll(batchItems);
+    if (!persisted) {
+      return (
+        ok: false,
+        acceptedIds: const <int>[],
+        failedIndices: List<int>.generate(entries.length, (i) => i),
+        error: lastStorageError ?? 'Could not persist playlist batch.',
+      );
+    }
+    notifyListeners();
+
+    if (!startPaused && !queueOnlyMode) {
+      for (final item in batchItems) {
+        if (activeCount >= maxParallelDownloads) break;
+        item.status = DownloadItemStatus.running;
+        _dispatchTask(item, explicitFilename: true);
+      }
+    }
+
+    return (
+      ok: true,
+      acceptedIds: batchItems.map((e) => e.uiId).toList(),
+      failedIndices: failedIndices,
+      error: null,
+    );
   }
 
   /// Durable awaited enqueue for automatic browser capture and confirmed popup
@@ -670,10 +850,16 @@ class DownloadController extends ChangeNotifier {
     String? referer,
     String? cookies,
     List<int>? torrentOnlyFiles,
+    bool? usePixeldrainFastMirror,
     bool startPaused = false,
   }) async {
-    final trimmed = _normalizeDownloadUrl(url.trim());
+    final trimmed = _normalizeDownloadUrl(
+      url.trim(),
+      useFastMirrorOverride: usePixeldrainFastMirror,
+    );
     if (trimmed.isEmpty) return -1;
+    final stripMirrorAuth = PixeldrainService.isThirdPartyMirrorUrl(trimmed);
+    final safeCookies = stripMirrorAuth ? null : cookies;
 
     final dir = (saveDir?.trim().isNotEmpty == true)
         ? saveDir!.trim()
@@ -744,7 +930,7 @@ class DownloadController extends ChangeNotifier {
           ytDlpFormat?.trim().isEmpty == true ? null : ytDlpFormat?.trim(),
       userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
       referer: referer?.trim().isEmpty == true ? null : referer?.trim(),
-      cookies: cookies?.trim().isEmpty == true ? null : cookies?.trim(),
+      cookies: safeCookies?.trim().isEmpty == true ? null : safeCookies?.trim(),
       taskKind: inferredKind,
       torrentOnlyFiles:
           torrentOnlyFiles != null ? List<int>.from(torrentOnlyFiles) : null,
@@ -778,10 +964,16 @@ class DownloadController extends ChangeNotifier {
     String? referer,
     String? cookies,
     List<int>? torrentOnlyFiles,
+    bool? usePixeldrainFastMirror,
     bool startPaused = false,
   }) {
-    final trimmedUrl = _normalizeDownloadUrl(url.trim());
+    final trimmedUrl = _normalizeDownloadUrl(
+      url.trim(),
+      useFastMirrorOverride: usePixeldrainFastMirror,
+    );
     if (trimmedUrl.isEmpty) return 0;
+    final stripMirrorAuth = PixeldrainService.isThirdPartyMirrorUrl(trimmedUrl);
+    final safeCookies = stripMirrorAuth ? null : cookies;
 
     final explicitName =
         (filename != null && filename.trim().isNotEmpty) ? filename.trim() : null;
@@ -855,7 +1047,7 @@ class DownloadController extends ChangeNotifier {
           ytDlpFormat?.trim().isEmpty == true ? null : ytDlpFormat?.trim(),
       userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
       referer: referer?.trim().isEmpty == true ? null : referer?.trim(),
-      cookies: cookies?.trim().isEmpty == true ? null : cookies?.trim(),
+      cookies: safeCookies?.trim().isEmpty == true ? null : safeCookies?.trim(),
       taskKind: inferredKind,
       torrentOnlyFiles: torrentOnlyFiles != null ? List<int>.from(torrentOnlyFiles) : null,
       status: startPaused
@@ -936,6 +1128,7 @@ class DownloadController extends ChangeNotifier {
         saveDir: item.saveDir,
         onlyFiles: item.torrentOnlyFiles,
         seedRatioLimit: item.seedRatioLimit,
+        allowPublicTrackers: torrentPublicTrackersOptIn,
       );
       if (engineId == 0) {
         item.status = DownloadItemStatus.failed;
@@ -1060,6 +1253,7 @@ class DownloadController extends ChangeNotifier {
         source: item.url,
         saveDir: torrentDir.path,
         onlyFiles: onlyFiles,
+        allowPublicTrackers: torrentPublicTrackersOptIn,
       );
       if (engineId == 0) {
         item.status = DownloadItemStatus.failed;
@@ -2202,6 +2396,8 @@ class DownloadController extends ChangeNotifier {
     String? captureExts,
     String? excludePatterns,
     bool? capturePopup,
+    bool? pixeldrainMirror,
+    bool? torrentPublicTrackers,
   }) {
     defaultMaxConnections = maxConnections.clamp(1, 32);
     if (maxParallel != null) {
@@ -2224,6 +2420,12 @@ class DownloadController extends ChangeNotifier {
     }
     if (capturePopup != null) {
       showCapturePopup = capturePopup;
+    }
+    if (pixeldrainMirror != null) {
+      pixeldrainFastMirror = pixeldrainMirror;
+    }
+    if (torrentPublicTrackers != null) {
+      torrentPublicTrackersOptIn = torrentPublicTrackers;
     }
     if (excludePatterns != null) {
       browserExcludePatterns = excludePatterns.trim();
@@ -2328,6 +2530,10 @@ class DownloadController extends ChangeNotifier {
           if (item.totalBytes != null) {
             item.downloadedBytes = item.totalBytes!;
           }
+          item.integrityStatus =
+              (item.expectedSha256 != null && item.expectedSha256!.trim().isNotEmpty)
+                  ? 'verified'
+                  : 'unverified';
           _notifyAndroidGallery(item.finalPath);
           if (item.audioUrl != null && item.audioUrl!.isNotEmpty) {
             _muxAudioIfNeeded(item);
@@ -2359,9 +2565,10 @@ class DownloadController extends ChangeNotifier {
           } else if (reasonKind == 'checksum_mismatch') {
             item.segments = const [];
             item.downloadedBytes = 0;
+            item.integrityStatus = 'quarantined';
             _ffi.deleteTask(item.uiId);
             item.error =
-                'File checksum verification failed. Tap Retry to re-download.';
+                'Checksum mismatch — corrupted file quarantined. Tap Retry to re-download from official source.';
           } else {
             item.error = ev['error']?.toString() ?? 'Download failed';
           }
@@ -2742,14 +2949,16 @@ class DownloadController extends ChangeNotifier {
     }
   }
 
-  String _normalizeDownloadUrl(String rawUrl) {
-    final m = RegExp(
-      r'^https?://(?:www\.)?pixeldrain\.com/(?:u|api/file)/([a-zA-Z0-9_-]+)',
-      caseSensitive: false,
-    ).firstMatch(rawUrl);
-    if (m != null) {
-      final id = m.group(1)!;
-      return 'https://cdn.pixeldrain.eu.cc/$id?download';
+  String _normalizeDownloadUrl(
+    String rawUrl, {
+    bool? useFastMirrorOverride,
+  }) {
+    if (PixeldrainService.isPixeldrainFileUrl(rawUrl)) {
+      final useMirror = useFastMirrorOverride ?? pixeldrainFastMirror;
+      return PixeldrainService.resolveDownloadUrl(
+        rawUrl,
+        useFastMirror: useMirror,
+      );
     }
     return rawUrl;
   }

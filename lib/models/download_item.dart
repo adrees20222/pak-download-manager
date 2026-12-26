@@ -111,6 +111,7 @@ class DownloadItem {
   List<int>? torrentOnlyFiles;
   double seedRatioLimit;
   String? interruptionReason;
+  String? integrityStatus; // 'verified', 'unverified', 'quarantined'
   List<SegmentInfo> segments;
   final DateTime createdAt;
 
@@ -147,6 +148,7 @@ class DownloadItem {
     this.torrentOnlyFiles,
     this.seedRatioLimit = 0.0,
     this.interruptionReason,
+    this.integrityStatus,
     this.segments = const [],
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
@@ -211,6 +213,7 @@ class DownloadItem {
         'torrentOnlyFiles': torrentOnlyFiles,
         'seedRatioLimit': seedRatioLimit,
         'interruptionReason': interruptionReason,
+        'integrityStatus': integrityStatus,
         'segments': segments.map((s) => s.toJson()).toList(),
         'createdAt': createdAt.toIso8601String(),
       };
@@ -266,6 +269,7 @@ class DownloadItem {
           : null,
       seedRatioLimit: (json['seedRatioLimit'] as num?)?.toDouble() ?? 0.0,
       interruptionReason: json['interruptionReason']?.toString(),
+      integrityStatus: json['integrityStatus']?.toString(),
       segments: (json['segments'] is List)
           ? (json['segments'] as List)
               .whereType<Map<String, dynamic>>()

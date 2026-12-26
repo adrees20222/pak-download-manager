@@ -1,21 +1,34 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/services/pixeldrain_service.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 
 class AddDownloadDialog extends StatefulWidget {
   final DownloadController controller;
+  final ValueChanged<int>? onOpenMainWindow;
 
-  const AddDownloadDialog({super.key, required this.controller});
+  const AddDownloadDialog({
+    super.key,
+    required this.controller,
+    this.onOpenMainWindow,
+  });
 
   static Future<void> show(
-      BuildContext context, DownloadController controller) {
+    BuildContext context,
+    DownloadController controller, {
+    ValueChanged<int>? onOpenMainWindow,
+  }) {
     return showDialog<void>(
       context: context,
-      builder: (_) => AddDownloadDialog(controller: controller),
+      builder: (_) => AddDownloadDialog(
+        controller: controller,
+        onOpenMainWindow: onOpenMainWindow,
+      ),
     );
   }
 
@@ -30,6 +43,11 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
   final _shaCtrl = TextEditingController();
   late int _connections;
   int _limitKbps = 0;
+  bool _submitting = false;
+  bool _inspectingPixeldrain = false;
+  bool _usePixeldrainFastMirror = false;
+  String? _lastInspectedPixeldrainId;
+  PixeldrainFileInfo? _pixeldrainInfo;
 
   @override
   void initState() {
@@ -37,14 +55,58 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
     _dirCtrl = TextEditingController(text: widget.controller.defaultSaveDir);
     _connections = widget.controller.defaultMaxConnections;
     _limitKbps = widget.controller.globalSpeedLimitKbps;
+    _usePixeldrainFastMirror = widget.controller.pixeldrainFastMirror;
+    _urlCtrl.addListener(_onUrlChanged);
     _prefillFromClipboard();
+  }
+
+  void _onUrlChanged() {
+    final url = _urlCtrl.text.trim();
+    final id = PixeldrainService.extractFileId(url);
+    if (id == null) {
+      if (_pixeldrainInfo != null || _inspectingPixeldrain) {
+        setState(() {
+          _pixeldrainInfo = null;
+          _inspectingPixeldrain = false;
+          _lastInspectedPixeldrainId = null;
+        });
+      }
+      return;
+    }
+    if (id != _lastInspectedPixeldrainId) {
+      _lastInspectedPixeldrainId = id;
+      _inspectPixeldrain(url, id);
+    }
+  }
+
+  Future<void> _inspectPixeldrain(String url, String id) async {
+    setState(() {
+      _inspectingPixeldrain = true;
+      _pixeldrainInfo = null;
+    });
+    final info = await PixeldrainService.inspect(url);
+    if (!mounted || _lastInspectedPixeldrainId != id) return;
+    setState(() {
+      _inspectingPixeldrain = false;
+      _pixeldrainInfo = info;
+      if (info != null) {
+        if (_nameCtrl.text.trim().isEmpty && info.name.isNotEmpty) {
+          _nameCtrl.text = info.name;
+        }
+        if (_shaCtrl.text.trim().isEmpty && info.sha256 != null) {
+          _shaCtrl.text = info.sha256!;
+        }
+      }
+    });
   }
 
   Future<void> _prefillFromClipboard() async {
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       final text = data?.text?.trim() ?? '';
-      if ((text.startsWith('http://') || text.startsWith('https://')) &&
+      if ((text.startsWith('http://') ||
+              text.startsWith('https://') ||
+              text.startsWith('magnet:')) &&
           _urlCtrl.text.isEmpty &&
           mounted) {
         setState(() => _urlCtrl.text = text);
@@ -54,6 +116,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
 
   @override
   void dispose() {
+    _urlCtrl.removeListener(_onUrlChanged);
     _urlCtrl.dispose();
     _nameCtrl.dispose();
     _dirCtrl.dispose();
@@ -62,14 +125,17 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
   }
 
   void _submit() {
+    if (_submitting) return;
     final url = _urlCtrl.text.trim();
     if (url.isEmpty) return;
+    setState(() => _submitting = true);
     if (url.startsWith('magnet:') || url.toLowerCase().endsWith('.torrent')) {
       Navigator.of(context).pop();
       TorrentPickerDialog.show(
         context,
         controller: widget.controller,
         source: url,
+        onOpenMainWindow: widget.onOpenMainWindow,
       );
       return;
     }
@@ -85,6 +151,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
     final nav = Navigator.of(context);
     final rootCtx = nav.context;
     final messenger = ScaffoldMessenger.maybeOf(context);
+    final isPd = PixeldrainService.isPixeldrainFileUrl(url);
     final uiId = widget.controller.addDownload(
       url: url,
       filename: _nameCtrl.text,
@@ -92,6 +159,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       maxConnections: _connections,
       speedLimitKbps: _limitKbps,
       expectedSha256: _shaCtrl.text,
+      usePixeldrainFastMirror: isPd ? _usePixeldrainFastMirror : null,
     );
     nav.pop();
     if (uiId > 0) {
@@ -106,6 +174,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
           rootCtx,
           controller: widget.controller,
           uiId: uiId,
+          onOpenMainWindow: widget.onOpenMainWindow,
         );
       }
     }
@@ -113,6 +182,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final isPd = PixeldrainService.isPixeldrainFileUrl(_urlCtrl.text.trim());
     return AlertDialog(
       title: const Text('New Download'),
       content: SizedBox(
@@ -120,6 +190,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               TextField(
                 controller: _urlCtrl,
@@ -130,6 +201,57 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
                   border: OutlineInputBorder(),
                 ),
               ),
+              if (_inspectingPixeldrain) ...[
+                const SizedBox(height: 8),
+                const LinearProgressIndicator(),
+                const SizedBox(height: 4),
+                const Text(
+                  'Inspecting Pixeldrain metadata (file name, type, size & SHA-256)...',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ] else if (_pixeldrainInfo != null) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    Chip(
+                      visualDensity: VisualDensity.compact,
+                      label: Text(_pixeldrainInfo!.fileTypeLabel),
+                    ),
+                    Chip(
+                      visualDensity: VisualDensity.compact,
+                      label: Text(
+                        _pixeldrainInfo!.sizeBytes != null
+                            ? DownloadItem.formatBytes(
+                                _pixeldrainInfo!.sizeBytes!,
+                              )
+                            : 'Size: Unknown',
+                      ),
+                    ),
+                    Chip(
+                      visualDensity: VisualDensity.compact,
+                      label: Text(
+                        _pixeldrainInfo!.hasSha256
+                            ? 'SHA-256 Ready'
+                            : 'Unverified',
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              if (isPd)
+                CheckboxListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  value: _usePixeldrainFastMirror,
+                  onChanged: (v) =>
+                      setState(() => _usePixeldrainFastMirror = v ?? false),
+                  title: const Text(
+                    'Use optional third-party fast mirror (official is default)',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ),
               const SizedBox(height: 12),
               TextField(
                 controller: _nameCtrl,
@@ -182,11 +304,11 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: _submitting ? null : () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
         FilledButton.icon(
-          onPressed: _submit,
+          onPressed: (_submitting || _inspectingPixeldrain) ? null : _submit,
           icon: const Icon(Icons.download_rounded),
           label: const Text('Start Download'),
         ),

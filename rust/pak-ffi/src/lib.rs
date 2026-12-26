@@ -5,7 +5,10 @@
 
 use pak_core::{
     adblock_engine, download_file, safe_extract_zip,
-    torrent::{download_torrent_with_options, inspect_torrent},
+    torrent::{
+        download_torrent_with_options, inspect_torrent_with_options, TorrentInspectOptions,
+        TorrentInspectStatus,
+    },
     verify_file_digests, ArchiveGuardLimits, DownloadConfig, DownloadIdentity, DownloadRecord,
     DownloadStatus, EngineDb, InterruptionReason, ProgressSnapshot, Segment,
     SpeedLimiter, TorrentProgress,
@@ -66,10 +69,13 @@ enum FfiEvent {
 
 type JobControl = (Arc<AtomicBool>, Arc<Notify>);
 
+type InspectControl = (Arc<AtomicBool>, Arc<Mutex<TorrentInspectStatus>>);
+
 struct EngineHost {
     rt: Runtime,
     next_id: AtomicU64,
     jobs: Mutex<HashMap<u64, JobControl>>,
+    inspects: Mutex<HashMap<u64, InspectControl>>,
     events: Mutex<VecDeque<FfiEvent>>,
     db: Mutex<Option<EngineDb>>,
     global_limiter: Arc<SpeedLimiter>,
@@ -85,6 +91,7 @@ fn host() -> &'static EngineHost {
             .expect("Failed to create Tokio runtime"),
         next_id: AtomicU64::new(1),
         jobs: Mutex::new(HashMap::new()),
+        inspects: Mutex::new(HashMap::new()),
         events: Mutex::new(VecDeque::new()),
         db: Mutex::new(None),
         global_limiter: Arc::new(SpeedLimiter::new(0)),
@@ -405,9 +412,12 @@ struct TorrentRequest {
     save_dir: String,
     only_files: Option<Vec<usize>>,
     seed_ratio_limit: Option<f64>,
+    allow_public_trackers: Option<bool>,
+    timeout_secs: Option<u64>,
+    inspect_id: Option<u64>,
 }
 
-/// Inspects a BitTorrent / Magnet source and returns JSON file list (`name`, `info_hash`, `files`).
+/// Inspects a BitTorrent / Magnet source and returns JSON file list (`name`, `info_hash`, `files`, `is_private`).
 /// Caller must free with `pak_free_string`.
 #[no_mangle]
 pub extern "C" fn pak_inspect_torrent(json_ptr: *const c_char) -> *mut c_char {
@@ -416,15 +426,77 @@ pub extern "C" fn pak_inspect_torrent(json_ptr: *const c_char) -> *mut c_char {
     } else {
         let raw = unsafe { CStr::from_ptr(json_ptr) }.to_string_lossy();
         match serde_json::from_str::<TorrentRequest>(&raw) {
-            Ok(req) => match host()
-                .rt
-                .block_on(inspect_torrent(req.source, PathBuf::from(req.save_dir)))
-            {
-                Ok(info) => serde_json::json!({ "ok": true, "info": info }).to_string(),
-                Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
-            },
+            Ok(req) => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let status = Arc::new(Mutex::new(TorrentInspectStatus::default()));
+                let iid = req.inspect_id.unwrap_or(0);
+                if iid > 0 {
+                    if let Ok(mut guard) = host().inspects.lock() {
+                        guard.insert(iid, (cancel.clone(), status.clone()));
+                    }
+                }
+                let opts = TorrentInspectOptions {
+                    allow_public_trackers: req.allow_public_trackers.unwrap_or(false),
+                    timeout: std::time::Duration::from_secs(req.timeout_secs.unwrap_or(30).clamp(3, 120)),
+                    cancel,
+                    status: Some(status),
+                };
+                let res = host()
+                    .rt
+                    .block_on(inspect_torrent_with_options(
+                        req.source,
+                        PathBuf::from(req.save_dir),
+                        opts,
+                    ));
+                if iid > 0 {
+                    if let Ok(mut guard) = host().inspects.lock() {
+                        guard.remove(&iid);
+                    }
+                }
+                match res {
+                    Ok(info) => serde_json::json!({ "ok": true, "info": info }).to_string(),
+                    Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+                }
+            }
             Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
         }
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
+}
+
+/// Cancels an active torrent metadata inspection by `inspect_id`.
+#[no_mangle]
+pub extern "C" fn pak_cancel_torrent_inspect(inspect_id: u64) -> bool {
+    if inspect_id == 0 {
+        return false;
+    }
+    if let Ok(guard) = host().inspects.lock() {
+        if let Some((cancel, _)) = guard.get(&inspect_id) {
+            cancel.store(true, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
+/// Polls the live stage/elapsed status of an active torrent metadata inspection.
+/// Caller must free with `pak_free_string`.
+#[no_mangle]
+pub extern "C" fn pak_inspect_torrent_status(inspect_id: u64) -> *mut c_char {
+    let json = if let Ok(guard) = host().inspects.lock() {
+        if let Some((_, status)) = guard.get(&inspect_id) {
+            if let Ok(st) = status.lock() {
+                serde_json::json!({ "ok": true, "status": *st }).to_string()
+            } else {
+                "{\"ok\":false}".to_string()
+            }
+        } else {
+            "{\"ok\":false,\"status\":{\"stage\":\"idle\",\"done\":true}}".to_string()
+        }
+    } else {
+        "{\"ok\":false}".to_string()
     };
     CString::new(json)
         .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
@@ -470,6 +542,7 @@ pub extern "C" fn pak_start_torrent(json_ptr: *const c_char) -> u64 {
             PathBuf::from(req.save_dir),
             req.only_files,
             req.seed_ratio_limit.unwrap_or(0.0),
+            req.allow_public_trackers.unwrap_or(false),
             cancel,
             Some(tx),
         )

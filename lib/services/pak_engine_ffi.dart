@@ -26,6 +26,12 @@ typedef _TorrentStartDart = int Function(Pointer<Utf8>);
 typedef _TorrentInspectNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _TorrentInspectDart = Pointer<Utf8> Function(Pointer<Utf8>);
 
+typedef _TorrentInspectCancelNative = Bool Function(Uint64);
+typedef _TorrentInspectCancelDart = bool Function(int);
+
+typedef _TorrentInspectStatusNative = Pointer<Utf8> Function(Uint64);
+typedef _TorrentInspectStatusDart = Pointer<Utf8> Function(int);
+
 typedef _InitDbNative = Bool Function(Pointer<Utf8>, Pointer<Utf8>);
 typedef _InitDbDart = bool Function(Pointer<Utf8>, Pointer<Utf8>);
 
@@ -68,6 +74,8 @@ class PakEngineFfi {
   _FreeDart? _free;
   _TorrentStartDart? _torrentStart;
   _TorrentInspectDart? _torrentInspect;
+  _TorrentInspectCancelDart? _torrentInspectCancel;
+  _TorrentInspectStatusDart? _torrentInspectStatus;
   _InitDbDart? _initDb;
   _DeleteTaskDart? _deleteTask;
   _ListTasksDart? _listTasks;
@@ -118,6 +126,12 @@ class PakEngineFfi {
           _torrentInspect =
               lib.lookupFunction<_TorrentInspectNative, _TorrentInspectDart>(
                   'pak_inspect_torrent');
+          _torrentInspectCancel = lib.lookupFunction<
+              _TorrentInspectCancelNative,
+              _TorrentInspectCancelDart>('pak_cancel_torrent_inspect');
+          _torrentInspectStatus = lib.lookupFunction<
+              _TorrentInspectStatusNative,
+              _TorrentInspectStatusDart>('pak_inspect_torrent_status');
         } catch (_) {}
         _initDb = lib.lookupFunction<_InitDbNative, _InitDbDart>('pak_init_db');
         try {
@@ -223,11 +237,20 @@ class PakEngineFfi {
   Map<String, dynamic> inspectTorrent({
     required String source,
     required String saveDir,
+    bool allowPublicTrackers = false,
+    int timeoutSecs = 30,
+    int inspectId = 0,
   }) {
     if (_torrentInspect == null || _free == null) {
       return {'ok': false, 'error': 'Native torrent inspector not loaded.'};
     }
-    final ptr = jsonEncode({'source': source, 'save_dir': saveDir}).toNativeUtf8();
+    final ptr = jsonEncode({
+      'source': source,
+      'save_dir': saveDir,
+      'allow_public_trackers': allowPublicTrackers,
+      'timeout_secs': timeoutSecs,
+      if (inspectId > 0) 'inspect_id': inspectId,
+    }).toNativeUtf8();
     Pointer<Utf8>? outPtr;
     try {
       outPtr = _torrentInspect!(ptr);
@@ -240,17 +263,39 @@ class PakEngineFfi {
     }
   }
 
+  bool cancelTorrentInspect(int inspectId) {
+    if (_torrentInspectCancel == null || inspectId <= 0) return false;
+    return _torrentInspectCancel!(inspectId);
+  }
+
+  Map<String, dynamic> pollTorrentInspectStatus(int inspectId) {
+    if (_torrentInspectStatus == null || _free == null || inspectId <= 0) {
+      return const {'ok': false};
+    }
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _torrentInspectStatus!(inspectId);
+      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
+    } catch (_) {
+      return const {'ok': false};
+    } finally {
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
   int startTorrent({
     required String source,
     required String saveDir,
     List<int>? onlyFiles,
     double seedRatioLimit = 0.0,
+    bool allowPublicTrackers = false,
   }) {
     if (_torrentStart == null) return 0;
     final payload = <String, dynamic>{
       'source': source,
       'save_dir': saveDir,
       'seed_ratio_limit': seedRatioLimit,
+      'allow_public_trackers': allowPublicTrackers,
       'only_files': ?onlyFiles,
     };
     final ptr = jsonEncode(payload).toNativeUtf8();

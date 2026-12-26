@@ -14,6 +14,7 @@ class MediaDownloadDialog extends StatefulWidget {
   final DownloadItem? replaceItem;
   final bool fromShare;
   final VoidCallback? onFlowFinished;
+  final ValueChanged<int>? onOpenMainWindow;
 
   const MediaDownloadDialog({
     super.key,
@@ -22,6 +23,7 @@ class MediaDownloadDialog extends StatefulWidget {
     this.replaceItem,
     this.fromShare = false,
     this.onFlowFinished,
+    this.onOpenMainWindow,
   });
 
   static Future<void> show(
@@ -31,6 +33,7 @@ class MediaDownloadDialog extends StatefulWidget {
     DownloadItem? replaceItem,
     bool fromShare = false,
     VoidCallback? onFlowFinished,
+    ValueChanged<int>? onOpenMainWindow,
   }) {
     return showDialog<void>(
       context: context,
@@ -40,6 +43,7 @@ class MediaDownloadDialog extends StatefulWidget {
         replaceItem: replaceItem,
         fromShare: fromShare,
         onFlowFinished: onFlowFinished,
+        onOpenMainWindow: onOpenMainWindow,
       ),
     );
   }
@@ -265,6 +269,7 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
           controller: widget.controller,
           uiId: uiId,
           fromShare: widget.fromShare,
+          onOpenMainWindow: widget.onOpenMainWindow,
         );
       }
       widget.onFlowFinished?.call();

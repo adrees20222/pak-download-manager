@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import '../services/ipc_server.dart';
 import '../services/media_service.dart';
+import '../services/pixeldrain_service.dart';
 
 class PopupWindowApp extends StatelessWidget {
   const PopupWindowApp({
@@ -62,13 +63,18 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
 
   bool _loading = false;
   bool _submitting = false;
+  bool _userEditedName = false;
+  bool _usePixeldrainFastMirror = false;
   String? _error;
   int? _fileSizeBytes;
+  String? _fileTypeLabel;
+  String? _expectedSha256;
+  PixeldrainFileInfo? _pixeldrainInfo;
   MediaInspectionResult? _inspect;
   MediaFormatOption? _selectedFormat;
 
   bool get _isPixeldrain =>
-      _urlCtrl.text.trim().toLowerCase().contains('pixeldrain.com/');
+      PixeldrainService.isPixeldrainFileUrl(_urlCtrl.text.trim());
 
   String _formatSize(int bytes) {
     if (bytes <= 0) return 'Unknown';
@@ -108,10 +114,37 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
 
     if (_kind == 'media' && url.isNotEmpty) {
       _inspectMedia();
+    } else if (_isPixeldrain && url.isNotEmpty) {
+      _inspectPixeldrain(url);
     } else if (_kind == 'download' &&
         _fileSizeBytes == null &&
         url.startsWith('http')) {
       _probeDirectSize(url);
+    }
+  }
+
+  Future<void> _inspectPixeldrain(String url) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final info = await PixeldrainService.inspect(url);
+      if (!mounted) return;
+      if (info != null) {
+        setState(() {
+          _pixeldrainInfo = info;
+          _fileSizeBytes = info.sizeBytes;
+          _fileTypeLabel = info.fileTypeLabel;
+          _expectedSha256 = info.sha256;
+          if (!_userEditedName && info.name.isNotEmpty) {
+            _nameCtrl.text = info.name;
+          }
+        });
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
   }
 
@@ -187,8 +220,14 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
         if (res.formats.isNotEmpty) {
           _selectedFormat = res.formats.first;
         }
-        if (res.title.isNotEmpty && _nameCtrl.text.trim().isEmpty) {
-          _nameCtrl.text = res.title;
+        if (res.title.isNotEmpty &&
+            (!_userEditedName || _nameCtrl.text.trim().isEmpty)) {
+          final ext = _selectedFormat?.extension.isNotEmpty == true
+              ? _selectedFormat!.extension
+              : 'mp4';
+          final safeTitle = MediaService.sanitizeTitle(res.title);
+          _nameCtrl.text =
+              safeTitle.isNotEmpty ? '$safeTitle.$ext' : res.title;
         }
       });
     } catch (e) {
@@ -260,7 +299,10 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           : _urlCtrl.text.trim();
 
       String filename = _nameCtrl.text.trim();
-      if (_kind == 'media' && _inspect != null && _selectedFormat != null) {
+      if (_kind == 'media' &&
+          _inspect != null &&
+          _selectedFormat != null &&
+          !_userEditedName) {
         final safeTitle = MediaService.sanitizeTitle(_inspect!.title);
         final ext = _selectedFormat!.extension.isNotEmpty
             ? _selectedFormat!.extension
@@ -306,6 +348,8 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           'filename': filename.isNotEmpty ? filename : null,
           'saveDir': saveDir.isNotEmpty ? saveDir : null,
           'queueOnly': queueOnly,
+          'expectedSha256': _expectedSha256,
+          'usePixeldrainFastMirror': _isPixeldrain ? _usePixeldrainFastMirror : null,
           'audioUrl': _selectedFormat?.audioUrl,
           'sourcePageUrl': _kind == 'media' ? _urlCtrl.text.trim() : null,
           'ytDlpFormat': _selectedFormat?.formatSelector,
@@ -419,6 +463,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
             const SizedBox(height: 12),
             TextField(
               controller: _nameCtrl,
+              onChanged: (_) => _userEditedName = true,
               decoration: const InputDecoration(
                 labelText: 'File / Task Name',
                 border: OutlineInputBorder(),
@@ -434,32 +479,71 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                 isDense: true,
               ),
             ),
-            if (_fileSizeBytes != null || _isPixeldrain) ...[
+            if (_fileSizeBytes != null || _fileTypeLabel != null || _isPixeldrain) ...[
               const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
                 runSpacing: 4,
                 children: [
-                  if (_fileSizeBytes != null)
+                  if (_fileTypeLabel != null)
                     Chip(
                       visualDensity: VisualDensity.compact,
-                      avatar: const Icon(Icons.data_usage_rounded, size: 16),
-                      label: Text('Size: ${_formatSize(_fileSizeBytes!)}'),
+                      avatar: const Icon(Icons.description_outlined, size: 16),
+                      label: Text('Type: $_fileTypeLabel'),
                     ),
+                  Chip(
+                    visualDensity: VisualDensity.compact,
+                    avatar: const Icon(Icons.data_usage_rounded, size: 16),
+                    label: Text(
+                      'Size: ${_fileSizeBytes != null ? _formatSize(_fileSizeBytes!) : 'Unknown'}',
+                    ),
+                  ),
                   if (_isPixeldrain)
-                    const Chip(
+                    Chip(
                       visualDensity: VisualDensity.compact,
-                      avatar: Icon(Icons.bolt_rounded, size: 16),
-                      label: Text('Pixeldrain Fast Mirror'),
+                      avatar: Icon(
+                        _pixeldrainInfo?.hasSha256 == true
+                            ? Icons.verified_outlined
+                            : Icons.info_outline,
+                        size: 16,
+                      ),
+                      label: Text(
+                        _pixeldrainInfo?.hasSha256 == true
+                            ? 'SHA-256 Ready'
+                            : 'Unverified (No Hash)',
+                      ),
                     ),
                 ],
               ),
+              if (_isPixeldrain)
+                CheckboxListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  value: _usePixeldrainFastMirror,
+                  onChanged: _submitting
+                      ? null
+                      : (v) => setState(
+                            () => _usePixeldrainFastMirror = v ?? false,
+                          ),
+                  title: const Text(
+                    'Use optional third-party fast mirror (instead of official Pixeldrain)',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  subtitle: const Text(
+                    'No cookies/auth sent; verified against official SHA-256 when available.',
+                    style: TextStyle(fontSize: 11),
+                  ),
+                ),
             ],
             const SizedBox(height: 10),
             if (_loading) ...[
               const LinearProgressIndicator(),
               const SizedBox(height: 8),
-              const Text('Fetching available resolutions & file sizes...'),
+              Text(
+                _isPixeldrain
+                    ? 'Inspecting Pixeldrain file name, type, size & SHA-256...'
+                    : 'Fetching available resolutions & file sizes...',
+              ),
             ] else if (_error != null) ...[
               Container(
                 padding: const EdgeInsets.all(10),

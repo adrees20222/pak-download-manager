@@ -664,12 +664,41 @@ pub async fn download_file(
         verify_output(ext_file.clone(), final_done, ctx.cfg.expected_sha256.clone(), cancel.clone()).await?;
     } else {
         if let Some(ref expected) = ctx.cfg.expected_sha256 {
-            verify_sha256(&part_path, expected).await?;
+            if let Err(err) = verify_sha256(&part_path, expected).await {
+                if matches!(err, PakError::ChecksumMismatch { .. }) {
+                    let fname = final_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("download.bin");
+                    quarantine_corrupt_file(&part_path, &ctx.cfg.save_dir, fname).await;
+                }
+                return Err(err);
+            }
         }
         if cancel.load(Ordering::Acquire) { return Err(PakError::Cancelled); }
         replace_file_with_retry(&part_path, &final_path).await?;
     }
     Ok(final_path)
+}
+
+async fn quarantine_corrupt_file(
+    part_path: &std::path::Path,
+    save_dir: &std::path::Path,
+    final_name: &str,
+) {
+    let q_dir = save_dir.join(".pakdm_quarantine");
+    if tokio::fs::create_dir_all(&q_dir).await.is_ok() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dest = q_dir.join(format!("{final_name}.{ts}.corrupt"));
+        if tokio::fs::rename(part_path, &dest).await.is_ok() {
+            return;
+        }
+    }
+    let fallback = part_path.with_extension("corrupt");
+    let _ = tokio::fs::rename(part_path, &fallback).await;
 }
 
 async fn run_worker(ctx: Arc<WorkerCtx>) -> Result<(), PakError> {
@@ -1691,6 +1720,46 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(z_err, PakError::ChecksumMismatch { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn checksum_mismatch_quarantines_part_and_never_publishes_final() {
+        let payload = b"corrupted payload bytes for quarantine check".to_vec();
+        let etag = Arc::new(std::sync::Mutex::new("\"q-etag\"".to_string()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let url = spawn_mock_server(Arc::new(payload), etag, hits).await;
+
+        let dir = std::env::temp_dir().join(format!("pak_quarantine_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err = download_file(
+            DownloadConfig {
+                url,
+                save_dir: dir.clone(),
+                filename: Some("verified.bin".to_string()),
+                expected_sha256: Some("00".repeat(32)),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PakError::ChecksumMismatch { .. }));
+        assert!(!dir.join("verified.bin").exists());
+        assert!(!dir.join("verified.bin.pak.part").exists());
+        let q_entries: Vec<_> = std::fs::read_dir(dir.join(".pakdm_quarantine"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(q_entries.len(), 1);
+        assert!(q_entries[0]
+            .file_name()
+            .to_string_lossy()
+            .contains("verified.bin"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

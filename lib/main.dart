@@ -133,6 +133,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _mobileTabIndex = 0; // 0 = Home, 1 = Browser, 2 = Settings
   bool _showMobileDownloads = false;
   bool _shareOverlayMode = false;
+  int? _highlightedUiId;
+  Timer? _highlightTimer;
   String _appVersion = '1.6.2';
   String? _browserUrl;
   final TextEditingController _homeQuickUrlCtrl = TextEditingController();
@@ -489,6 +491,50 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  void _openMainWindowForTask(int uiId) {
+    if (!mounted) return;
+    if (Platform.isWindows) {
+      _windowChannel.invokeMethod('showFullWindow').catchError((_) {});
+    }
+    if (_controller.selectedStatus != StatusFilter.all ||
+        _controller.selectedCategory != DownloadCategory.all ||
+        _controller.searchQuery.isNotEmpty) {
+      _controller.setStatusFilter(StatusFilter.all);
+      _controller.setCategory(DownloadCategory.all);
+      _controller.setSearchQuery('');
+    }
+    _highlightTimer?.cancel();
+    setState(() {
+      _shareOverlayMode = false;
+      _mobileTabIndex = 0;
+      _showMobileDownloads = true;
+      _highlightedUiId = uiId > 0 ? uiId : null;
+    });
+    if (uiId > 0) {
+      _highlightTimer = Timer(const Duration(seconds: 5), () {
+        if (mounted && _highlightedUiId == uiId) {
+          setState(() => _highlightedUiId = null);
+        }
+      });
+    }
+  }
+
+  void _scheduleProgressDialog(int uiId, {bool fromShare = false}) {
+    if (uiId <= 0 || !mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(
+        DownloadProgressDialog.show(
+          context,
+          controller: _controller,
+          uiId: uiId,
+          fromShare: fromShare,
+          onOpenMainWindow: _openMainWindowForTask,
+        ),
+      );
+    });
+  }
+
   void _handleRemoteWindowAction(Map<String, dynamic> payload) {
     final action = payload['action'] as String? ?? '';
     final uiId = (payload['uiId'] as num?)?.toInt() ?? 0;
@@ -515,9 +561,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return;
     }
     if (action == 'showMain') {
-      if (Platform.isWindows) {
-        _windowChannel.invokeMethod('showFullWindow').catchError((_) {});
-      }
+      _openMainWindowForTask(uiId);
       return;
     }
     if ((action == 'pause' || action == 'resume') && uiId > 0) {
@@ -611,11 +655,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 onPressed: () {
                   final id = _controller.addDownload(url: raw);
                   if (id > 0 && mounted) {
-                    DownloadProgressDialog.show(
-                      context,
-                      controller: _controller,
-                      uiId: id,
-                    );
+                    _scheduleProgressDialog(id);
                   }
                 },
               ),
@@ -655,6 +695,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         controller: _controller,
         initialUrl: url,
         fromShare: true,
+        onOpenMainWindow: _openMainWindowForTask,
         onFlowFinished: () {
           if (mounted) {
             setState(() => _shareOverlayMode = false);
@@ -696,40 +737,37 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final queueOnly = payload['queueOnly'] == true;
       final customSaveDir = payload['saveDir']?.toString();
       if (payload['kind'] == 'media_playlist' && payload['entries'] is List) {
-        final entries = payload['entries'] as List;
-        int firstId = 0;
-        for (final entry in entries) {
-          if (entry is Map) {
-            final entryUrl = entry['url']?.toString() ?? '';
-            final title = entry['title']?.toString() ?? '';
-            if (entryUrl.isNotEmpty) {
-              final id = await _controller.addDownloadDurable(
-                url: entryUrl,
-                saveDir: customSaveDir,
-                filename: title.isNotEmpty
-                    ? '${MediaService.sanitizeTitle(title)}.mp4'
-                    : null,
-                sourcePageUrl: entryUrl,
-                ytDlpFormat: 'bv*+ba/b',
-                startPaused: queueOnly,
-              );
-              if (firstId == 0 && id > 0) firstId = id;
-            }
-          }
-        }
-        if (firstId <= 0) {
+        final rawEntries = (payload['entries'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        final batchKey = _pendingCaptures[captureId]?['requestId'] as String?;
+        final batchRes = await _controller.addDownloadsBatchDurable(
+          batchKey: batchKey,
+          entries: rawEntries,
+          saveDir: customSaveDir,
+          startPaused: queueOnly,
+        );
+        if (!batchRes.ok || batchRes.acceptedIds.isEmpty) {
           _markPendingCapture(captureId, 'ERROR', errorCode: 'STORAGE_ERROR');
-          return {'ok': false, 'error': 'Failed to save playlist tasks.'};
+          return {
+            'ok': false,
+            'error': batchRes.error ?? 'Failed to save playlist tasks.',
+          };
         }
+        final firstId = batchRes.acceptedIds.first;
         _markPendingCapture(captureId, 'COMMITTED', taskId: '$firstId');
+        // Never block the HTTP 200 response on the modal progress dialog so
+        // the capture popup dismisses immediately (~100ms).
         if (mounted && !windowHidden && !queueOnly) {
-          await DownloadProgressDialog.show(
-            context,
-            controller: _controller,
-            uiId: firstId,
-          );
+          _scheduleProgressDialog(firstId);
         }
-        return {'ok': true, 'taskId': '$firstId'};
+        return {
+          'ok': true,
+          'taskId': '$firstId',
+          'acceptedCount': batchRes.acceptedIds.length,
+          'failedCount': batchRes.failedIndices.length,
+        };
       }
 
       final uiId = await _controller.addDownloadDurable(
@@ -737,6 +775,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         filename: payload['filename']?.toString(),
         saveDir: customSaveDir,
         captureKey: _pendingCaptures[captureId]?['requestId'] as String?,
+        expectedSha256: payload['expectedSha256']?.toString(),
+        usePixeldrainFastMirror: payload['usePixeldrainFastMirror'] is bool
+            ? payload['usePixeldrainFastMirror'] as bool
+            : null,
         audioUrl: payload['audioUrl']?.toString(),
         sourcePageUrl: payload['sourcePageUrl']?.toString(),
         ytDlpFormat: payload['ytDlpFormat']?.toString(),
@@ -754,12 +796,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         };
       }
       _markPendingCapture(captureId, 'COMMITTED', taskId: '$uiId');
+      // Return HTTP 200 immediately after durable commit; show progress dialog
+      // asynchronously so Capture Popup closes without waiting for dismissal.
       if (mounted && !windowHidden && !queueOnly) {
-        await DownloadProgressDialog.show(
-          context,
-          controller: _controller,
-          uiId: uiId,
-        );
+        _scheduleProgressDialog(uiId);
       }
       return {'ok': true, 'taskId': '$uiId'};
     }
@@ -842,11 +882,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (uiId > 0) {
         _markPendingCapture(captureId, 'COMMITTED', taskId: '$uiId');
         if (mounted) {
-          await DownloadProgressDialog.show(
-            context,
-            controller: _controller,
-            uiId: uiId,
-          );
+          _scheduleProgressDialog(uiId);
         }
         return {'ok': true, 'taskId': '$uiId'};
       }
@@ -877,6 +913,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _clipboardTimer?.cancel();
+    _highlightTimer?.cancel();
     _homeQuickUrlCtrl.dispose();
     _ipc.stop();
     _handoff.stopReceiver();
@@ -1661,6 +1698,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               ? _DesktopDownloadTable(
                                   items: items,
                                   proMode: _controller.proMode,
+                                  highlightedUiId: _highlightedUiId,
                                   onPause: _controller.pauseOrCancel,
                                   onResume: (item) {
                                     final mediaPage = item.sourcePageUrl ??
@@ -1705,6 +1743,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               itemBuilder: (_, idx) => _DownloadCard(
                                 item: items[idx],
                                 proMode: _controller.proMode,
+                                highlighted: items[idx].uiId == _highlightedUiId,
                                 onPause: () =>
                                     _controller.pauseOrCancel(items[idx]),
                                 onResume: () {
@@ -1962,6 +2001,7 @@ class _EmptyState extends StatelessWidget {
 class _DownloadCard extends StatelessWidget {
   final DownloadItem item;
   final bool proMode;
+  final bool highlighted;
   final VoidCallback onPause;
   final VoidCallback onResume;
   final VoidCallback onOpen;
@@ -1972,6 +2012,7 @@ class _DownloadCard extends StatelessWidget {
   const _DownloadCard({
     required this.item,
     required this.proMode,
+    this.highlighted = false,
     required this.onPause,
     required this.onResume,
     required this.onOpen,
@@ -1987,9 +2028,17 @@ class _DownloadCard extends StatelessWidget {
         ? DownloadItem.formatBytes(item.totalBytes!)
         : 'Unknown size';
     final doneText = DownloadItem.formatBytes(item.downloadedBytes);
+    final cs = Theme.of(context).colorScheme;
 
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
+      color: highlighted ? cs.primaryContainer.withValues(alpha: 0.45) : null,
+      shape: highlighted
+          ? RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: cs.primary, width: 1.5),
+            )
+          : null,
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(
@@ -2142,6 +2191,7 @@ class _StatusBadge extends StatelessWidget {
 class _DesktopDownloadTable extends StatelessWidget {
   final List<DownloadItem> items;
   final bool proMode;
+  final int? highlightedUiId;
   final ValueChanged<DownloadItem> onPause;
   final ValueChanged<DownloadItem> onResume;
   final ValueChanged<DownloadItem> onOpen;
@@ -2152,6 +2202,7 @@ class _DesktopDownloadTable extends StatelessWidget {
   const _DesktopDownloadTable({
     required this.items,
     required this.proMode,
+    this.highlightedUiId,
     required this.onPause,
     required this.onResume,
     required this.onOpen,
@@ -2269,9 +2320,13 @@ class _DesktopDownloadTable extends StatelessWidget {
                       ? DownloadItem.formatBytes(item.totalBytes!)
                       : 'Unknown';
                   final pct = ((item.progress ?? 0) * 100).toStringAsFixed(0);
+                  final isHighlighted = item.uiId == highlightedUiId;
                   return InkWell(
                     onDoubleTap: isDone ? () => onOpen(item) : null,
-                    child: Padding(
+                    child: Container(
+                      color: isHighlighted
+                          ? cs.primaryContainer.withValues(alpha: 0.45)
+                          : null,
                       padding: const EdgeInsets.symmetric(
                           horizontal: 16, vertical: 8),
                       child: Row(

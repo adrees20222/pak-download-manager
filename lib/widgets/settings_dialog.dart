@@ -85,6 +85,8 @@ class _SettingsDialogState extends State<SettingsDialog>
   late bool _minimizeToTray;
   late bool _confirmDelete;
   late bool _useDoh;
+  late bool _pixeldrainMirror;
+  late bool _torrentPublicTrackers;
   late String _duplicateRule;
   late String _proxyMode;
 
@@ -103,6 +105,8 @@ class _SettingsDialogState extends State<SettingsDialog>
     _minimizeToTray = c.minimizeToTray;
     _confirmDelete = c.confirmDelete;
     _useDoh = c.useDoh;
+    _pixeldrainMirror = c.pixeldrainFastMirror;
+    _torrentPublicTrackers = c.torrentPublicTrackersOptIn;
     _duplicateRule = c.duplicateRule;
     _proxyMode = c.proxyMode;
     _limitCtrl = TextEditingController(text: c.globalSpeedLimitKbps.toString());
@@ -156,6 +160,8 @@ class _SettingsDialogState extends State<SettingsDialog>
       captureExts: _captureExtsCtrl.text.trim(),
       excludePatterns: _excludePatternsCtrl.text.trim(),
       capturePopup: _showCapturePopup,
+      pixeldrainMirror: _pixeldrainMirror,
+      torrentPublicTrackers: _torrentPublicTrackers,
     );
     if (Platform.isWindows) {
       await AutostartService.setEnabled(_autostart);
@@ -214,6 +220,25 @@ class _SettingsDialogState extends State<SettingsDialog>
                           value: _minimizeToTray,
                           onChanged: (v) => setState(() => _minimizeToTray = v),
                         ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Pixeldrain Optional Fast Mirror'),
+                        subtitle: const Text(
+                          'OFF = Official Pixeldrain (default). Third-party mirror receives no cookies and is verified via official SHA-256 when available.',
+                        ),
+                        value: _pixeldrainMirror,
+                        onChanged: (v) => setState(() => _pixeldrainMirror = v),
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Torrent Public Tracker Boost (Opt-In)'),
+                        subtitle: const Text(
+                          'Assist public magnets with extra public trackers. Automatically disabled for BEP-27 private torrents.',
+                        ),
+                        value: _torrentPublicTrackers,
+                        onChanged: (v) =>
+                            setState(() => _torrentPublicTrackers = v),
+                      ),
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
                         title: const Text('Auto-detect links from Clipboard'),
