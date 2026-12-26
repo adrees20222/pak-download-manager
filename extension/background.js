@@ -1,6 +1,24 @@
+/**
+ * PakDM Companion — Thin-Bridge MV3 Service Worker (Protocol v3).
+ *
+ * Responsibilities:
+ *  - Communicate with locally installed PakDM Desktop exclusively via
+ *    Native Messaging (`com.pakdm.host` -> `pak-nmhost.exe`).
+ *  - Right-click context menu handoff ("Download with PakDM").
+ *  - Explicit user toolbar handoff ("Send Current Page Link").
+ *  - Optional, opt-in browser download capture (`downloads` optional permission,
+ *    OFF by default) with strict durable-accept-before-cancel contract:
+ *    a browser download is ONLY cancelled if PakDM returns
+ *    `{ ok: true, status: "TASK_ACCEPTED", taskId }`.
+ *
+ * No ad-blocking, no content scripts, no DOM injection, no silent cookie reads.
+ */
+
 const HOST_NAME = "com.pakdm.host";
-const PROTOCOL_VERSION = 2;
-const EXTENSION_CLIENT = "pakdm-extension/1.4.3";
+const PROTOCOL_VERSION = 3;
+const CLIENT_NAME = "pakdm-companion";
+const CLIENT_VERSION = chrome.runtime.getManifest()?.version || "1.6.0";
+const RPC_TIMEOUT_MS = 4500;
 
 const DEFAULT_CAPTURE_EXTS = [
   "zip", "rar", "7z", "tar", "gz", "xz", "bz2",
@@ -8,21 +26,33 @@ const DEFAULT_CAPTURE_EXTS = [
   "mp4", "mkv", "webm", "avi", "mov", "mp3", "flac", "aac", "m4a",
   "pdf", "docx", "xlsx", "pptx", "epub"
 ];
-let CAPTURE_EXTS = new Set(DEFAULT_CAPTURE_EXTS);
-let EXCLUDE_PATTERNS = [
+
+let captureExts = new Set(DEFAULT_CAPTURE_EXTS);
+let excludePatterns = [
   "*gstatic.com/*/sounds/*",
   "*doubleclick.net/*",
   "*google-analytics.com/*"
 ];
+let autoCaptureEnabled = false;
+let downloadsListenerAttached = false;
+
+function generateRequestId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function wildcardToRegex(pat) {
-  const esc = pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  const esc = String(pat)
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*");
   return new RegExp("^" + esc + "$", "i");
 }
 
 function isExcludedUrl(url) {
   if (!url) return false;
-  for (const pat of EXCLUDE_PATTERNS) {
+  for (const pat of excludePatterns) {
     if (!pat) continue;
     try {
       if (wildcardToRegex(pat).test(url)) return true;
@@ -31,431 +61,294 @@ function isExcludedUrl(url) {
   return false;
 }
 
-function syncAppConfig() {
-  fetch("http://127.0.0.1:41788/config")
-    .then((r) => (r.ok ? r.json() : null))
-    .then((cfg) => {
-      if (!cfg) return;
-      if (Array.isArray(cfg.captureExts) && cfg.captureExts.length > 0) {
-        CAPTURE_EXTS = new Set(cfg.captureExts.map((x) => String(x).toLowerCase()));
-      }
-      if (Array.isArray(cfg.excludePatterns)) {
-        EXCLUDE_PATTERNS = cfg.excludePatterns.map((x) => String(x));
-      }
-    })
-    .catch(() => {});
+function isSupportedScheme(url) {
+  if (!url || typeof url !== "string") return false;
+  const lower = url.trim().toLowerCase();
+  return (
+    lower.startsWith("http://") ||
+    lower.startsWith("https://") ||
+    lower.startsWith("magnet:")
+  );
 }
-syncAppConfig();
-setInterval(syncAppConfig, 60000);
 
-let captureEnabled = true;
-let adblockEnabled = true;
-let whitelistedHosts = [];
+function extractExtension(url, filename) {
+  const candidate = (filename || url || "").split("?")[0].split("#")[0];
+  const dot = candidate.lastIndexOf(".");
+  if (dot < 0 || dot === candidate.length - 1) return "";
+  return candidate.slice(dot + 1).toLowerCase();
+}
 
-function syncAdblockRules() {
-  if (!chrome.declarativeNetRequest) return;
-  chrome.declarativeNetRequest.updateEnabledRulesets({
-    enableRulesetIds: adblockEnabled ? ["pakdm_adblock"] : [],
-    disableRulesetIds: adblockEnabled ? [] : ["pakdm_adblock"]
-  }).catch(() => {});
+/**
+ * Sends a Protocol v3 request over Native Messaging (`com.pakdm.host`).
+ * Never throws; always resolves to a structured Protocol v3 response object.
+ */
+function sendNativeRpc(action, payload = {}, timeoutMs = RPC_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const envelope = {
+      protocolVersion: PROTOCOL_VERSION,
+      client: CLIENT_NAME,
+      clientVersion: CLIENT_VERSION,
+      requestId: generateRequestId(),
+      action,
+      payload
+    };
 
-  chrome.declarativeNetRequest.getDynamicRules((existing) => {
-    const removeRuleIds = (existing || []).map((r) => r.id);
-    const addRules = (whitelistedHosts || []).slice(0, 50).map((host, i) => ({
-      id: 9000 + i,
-      priority: 100,
-      action: { type: "allowAllRequests" },
-      condition: {
-        requestDomains: [host],
-        resourceTypes: ["main_frame", "sub_frame"]
-      }
-    }));
-    chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules }).catch(() => {});
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        ok: false,
+        protocolVersion: PROTOCOL_VERSION,
+        status: "ERROR",
+        errorCode: "APP_NOT_READY",
+        message: "Timed out waiting for PakDM native host."
+      });
+    }, timeoutMs);
+
+    try {
+      chrome.runtime.sendNativeMessage(HOST_NAME, envelope, (resp) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+
+        const lastErr = chrome.runtime.lastError;
+        if (lastErr) {
+          const msg = String(lastErr.message || "Native host unavailable");
+          const lower = msg.toLowerCase();
+          if (lower.includes("forbidden") || lower.includes("access")) {
+            resolve({
+              ok: false,
+              protocolVersion: PROTOCOL_VERSION,
+              status: "HOST_FORBIDDEN",
+              errorCode: "HOST_FORBIDDEN",
+              extensionId: chrome.runtime.id || "",
+              message: "Extension ID is not paired in PakDM native host manifest yet."
+            });
+            return;
+          }
+          resolve({
+            ok: false,
+            protocolVersion: PROTOCOL_VERSION,
+            status: "APP_NOT_INSTALLED",
+            errorCode: "APP_NOT_INSTALLED",
+            message: msg
+          });
+          return;
+        }
+
+        if (!resp || typeof resp !== "object") {
+          resolve({
+            ok: false,
+            protocolVersion: PROTOCOL_VERSION,
+            status: "ERROR",
+            errorCode: "INVALID_REQUEST",
+            message: "Empty response from PakDM native host."
+          });
+          return;
+        }
+        resolve(resp);
+      });
+    } catch (err) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok: false,
+        protocolVersion: PROTOCOL_VERSION,
+        status: "APP_NOT_INSTALLED",
+        errorCode: "APP_NOT_INSTALLED",
+        message: String(err?.message || err || "Native messaging failed.")
+      });
+    }
   });
 }
 
-chrome.storage.local.get(
-  { captureEnabled: true, adblockEnabled: true, whitelistedHosts: [] },
-  (res) => {
-    captureEnabled = res.captureEnabled;
-    adblockEnabled = res.adblockEnabled;
-    whitelistedHosts = Array.isArray(res.whitelistedHosts) ? res.whitelistedHosts : [];
-    syncAdblockRules();
+async function syncDesktopConfig() {
+  const resp = await sendNativeRpc("getConfig", {});
+  if (resp?.ok && resp.config) {
+    if (Array.isArray(resp.config.captureExts) && resp.config.captureExts.length > 0) {
+      captureExts = new Set(
+        resp.config.captureExts.map((x) => String(x).toLowerCase())
+      );
+    }
+    if (Array.isArray(resp.config.excludePatterns)) {
+      excludePatterns = resp.config.excludePatterns.map((x) => String(x));
+    }
   }
-);
-
-chrome.storage.onChanged.addListener((changes) => {
-  if (changes.captureEnabled) {
-    captureEnabled = changes.captureEnabled.newValue;
-  }
-  if (changes.adblockEnabled) {
-    adblockEnabled = changes.adblockEnabled.newValue;
-    syncAdblockRules();
-  }
-  if (changes.whitelistedHosts) {
-    whitelistedHosts = Array.isArray(changes.whitelistedHosts.newValue)
-      ? changes.whitelistedHosts.newValue
-      : [];
-    syncAdblockRules();
-  }
-});
-
-// --- IDM/Nexonic-style Live Stream Sniffer (webRequest) ---
-const tabMedia = new Map(); // tabId -> Map<url, { url, kind, ext, size, referer, ua }>
-const reqHeadersByReqId = new Map(); // requestId -> { referer, ua }
-
-function classifyMediaResponse(url, headers) {
-  const lower = url.toLowerCase();
-  let ct = "";
-  let cd = "";
-  let len = 0;
-  for (const h of headers || []) {
-    const n = (h.name || "").toLowerCase();
-    if (n === "content-type") ct = (h.value || "").toLowerCase();
-    if (n === "content-disposition") cd = (h.value || "").toLowerCase();
-    if (n === "content-length") len = parseInt(h.value || "0", 10) || 0;
-  }
-
-  const isTorrent =
-    ct.includes("bittorrent") || /\.torrent(\?|$)/i.test(lower);
-  const isHls =
-    ct.includes("mpegurl") ||
-    /\.m3u8(\?|$)/i.test(lower);
-  const isDash =
-    ct.includes("dash+xml") ||
-    /\.mpd(\?|$)/i.test(lower);
-  const isVideoMime =
-    ct.startsWith("video/") ||
-    ct.startsWith("audio/");
-  const isMediaExt =
-    /\.(mp4|webm|m4a|mp3|ts|m4s)(\?|$)/i.test(lower) ||
-    lower.includes("videoplayback");
-  const isAttachment = cd.includes("attachment") && len >= 1024 * 1024;
-
-  if (!isTorrent && !isHls && !isDash && !isVideoMime && !isMediaExt && !isAttachment) {
-    return null;
-  }
-  if (!isTorrent && !isHls && !isDash && !isAttachment && len > 0 && len < 65536) {
-    return null; // skip tiny ad/beacon probes
-  }
-
-  let ext = "mp4";
-  if (isTorrent) ext = "torrent";
-  else if (isHls) ext = "m3u8";
-  else if (isDash) ext = "mpd";
-  else if (isAttachment) ext = "file";
-  else if (ct.includes("webm") || lower.includes(".webm")) ext = "webm";
-  else if (ct.includes("audio/mp4") || lower.includes(".m4a")) ext = "m4a";
-  else if (ct.includes("audio/mpeg") || lower.includes(".mp3")) ext = "mp3";
-
-  const kindLabel = isTorrent
-    ? "Torrent (.torrent)"
-    : isHls
-      ? "HLS Stream (.m3u8)"
-      : isDash
-        ? "DASH Stream (.mpd)"
-        : isAttachment
-          ? "Downloadable File"
-          : ct.startsWith("audio/")
-            ? `Audio (${ext.toUpperCase()})`
-            : `Video (${ext.toUpperCase()})`;
-
-  return { ext, kindLabel, size: len };
 }
 
-chrome.webRequest.onBeforeSendHeaders.addListener(
-  (details) => {
-    if (details.tabId < 0) return;
-    let referer = "";
-    let ua = navigator.userAgent;
-    for (const h of details.requestHeaders || []) {
-      const n = (h.name || "").toLowerCase();
-      if (n === "referer") referer = h.value || "";
-      if (n === "user-agent") ua = h.value || ua;
-    }
-    reqHeadersByReqId.set(details.requestId, { referer, ua });
-    if (reqHeadersByReqId.size > 400) {
-      const firstKey = reqHeadersByReqId.keys().next().value;
-      reqHeadersByReqId.delete(firstKey);
-    }
-  },
-  { urls: ["<all_urls>"], types: ["xmlhttprequest", "media", "other"] },
-  ["requestHeaders"]
-);
-
-chrome.webRequest.onHeadersReceived.addListener(
-  (details) => {
-    if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 400) {
-      return;
-    }
-    const info = classifyMediaResponse(details.url, details.responseHeaders);
-    if (!info) return;
-
-    const reqMeta = reqHeadersByReqId.get(details.requestId) || {};
-    reqHeadersByReqId.delete(details.requestId);
-
-    let map = tabMedia.get(details.tabId);
-    if (!map) {
-      map = new Map();
-      tabMedia.set(details.tabId, map);
-    }
-    map.set(details.url, {
-      url: details.url,
-      ext: info.ext,
-      kindLabel: info.kindLabel,
-      size: info.size,
-      referer: reqMeta.referer || "",
-      ua: reqMeta.ua || navigator.userAgent
-    });
-    if (map.size > 25) {
-      const oldest = map.keys().next().value;
-      map.delete(oldest);
-    }
-  },
-  { urls: ["<all_urls>"], types: ["xmlhttprequest", "media", "other"] },
-  ["responseHeaders"]
-);
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  tabMedia.delete(tabId);
-});
-
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.url) {
-    tabMedia.delete(tabId);
+async function handleDownloadCreated(item) {
+  if (!autoCaptureEnabled || !chrome.downloads) return;
+  const targetUrl = item?.finalUrl || item?.url || "";
+  if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+    return; // Never intercept blob:, data:, or file: downloads
   }
-});
+  if (isExcludedUrl(targetUrl)) return;
 
-async function getCookieHeader(targetUrl) {
-  if (!targetUrl || !targetUrl.startsWith("http")) return "";
+  const ext = extractExtension(targetUrl, item.filename);
+  const largeFile = typeof item.fileSize === "number" && item.fileSize >= 5 * 1024 * 1024;
+  if (!captureExts.has(ext) && !largeFile) {
+    return;
+  }
+
+  const cleanName = item.filename
+    ? item.filename.split(/[/\\]/).pop() || ""
+    : "";
+
+  const resp = await sendNativeRpc("enqueueDownload", {
+    url: targetUrl,
+    filename: cleanName || null,
+    referer: item.referrer || "",
+    userAgent: navigator.userAgent || "",
+    cookies: null,
+    source: "auto_capture"
+  });
+
+  // Strict durable-accept-before-cancel contract:
+  // ONLY cancel browser download if PakDM durably accepted and returned a taskId.
+  if (resp && resp.ok === true && resp.status === "TASK_ACCEPTED" && resp.taskId) {
+    try {
+      await chrome.downloads.cancel(item.id);
+      await chrome.downloads.erase({ id: item.id });
+    } catch (_) {}
+  }
+}
+
+async function refreshAutoCaptureBinding() {
+  const stored = await chrome.storage.local.get({ autoCaptureEnabled: false });
+  const wanted = Boolean(stored.autoCaptureEnabled);
+
+  let hasPerm = false;
   try {
-    const cookies = await chrome.cookies.getAll({ url: targetUrl });
-    if (!cookies || cookies.length === 0) return "";
-    return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+    hasPerm = await chrome.permissions.contains({ permissions: ["downloads"] });
   } catch (_) {
-    return "";
+    hasPerm = false;
+  }
+
+  autoCaptureEnabled = wanted && hasPerm;
+
+  if (autoCaptureEnabled && chrome.downloads?.onCreated && !downloadsListenerAttached) {
+    chrome.downloads.onCreated.addListener(handleDownloadCreated);
+    downloadsListenerAttached = true;
+  } else if (!autoCaptureEnabled && chrome.downloads?.onCreated && downloadsListenerAttached) {
+    chrome.downloads.onCreated.removeListener(handleDownloadCreated);
+    downloadsListenerAttached = false;
   }
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({
-    id: "pak-download-link",
-    title: "Download with PakDM",
-    contexts: ["link", "video", "audio"]
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: "pak-download-link",
+      title: "Download with PakDM",
+      contexts: ["link", "video", "audio"]
+    });
+    chrome.contextMenus.create({
+      id: "pak-send-page",
+      title: "Send page link to PakDM",
+      contexts: ["page"]
+    });
   });
-  chrome.contextMenus.create({
-    id: "pak-download-page-video",
-    title: "Download page media with PakDM",
-    contexts: ["page"]
-  });
+  refreshAutoCaptureBinding();
 });
+
+chrome.runtime.onStartup.addListener(() => {
+  refreshAutoCaptureBinding();
+});
+
+chrome.storage.onChanged.addListener((changes) => {
+  if (changes.autoCaptureEnabled) {
+    refreshAutoCaptureBinding();
+  }
+});
+
+if (chrome.permissions?.onAdded) {
+  chrome.permissions.onAdded.addListener(() => refreshAutoCaptureBinding());
+}
+if (chrome.permissions?.onRemoved) {
+  chrome.permissions.onRemoved.addListener(() => refreshAutoCaptureBinding());
+}
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  const url = info.linkUrl || info.srcUrl || info.pageUrl;
-  if (!url) return;
-  if (info.menuItemId === "pak-download-page-video" && tab?.id) {
-    try {
-      const results = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        func: () => {
-          const magnet = document.querySelector('a[href^="magnet:"]');
-          if (magnet && magnet.href) return { kind: "torrent", url: magnet.href };
-          const v = document.querySelector("video[src]");
-          if (v && v.src && v.src.startsWith("http")) {
-            return { kind: "download", url: v.src };
-          }
-          return null;
-        }
-      });
-      const hit = results?.[0]?.result;
-      if (hit && hit.url) {
-        sendToPak({
-          kind: hit.kind,
-          url: hit.url,
-          referer: tab?.url || "",
-          ua: navigator.userAgent
-        });
-        return;
-      }
-    } catch (_) {}
-    sendToPak({
-      kind: "media",
-      url,
-      referer: tab?.url || "",
-      ua: navigator.userAgent
-    });
-    return;
-  }
-
-  sendToPak({
-    kind: "download",
+  const url = info.linkUrl || info.srcUrl || info.pageUrl || "";
+  if (!isSupportedScheme(url)) return;
+  await sendNativeRpc("enqueueDownload", {
     url,
+    filename: null,
     referer: tab?.url || "",
-    ua: navigator.userAgent
+    userAgent: navigator.userAgent || "",
+    cookies: null,
+    source: "context_menu"
   });
 });
 
-chrome.downloads.onCreated.addListener((item) => {
-  if (!captureEnabled) return;
-  const targetUrl = item.finalUrl || item.url;
-  if (!targetUrl || !targetUrl.startsWith("http")) return;
-  if (isExcludedUrl(targetUrl)) return;
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || typeof msg !== "object") {
+    sendResponse({ ok: false, errorCode: "INVALID_REQUEST" });
+    return false;
+  }
 
-  const cleanPath = targetUrl.split("?")[0].split("#")[0];
-  const ext = cleanPath.includes(".")
-    ? cleanPath.split(".").pop().toLowerCase()
-    : "";
-  const isLarge = item.fileSize && item.fileSize >= 1024 * 1024;
-  if (!CAPTURE_EXTS.has(ext) && !isLarge) return;
-
-  sendToPak(
-    {
-      kind: "download",
-      url: targetUrl,
-      filename: item.filename || null,
-      referer: item.referrer || "",
-      ua: navigator.userAgent
-    },
-    (ok) => {
-      if (ok) {
-        chrome.downloads.cancel(item.id);
-        chrome.downloads.erase({ id: item.id });
+  if (msg.action === "getStatus") {
+    (async () => {
+      await refreshAutoCaptureBinding();
+      const resp = await sendNativeRpc("status", {});
+      if (resp?.ok && resp.status === "APP_RUNNING") {
+        syncDesktopConfig().catch(() => {});
       }
-    }
-  );
-});
-
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg?.action === "getAdblockState") {
-    const host = (msg.host || "").toLowerCase();
-    sendResponse({
-      adblockEnabled,
-      siteWhitelisted: Boolean(host && whitelistedHosts.includes(host))
-    });
-    return true;
-  }
-  if (msg?.action === "toggleAdblockGlobal") {
-    const next = Boolean(msg.enabled);
-    chrome.storage.local.set({ adblockEnabled: next }, () => {
-      sendResponse({ ok: true, adblockEnabled: next });
-    });
-    return true;
-  }
-  if (msg?.action === "toggleAdblockSite" && msg.host) {
-    const host = String(msg.host).toLowerCase();
-    const exists = whitelistedHosts.includes(host);
-    const nextList = exists
-      ? whitelistedHosts.filter((h) => h !== host)
-      : [...whitelistedHosts, host];
-    chrome.storage.local.set({ whitelistedHosts: nextList }, () => {
-      sendResponse({ ok: true, siteWhitelisted: !exists });
-    });
-    return true;
-  }
-  if (msg?.action === "suppressClipboard") {
-    sendToPak({ kind: "suppress_clipboard", url: msg.url || "" });
-    sendResponse({ ok: true });
-    return true;
-  }
-  if (msg?.action === "getSniffedMedia" && typeof msg.tabId === "number") {
-    const map = tabMedia.get(msg.tabId);
-    const items = map ? Array.from(map.values()).reverse() : [];
-    sendResponse({ items });
-    return true;
-  }
-  if (msg?.action === "downloadSniffed" && msg.item) {
-    const it = msg.item;
-    const refUrl = it.referer || msg.tabUrl || "";
-    const isYtStream =
-      (it.url || "").includes("googlevideo.com") &&
-      (refUrl.includes("youtube.com/watch") ||
-        refUrl.includes("youtube.com/shorts/") ||
-        refUrl.includes("youtu.be/"));
-    if (isYtStream) {
-      sendToPak(
-        {
-          kind: "media",
-          url: refUrl,
-          referer: refUrl,
-          ua: it.ua || navigator.userAgent
-        },
-        (ok) => sendResponse({ ok })
-      );
-      return true;
-    }
-    sendToPak(
-      {
-        kind: "download",
-        url: it.url,
-        referer: refUrl,
-        ua: it.ua || navigator.userAgent
-      },
-      (ok) => sendResponse({ ok })
-    );
-    return true;
-  }
-  if (
-    (msg?.action === "downloadMedia" ||
-      msg?.action === "downloadDirect" ||
-      msg?.action === "downloadTorrent") &&
-    msg.url
-  ) {
-    const kind =
-      msg.action === "downloadMedia"
-        ? "media"
-        : msg.action === "downloadTorrent"
-          ? "torrent"
-          : "download";
-    sendToPak(
-      {
-        kind,
-        url: msg.url,
-        referer: sender.tab?.url || msg.url,
-        ua: navigator.userAgent
-      },
-      (ok) => sendResponse({ ok })
-    );
-    return true;
-  }
-});
-
-async function sendToPak(payload, cb) {
-  const envelope = {
-    protocolVersion: PROTOCOL_VERSION,
-    client: EXTENSION_CLIENT,
-    ...payload
-  };
-  if (envelope.kind !== "suppress_clipboard" && !envelope.cookies) {
-    let ck = await getCookieHeader(envelope.url);
-    if (!ck && envelope.referer) {
-      ck = await getCookieHeader(envelope.referer);
-    }
-    if (ck) envelope.cookies = ck;
-  }
-
-  fetch("http://127.0.0.1:41788/capture", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(envelope)
-  })
-    .then((res) => {
-      if (res.ok) {
-        chrome.action.setBadgeText({ text: "" });
-        if (cb) cb(true);
-        return;
-      }
-      throw new Error("HTTP " + res.status);
-    })
-    .catch(() => {
-      chrome.runtime.sendNativeMessage(HOST_NAME, envelope, (resp) => {
-        if (chrome.runtime.lastError || !resp?.ok) {
-          chrome.action.setBadgeText({ text: "!" });
-          chrome.action.setBadgeBackgroundColor({ color: "#b91c1c" });
-          if (cb) cb(false);
-          return;
-        }
-        chrome.action.setBadgeText({ text: "" });
-        if (cb) cb(true);
+      sendResponse({
+        ...resp,
+        autoCaptureEnabled,
+        extensionId: chrome.runtime.id || ""
       });
-    });
-}
+    })();
+    return true;
+  }
+
+  if (msg.action === "startApp") {
+    sendNativeRpc("startApp", {}, 8000).then((resp) => sendResponse(resp));
+    return true;
+  }
+
+  if (msg.action === "openMain") {
+    sendNativeRpc("openMain", {}).then((resp) => sendResponse(resp));
+    return true;
+  }
+
+  if (msg.action === "sendPageUrl") {
+    const url = String(msg.url || "").trim();
+    if (!isSupportedScheme(url)) {
+      sendResponse({
+        ok: false,
+        status: "ERROR",
+        errorCode: "UNSUPPORTED_URL",
+        message: "Only http://, https://, and magnet: URLs are supported."
+      });
+      return false;
+    }
+    sendNativeRpc("enqueueDownload", {
+      url,
+      filename: null,
+      referer: url,
+      userAgent: navigator.userAgent || "",
+      cookies: null,
+      source: "toolbar"
+    }).then((resp) => sendResponse(resp));
+    return true;
+  }
+
+  if (msg.action === "setAutoCapture") {
+    const enabled = Boolean(msg.enabled);
+    (async () => {
+      await chrome.storage.local.set({ autoCaptureEnabled: enabled });
+      await refreshAutoCaptureBinding();
+      sendResponse({ ok: true, autoCaptureEnabled });
+    })();
+    return true;
+  }
+
+  sendResponse({ ok: false, errorCode: "INVALID_REQUEST" });
+  return false;
+});
+
+refreshAutoCaptureBinding();

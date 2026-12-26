@@ -1,27 +1,100 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8" />
+  <title>PakDM Companion</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; width: 320px; padding: 14px; margin: 0; background: #101815; color: #eef4f1; }
-    .hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      width: 310px;
+      padding: 14px;
+      margin: 0;
+      background: #101815;
+      color: #eef4f1;
+    }
+    .hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
     .brand { display: flex; align-items: center; gap: 8px; }
     .brand img { width: 22px; height: 22px; border-radius: 5px; }
-    h3 { margin: 0; font-size: 14px; }
-    .badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: #1e3a2f; color: #6ee7b7; }
-    .badge.off { background: #3f1d1d; color: #fca5a5; }
-    label { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 10px; cursor: pointer; }
-    button { width: 100%; padding: 9px; margin-bottom: 8px; border: none; border-radius: 8px; background: #0e7c5b; color: #fff; font-weight: 600; cursor: pointer; font-size: 12.5px; }
-    button:hover { background: #0b6349; }
+    h3 { margin: 0; font-size: 14px; font-weight: 700; }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 99px;
+      background: #1e3a2f;
+      color: #6ee7b7;
+    }
+    .badge.warn { background: #3b2f13; color: #fcd34d; }
+    .badge.err { background: #3f1d1d; color: #fca5a5; }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .card {
+      background: #16211d;
+      border: 1px solid #22342d;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+      font-size: 12.5px;
+      color: #cbd9d2;
+      line-height: 1.45;
+    }
+    button, a.btn {
+      display: block;
+      width: 100%;
+      text-align: center;
+      text-decoration: none;
+      padding: 9px 10px;
+      margin-bottom: 8px;
+      border: none;
+      border-radius: 8px;
+      background: #0e7c5b;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 12.5px;
+    }
+    button:hover, a.btn:hover { background: #0b6349; }
+    button:disabled { opacity: 0.6; cursor: default; }
     button.sec { background: #1e2925; color: #d1fae5; }
     button.sec:hover { background: #273731; }
-    #links { max-height: 170px; overflow-y: auto; margin-top: 6px; border-top: 1px solid #1f2e28; padding-top: 8px; }
-    .link-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 0; font-size: 11.5px; border-bottom: 1px solid #17231e; }
-    .link-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; color: #cbd5e1; }
-    .dl-btn { width: auto; padding: 4px 8px; margin: 0; font-size: 11px; border-radius: 5px; }
-    .box { margin-top: 8px; padding: 9px 10px; border-radius: 8px; background: #16211d; border: 1px solid #22342d; }
-    .box-title { font-size: 11.5px; font-weight: 700; color: #6ee7b7; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.4px; }
-    .radio-row { display: flex; align-items: center; gap: 7px; font-size: 12px; margin-bottom: 5px; cursor: pointer; }
+    label.toggle-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 12.5px;
+      cursor: pointer;
+      margin: 4px 0 8px;
+      color: #d9e6e0;
+    }
+    .hint {
+      font-size: 11.5px;
+      color: #94aba0;
+      margin: 0 0 8px;
+    }
+    .code-box {
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      background: #0b110f;
+      border: 1px solid #253b33;
+      border-radius: 6px;
+      padding: 6px 8px;
+      word-break: break-all;
+      color: #a7f3d0;
+      margin: 6px 0 8px;
+    }
+    #feedback {
+      font-size: 11.5px;
+      min-height: 16px;
+      color: #6ee7b7;
+      margin-top: 2px;
+    }
+    #feedback.error { color: #fca5a5; }
   </style>
 </head>
 <body>
@@ -30,39 +103,47 @@
       <img src="icon48.png" alt="PakDM" />
       <h3>PakDM Companion</h3>
     </div>
-    <span id="status" class="badge">Checking...</span>
+    <span id="statusBadge" class="badge">Checking...</span>
   </div>
-  <label>
-    <input type="checkbox" id="toggle" checked />
-    Intercept browser downloads
-  </label>
-  <label>
-    <input type="checkbox" id="adblockToggle" checked />
-    MV3 Ad-Blocker &amp; Popup Shield
-  </label>
-  <button id="siteWhitelistBtn" class="sec" style="display:none;">Allow Ads on this site</button>
-  <button id="grab">Download Page Video / Audio (Choose Quality)</button>
-  <button id="scan" class="sec">Scan Page for Downloadable Files</button>
-  <div class="box">
-    <div class="box-title">YouTube Button Controls</div>
-    <label class="radio-row">
-      <input type="radio" name="ytMode" value="player" />
-      Place inside video player controls
-    </label>
-    <label class="radio-row">
-      <input type="radio" name="ytMode" value="bar" />
-      Place in control bar below player
-    </label>
-    <label class="radio-row">
-      <input type="radio" name="ytMode" value="floating" />
-      Floating draggable button
-    </label>
-    <label class="radio-row" style="margin-top:6px;margin-bottom:0;color:#cbd5e1;">
-      <input type="checkbox" id="ytKeepVisible" checked />
-      Keep visible in player without hovering
-    </label>
+
+  <!-- State 1: Connected -->
+  <div id="stateConnected" class="panel">
+    <button id="sendPageBtn">Send Current Page Link to PakDM</button>
+    <button id="openAppBtn" class="sec">Open PakDM Desktop</button>
+    <div class="card">
+      <label class="toggle-row">
+        <input type="checkbox" id="autoCaptureToggle" />
+        <span>Automatically capture supported browser downloads</span>
+      </label>
+      <p class="hint" style="margin-bottom:0;">
+        Optional (OFF by default). Browser downloads are never cancelled unless PakDM durably accepts the task.
+      </p>
+    </div>
   </div>
-  <div id="links"></div>
+
+  <!-- State 2: Desktop Installed, Currently Closed -->
+  <div id="stateClosed" class="panel">
+    <div class="card">
+      PakDM Desktop is installed on this PC, but not running right now. Normal browser downloads remain completely unaffected.
+    </div>
+    <button id="startAppBtn">Start PakDM Desktop</button>
+  </div>
+
+  <!-- State 3: Desktop Not Installed / Pairing Needed -->
+  <div id="stateMissing" class="panel">
+    <div id="missingMsg" class="card">
+      PakDM Desktop companion host was not detected. Install Pak Download Manager to connect this browser bridge.
+    </div>
+    <div id="pairBox" style="display:none;">
+      <div class="code-box" id="extIdText"></div>
+      <button id="copyExtIdBtn" class="sec">Copy Extension ID for PakDM Setup</button>
+    </div>
+    <a class="btn" id="getDesktopLink" href="https://github.com/adrees20222/pak-download-manager/releases/latest" target="_blank" rel="noopener noreferrer">
+      Get PakDM Desktop
+    </a>
+  </div>
+
+  <div id="feedback"></div>
   <script src="popup.js"></script>
 </body>
 </html>

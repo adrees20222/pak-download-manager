@@ -94,11 +94,35 @@ const BUILTIN_RULES: &str = r#"
 ||livejasmin.com^$third-party
 ||camsoda.com^$third-party
 ||love-birdss^
+! --- Observed Popunder / Click-Hijack / Fingerprinting Domains ---
+||my.rtmark.net^
+||llvpn.com^
+||luugy.com^
+||ads.mixrootmod.com^
+||gm.irruptbutment.com^
+||abscloud.org^
+||static.nresystems.com^
+||directyp.org^
+||vinnyvower.cfd^
+||potencetoph.cfd^
+||ixoraarsheen.rest^
+||popunderjs.com^
+||clickadu.com^
+||adcash.com^
+||adtng.com^
+||rezync.com^
+||histats.com^
+||whos.amung.us^
+||acint.net^
+||pushwhy.com^
+||al5sm.com^
 ! --- Common Ad URL Patterns ---
 /ads/banner
 /adserver/
 /pagead/
 /doubleclick/
+/tag.min.js$script,third-party
+js_build=iclick
 ||youtube.com/pagead/
 ||youtube.com/api/stats/ads
 ||youtube.com/ptracking
@@ -192,6 +216,30 @@ pub fn reload_with_extra_rules(extra_rules_text: &str) -> usize {
     extra_count
 }
 
+/// Serializes the active filter engine into a compact binary snapshot (`.dat`).
+pub fn serialize_engine() -> Vec<u8> {
+    let Ok(guard) = engine_lock().read() else {
+        return Vec::new();
+    };
+    guard.serialize()
+}
+
+/// Restores a previously serialized `.dat` snapshot, returning `Err` and leaving
+/// the existing engine untouched if the snapshot is corrupt or incompatible.
+pub fn load_serialized_engine(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("empty adblock snapshot".to_string());
+    }
+    let mut candidate = Engine::default();
+    candidate
+        .deserialize(bytes)
+        .map_err(|e| format!("corrupt adblock snapshot: {e:?}"))?;
+    if let Ok(mut guard) = engine_lock().write() {
+        *guard = candidate;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +256,31 @@ mod tests {
             "https://example.com/",
             "script"
         ));
+        assert!(should_block(
+            "https://llvpn.com/tag.min.js",
+            "https://vegamoviez.im/page/2/",
+            "script"
+        ));
+        assert!(should_block(
+            "https://my.rtmark.net/gid.js",
+            "https://vegamoviez.im/page/2/",
+            "script"
+        ));
+        assert!(should_block(
+            "https://luugy.com/5/1234/?js_build=iclick-v1.2046.0",
+            "https://nexdrive.beer/",
+            "script"
+        ));
+        assert!(should_block(
+            "https://ads.mixrootmod.com/js/vgm.js",
+            "https://vegamoviez.im/",
+            "script"
+        ));
+        assert!(should_block(
+            "https://oxanic.ixoraarsheen.rest/pop",
+            "https://two.vegadrive.me/",
+            "script"
+        ));
         assert!(!should_block(
             "https://example.com/assets/app.js",
             "https://example.com/",
@@ -216,5 +289,19 @@ mod tests {
         let css = cosmetic_css("https://example.com/article");
         assert!(css.contains(".adsbygoogle"));
         assert!(css.contains("display: none !important"));
+    }
+
+    #[test]
+    fn serialize_and_reload_rejects_corrupt_snapshot() {
+        let dat = serialize_engine();
+        assert!(!dat.is_empty());
+        assert!(load_serialized_engine(&dat).is_ok());
+        assert!(load_serialized_engine(b"corrupt-bytes").is_err());
+        // Engine remains functional after rejected corrupt snapshot
+        assert!(should_block(
+            "https://my.rtmark.net/gid.js",
+            "https://example.com/",
+            "script"
+        ));
     }
 }

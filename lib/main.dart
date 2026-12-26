@@ -12,6 +12,7 @@ import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/ipc_server.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/services/native_host_service.dart';
 import 'package:pak_download_manager/services/update_service.dart';
 import 'package:pak_download_manager/services/vault_service.dart';
 import 'package:pak_download_manager/services/web_remote_service.dart';
@@ -21,7 +22,6 @@ import 'package:pak_download_manager/widgets/add_download_dialog.dart';
 import 'package:pak_download_manager/widgets/app_sidebar.dart';
 import 'package:pak_download_manager/widgets/batch_grabber_dialog.dart';
 import 'package:pak_download_manager/widgets/browser_tab_view.dart';
-import 'package:pak_download_manager/widgets/converter_dialog.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/handoff_dialog.dart';
 import 'package:pak_download_manager/widgets/import_export_dialog.dart';
@@ -132,7 +132,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _mobileTabIndex = 0; // 0 = Home, 1 = Browser, 2 = Settings
   bool _showMobileDownloads = false;
   bool _shareOverlayMode = false;
-  String _appVersion = '1.4.3';
+  String _appVersion = '1.6.0';
   String? _browserUrl;
   final TextEditingController _homeQuickUrlCtrl = TextEditingController();
   final FocusNode _desktopSearchFocus = FocusNode();
@@ -158,6 +158,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }).catchError((_) {});
     _ipc = LocalIpcServer(
       onCapture: _handleBrowserCapture,
+      onRpc: _handleProtocolV3Rpc,
       onExtensionPing: () {
         if (!_extensionConnected.value) {
           _extensionConnected.value = true;
@@ -190,6 +191,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       onWindowAction: _handleRemoteWindowAction,
     );
     _ipc.start();
+    if (Platform.isWindows && !Platform.environment.containsKey('FLUTTER_TEST')) {
+      unawaited(NativeHostService.syncManifestsAndRegistry());
+    }
     _handoff = WifiHandoffService(
       onIncomingLink: (url, kind) => _handleBrowserCapture({
         'url': url,
@@ -254,6 +258,124 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ],
       ),
     );
+  }
+
+  Future<Map<String, dynamic>> _handleProtocolV3Rpc(
+    Map<String, dynamic> rpc,
+  ) async {
+    final action = (rpc['action'] ?? '').toString();
+    final payload = rpc['payload'] is Map
+        ? Map<String, dynamic>.from(rpc['payload'] as Map)
+        : <String, dynamic>{};
+
+    Map<String, dynamic> okResp(
+      String status, {
+      String? taskId,
+      String? message,
+      Map<String, dynamic>? config,
+    }) =>
+        {
+          'ok': true,
+          'protocolVersion': LocalIpcServer.protocolVersion,
+          'appVersion': _appVersion,
+          'status': status,
+          'taskId': ?taskId,
+          'message': ?message,
+          'config': ?config,
+        };
+
+    Map<String, dynamic> errResp(String code, String message) => {
+          'ok': false,
+          'protocolVersion': LocalIpcServer.protocolVersion,
+          'appVersion': _appVersion,
+          'status': 'ERROR',
+          'errorCode': code,
+          'message': message,
+        };
+
+    switch (action) {
+      case 'status':
+        return okResp('APP_RUNNING', message: 'Connected to PakDM v$_appVersion');
+
+      case 'getConfig':
+        return okResp(
+          'OK',
+          config: {
+            'captureExts': _controller.browserCaptureExts
+                .split(RegExp(r'[\s,;]+'))
+                .map((e) => e.trim().replaceFirst('.', '').toLowerCase())
+                .where((e) => e.isNotEmpty)
+                .toList(),
+            'excludePatterns': _controller.browserExcludePatterns
+                .split(RegExp(r'[\r\n,;]+'))
+                .map((e) => e.trim())
+                .where((e) => e.isNotEmpty)
+                .toList(),
+          },
+        );
+
+      case 'openMain':
+        if (Platform.isWindows) {
+          _windowChannel.invokeMethod('showFullWindow').catchError((_) {});
+        }
+        return okResp('APP_RUNNING', message: 'PakDM window focused');
+
+      case 'enqueueDownload':
+        final url = (payload['url'] ?? '').toString().trim();
+        final lower = url.toLowerCase();
+        if (!(lower.startsWith('http://') ||
+            lower.startsWith('https://') ||
+            lower.startsWith('magnet:'))) {
+          return errResp(
+            'UNSUPPORTED_URL',
+            'Only http://, https://, and magnet: URLs are supported.',
+          );
+        }
+        final source = (payload['source'] ?? 'toolbar').toString();
+        final filename = (payload['filename'] ?? '').toString().trim();
+        final referer = (payload['referer'] ?? '').toString().trim();
+        final ua = (payload['userAgent'] ?? '').toString().trim();
+
+        // For browser auto-capture, durably enqueue into PakDM's task store
+        // synchronously BEFORE replying TASK_ACCEPTED so the browser never
+        // cancels a download unless it is safely recorded in PakDM.
+        if (source == 'auto_capture') {
+          final uiId = _controller.addDownload(
+            url: url,
+            filename: filename.isNotEmpty ? filename : null,
+            referer: referer.isNotEmpty ? referer : null,
+            userAgent: ua.isNotEmpty ? ua : null,
+          );
+          if (uiId <= 0) {
+            return errResp(
+              'INVALID_REQUEST',
+              'PakDM did not enqueue this download.',
+            );
+          }
+          return okResp(
+            'TASK_ACCEPTED',
+            taskId: '$uiId',
+            message: 'Added to PakDM download queue',
+          );
+        }
+
+        // For explicit user-triggered actions (right-click or toolbar button),
+        // open the native PakDM capture window so the user can review options.
+        unawaited(_handleBrowserCapture({
+          'url': url,
+          if (filename.isNotEmpty) 'filename': filename,
+          if (referer.isNotEmpty) 'referer': referer,
+          if (ua.isNotEmpty) 'ua': ua,
+        }));
+        return okResp(
+          'TASK_ACCEPTED',
+          taskId: 'capture_${DateTime.now().millisecondsSinceEpoch}',
+          message: 'Opened in PakDM Desktop',
+        );
+
+      default:
+        return errResp('INVALID_REQUEST', 'Unknown action: $action');
+    }
   }
 
   void _handleRemoteWindowAction(Map<String, dynamic> payload) {
@@ -389,6 +511,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _shareChannel.setMethodCallHandler((call) async {
       if (call.method == 'onSharedText' && call.arguments is String) {
         _handleSharedUrl(call.arguments as String);
+      } else if (call.method == 'pauseAllDownloads') {
+        _controller.stopAll();
       }
     });
     try {
@@ -770,7 +894,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           );
         }
 
-        final isWide = MediaQuery.of(context).size.width >= 760;
+        final screenWidth = MediaQuery.of(context).size.width;
+        final isWide = screenWidth >= 760;
+        final showFullTitle = screenWidth >= 1120;
+        final showNavLabels = screenWidth >= 960;
+        final showInlineTools = screenWidth >= 1200;
         if (_shareOverlayMode && !isWide) {
           return const Scaffold(
             backgroundColor: Colors.black87,
@@ -838,13 +966,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         Navigator.of(context).pop();
                         MediaDownloadDialog.show(context, controller: _controller);
                       },
-                      onOpenConverter: () {
-                        Navigator.of(context).pop();
-                        ConverterDialog.show(
-                          context,
-                          defaultSaveDir: _controller.defaultSaveDir,
-                        );
-                      },
                       onOpenSniffer: () {
                         Navigator.of(context).pop();
                         MiniBrowserDialog.show(context, _controller);
@@ -899,27 +1020,65 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         icon: const Icon(Icons.arrow_back_rounded),
                       )
                     : null,
-            title: Text(isWide
-                ? 'PakDM - Pak Download Manager'
-                : (_mobileTabIndex == 0 && _showMobileDownloads)
-                    ? 'Downloads'
-                    : const ['Home', 'Browser', 'Settings'][_mobileTabIndex]),
+            title: Text(
+              isWide
+                  ? (showFullTitle ? 'PakDM - Pak Download Manager' : 'PakDM')
+                  : (_mobileTabIndex == 0 && _showMobileDownloads)
+                      ? 'Downloads'
+                      : const ['Home', 'Browser', 'Settings'][_mobileTabIndex],
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
             actions: [
               if (isWide) ...[
-                Padding(
-                  padding: const EdgeInsets.only(right: 4),
-                  child: FilledButton.tonalIcon(
+                if (showNavLabels) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: FilledButton.tonalIcon(
+                      onPressed: () => setState(() {
+                        _mobileTabIndex = 0;
+                        _showMobileDownloads = false;
+                      }),
+                      icon: const Icon(Icons.home_rounded, size: 18),
+                      label: const Text('Home'),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: FilledButton.tonalIcon(
+                      onPressed: () => setState(() {
+                        _mobileTabIndex = 0;
+                        _showMobileDownloads = true;
+                      }),
+                      icon: Badge(
+                        isLabelVisible: _controller.activeCount > 0,
+                        label: Text('${_controller.activeCount}'),
+                        child: const Icon(Icons.download_rounded, size: 18),
+                      ),
+                      label: Text('Downloads (${_controller.items.length})'),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: FilledButton.tonalIcon(
+                      onPressed: () => setState(
+                        () => _mobileTabIndex = _mobileTabIndex == 1 ? 0 : 1,
+                      ),
+                      icon: const Icon(Icons.public_rounded, size: 18),
+                      label: const Text('Browser'),
+                    ),
+                  ),
+                ] else ...[
+                  IconButton(
+                    tooltip: 'Home',
                     onPressed: () => setState(() {
                       _mobileTabIndex = 0;
                       _showMobileDownloads = false;
                     }),
-                    icon: const Icon(Icons.home_rounded, size: 18),
-                    label: const Text('Home'),
+                    icon: const Icon(Icons.home_rounded),
                   ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(right: 4),
-                  child: FilledButton.tonalIcon(
+                  IconButton(
+                    tooltip: 'Downloads (${_controller.items.length})',
                     onPressed: () => setState(() {
                       _mobileTabIndex = 0;
                       _showMobileDownloads = true;
@@ -927,20 +1086,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     icon: Badge(
                       isLabelVisible: _controller.activeCount > 0,
                       label: Text('${_controller.activeCount}'),
-                      child: const Icon(Icons.download_rounded, size: 18),
+                      child: const Icon(Icons.download_rounded),
                     ),
-                    label: Text('Downloads (${_controller.items.length})'),
                   ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(right: 4),
-                  child: FilledButton.tonalIcon(
+                  IconButton(
+                    tooltip: 'Browser',
                     onPressed: () => setState(
-                        () => _mobileTabIndex = _mobileTabIndex == 1 ? 0 : 1),
-                    icon: const Icon(Icons.public_rounded, size: 18),
-                    label: const Text('Browser'),
+                      () => _mobileTabIndex = _mobileTabIndex == 1 ? 0 : 1,
+                    ),
+                    icon: const Icon(Icons.public_rounded),
                   ),
-                ),
+                ],
               ],
               if (_controller.totalSpeedBps > 0)
                 Padding(
@@ -973,7 +1129,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-              if (isWide) ...[
+              if (isWide && showInlineTools) ...[
                 if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) ...[
                   IconButton(
                     tooltip: 'Local Web Remote & LAN Cache',
@@ -1021,6 +1177,67 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         )
                       : const Icon(Icons.system_update_alt),
                 ),
+              ] else if (isWide) ...[
+                PopupMenuButton<String>(
+                  tooltip: 'Tools & More',
+                  icon: const Icon(Icons.apps_rounded),
+                  onSelected: (choice) {
+                    switch (choice) {
+                      case 'remote':
+                        _openWebRemoteDialog();
+                      case 'progress':
+                        DesktopWindowService.openToolWindow(
+                          toolKey: 'progress',
+                          title: 'PakDM Active Transfers',
+                        );
+                      case 'bubble':
+                        DesktopWindowService.openToolWindow(
+                          toolKey: 'drop_bubble',
+                          title: 'PakDM Drop Bubble',
+                        );
+                      case 'media':
+                        MediaDownloadDialog.show(
+                          context,
+                          controller: _controller,
+                        );
+                      case 'guide':
+                        _openWelcomeGuide();
+                      case 'updates':
+                        if (!_checkingUpdate) _checkUpdatesManually();
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    if (Platform.isWindows ||
+                        Platform.isLinux ||
+                        Platform.isMacOS) ...[
+                      const PopupMenuItem(
+                        value: 'remote',
+                        child: Text('Local Web Remote & LAN Cache'),
+                      ),
+                      const PopupMenuItem(
+                        value: 'progress',
+                        child: Text('Active Transfers Window'),
+                      ),
+                      const PopupMenuItem(
+                        value: 'bubble',
+                        child: Text('Floating Drop Bubble'),
+                      ),
+                      const PopupMenuDivider(),
+                    ],
+                    const PopupMenuItem(
+                      value: 'media',
+                      child: Text('Social & Video Downloader'),
+                    ),
+                    const PopupMenuItem(
+                      value: 'guide',
+                      child: Text('Start Guide & Browser Extension'),
+                    ),
+                    const PopupMenuItem(
+                      value: 'updates',
+                      child: Text('Check for Updates'),
+                    ),
+                  ],
+                ),
               ],
               Padding(
                 padding: const EdgeInsets.only(right: 8),
@@ -1051,10 +1268,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   onOpenMediaDownloader: () => MediaDownloadDialog.show(
                     context,
                     controller: _controller,
-                  ),
-                  onOpenConverter: () => ConverterDialog.show(
-                    context,
-                    defaultSaveDir: _controller.defaultSaveDir,
                   ),
                   onOpenSniffer: () =>
                       MiniBrowserDialog.show(context, _controller),
@@ -1491,14 +1704,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             title: const Text('Download Settings'),
                             subtitle: Text(_controller.defaultSaveDir),
                             onTap: () => SettingsDialog.show(context, _controller),
-                          ),
-                          ListTile(
-                            leading: const Icon(Icons.transform_rounded),
-                            title: const Text('Media Converter'),
-                            onTap: () => ConverterDialog.show(
-                              context,
-                              defaultSaveDir: _controller.defaultSaveDir,
-                            ),
                           ),
                           ListTile(
                             leading: const Icon(Icons.dynamic_feed_rounded),

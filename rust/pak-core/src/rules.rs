@@ -19,6 +19,27 @@ pub struct SignedRulesBundle {
     pub rules: Vec<DeclarativeSiteRule>,
 }
 
+/// Verifies a raw Ed25519 signature over arbitrary message bytes (e.g. signed OTA manifests).
+pub fn verify_ed25519_raw(public_key_hex: &str, message: &[u8], signature_hex: &str) -> bool {
+    let Ok(pk_bytes) = hex::decode(public_key_hex.trim()) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+        return false;
+    };
+    let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let Ok(sig_bytes) = hex::decode(signature_hex.trim()) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+        return false;
+    };
+    let signature = Signature::from_bytes(&sig_arr);
+    verifying_key.verify(message, &signature).is_ok()
+}
+
 /// Verifies an Ed25519-signed declarative rules bundle with anti-rollback & expiry checks.
 pub fn verify_signed_rules(
     public_key_hex: &str,

@@ -4,6 +4,8 @@
 *.jks
 *.keystore
 key.properties
+*ed25519*.hex
+*.seed.hex
 
 # Rust
 target/

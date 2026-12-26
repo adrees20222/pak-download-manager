@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:pak_download_manager/services/autostart_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/widgets/vault_dialog.dart';
 import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
 
@@ -37,6 +38,8 @@ class _SettingsDialogState extends State<SettingsDialog>
   late TextEditingController _excludePatternsCtrl;
 
   bool _autostart = false;
+  MediaToolStatus? _toolStatus;
+  String? _denoInstallStatus;
   late bool _wifiOnly;
   late bool _batteryGuard;
   late bool _clipboardDetect;
@@ -69,6 +72,11 @@ class _SettingsDialogState extends State<SettingsDialog>
     _captureExtsCtrl = TextEditingController(text: c.browserCaptureExts);
     _excludePatternsCtrl = TextEditingController(text: c.browserExcludePatterns);
     _loadAutostart();
+    if (Platform.isWindows) {
+      MediaService.detectTools().then((s) {
+        if (mounted) setState(() => _toolStatus = s);
+      }).catchError((_) {});
+    }
   }
 
   Future<void> _loadAutostart() async {
@@ -348,6 +356,62 @@ class _SettingsDialogState extends State<SettingsDialog>
                           },
                           icon: const Icon(Icons.extension_outlined),
                           label: const Text('Browser Extension Setup Guide (Chrome / Edge / Brave)'),
+                        ),
+                        const SizedBox(height: 10),
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          leading: Icon(
+                            _toolStatus?.hasDeno == true
+                                ? Icons.check_circle_outline
+                                : Icons.javascript_rounded,
+                            color: _toolStatus?.hasDeno == true
+                                ? Colors.green
+                                : null,
+                          ),
+                          title: Text(
+                            _toolStatus?.hasDeno == true
+                                ? 'Deno JS Runtime: Installed'
+                                : 'Optional: Portable Deno JS Runtime',
+                          ),
+                          subtitle: Text(
+                            _denoInstallStatus ??
+                                'Assists yt-dlp with YouTube JS challenges (optional).',
+                          ),
+                          trailing: _toolStatus?.hasDeno == true
+                              ? null
+                              : OutlinedButton(
+                                  onPressed: _denoInstallStatus != null
+                                      ? null
+                                      : () async {
+                                          setState(() => _denoInstallStatus =
+                                              'Starting download...');
+                                          try {
+                                            await MediaService.installDeno(
+                                              onStatus: (s) {
+                                                if (mounted) {
+                                                  setState(() =>
+                                                      _denoInstallStatus = s);
+                                                }
+                                              },
+                                            );
+                                            final updated =
+                                                await MediaService.detectTools();
+                                            if (mounted) {
+                                              setState(() {
+                                                _toolStatus = updated;
+                                                _denoInstallStatus = null;
+                                              });
+                                            }
+                                          } catch (e) {
+                                            if (mounted) {
+                                              setState(() => _denoInstallStatus =
+                                                  'Install failed: $e');
+                                            }
+                                          }
+                                        },
+                                  child: const Text('Install'),
+                                ),
                         ),
                       ],
                     ],

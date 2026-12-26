@@ -1,198 +1,171 @@
-const toggle = document.getElementById("toggle");
-const adblockToggle = document.getElementById("adblockToggle");
-const siteWhitelistBtn = document.getElementById("siteWhitelistBtn");
-const grab = document.getElementById("grab");
-const scanBtn = document.getElementById("scan");
-const linksEl = document.getElementById("links");
-const statusEl = document.getElementById("status");
+const statusBadge = document.getElementById("statusBadge");
+const stateConnected = document.getElementById("stateConnected");
+const stateClosed = document.getElementById("stateClosed");
+const stateMissing = document.getElementById("stateMissing");
+const sendPageBtn = document.getElementById("sendPageBtn");
+const openAppBtn = document.getElementById("openAppBtn");
+const startAppBtn = document.getElementById("startAppBtn");
+const autoCaptureToggle = document.getElementById("autoCaptureToggle");
+const missingMsg = document.getElementById("missingMsg");
+const pairBox = document.getElementById("pairBox");
+const extIdText = document.getElementById("extIdText");
+const copyExtIdBtn = document.getElementById("copyExtIdBtn");
+const feedback = document.getElementById("feedback");
 
-fetch("http://127.0.0.1:41788/capture", { method: "OPTIONS" })
-  .then(() => {
-    statusEl.textContent = "Connected";
-    statusEl.classList.remove("off");
-  })
-  .catch(() => {
-    statusEl.textContent = "App Closed";
-    statusEl.classList.add("off");
-  });
+function showPanel(which) {
+  stateConnected.classList.toggle("active", which === "connected");
+  stateClosed.classList.toggle("active", which === "closed");
+  stateMissing.classList.toggle("active", which === "missing");
+}
 
-chrome.storage.local.get(
-  { captureEnabled: true, ytButtonMode: "player", ytKeepVisible: true },
-  (res) => {
-    toggle.checked = res.captureEnabled;
-    const radio = document.querySelector(
-      `input[name="ytMode"][value="${res.ytButtonMode}"]`
-    );
-    if (radio) radio.checked = true;
-    const keepEl = document.getElementById("ytKeepVisible");
-    if (keepEl) keepEl.checked = res.ytKeepVisible;
+function setFeedback(text, isError = false) {
+  feedback.textContent = text || "";
+  feedback.classList.toggle("error", Boolean(isError));
+}
+
+function applyStatus(resp) {
+  if (!resp) {
+    statusBadge.textContent = "Unavailable";
+    statusBadge.className = "badge err";
+    showPanel("missing");
+    return;
   }
-);
 
-document.querySelectorAll('input[name="ytMode"]').forEach((el) => {
-  el.addEventListener("change", () => {
-    if (el.checked) {
-      chrome.storage.local.set({ ytButtonMode: el.value });
-    }
-  });
-});
+  if (resp.ok && resp.status === "APP_RUNNING") {
+    const ver = resp.appVersion ? ` v${resp.appVersion}` : "";
+    statusBadge.textContent = `Connected${ver}`;
+    statusBadge.className = "badge";
+    autoCaptureToggle.checked = Boolean(resp.autoCaptureEnabled);
+    showPanel("connected");
+    return;
+  }
 
-const ytKeepEl = document.getElementById("ytKeepVisible");
-if (ytKeepEl) {
-  ytKeepEl.addEventListener("change", () => {
-    chrome.storage.local.set({ ytKeepVisible: ytKeepEl.checked });
+  if (resp.status === "APP_NOT_RUNNING" || resp.errorCode === "APP_NOT_READY") {
+    statusBadge.textContent = "Not Running";
+    statusBadge.className = "badge warn";
+    showPanel("closed");
+    return;
+  }
+
+  if (resp.status === "HOST_FORBIDDEN" || resp.errorCode === "HOST_FORBIDDEN") {
+    statusBadge.textContent = "Pair Needed";
+    statusBadge.className = "badge warn";
+    missingMsg.textContent =
+      "Unpacked extension detected. Copy your Extension ID below and paste it in PakDM → Extension Setup → Pair Extension ID.";
+    extIdText.textContent = resp.extensionId || chrome.runtime.id || "";
+    pairBox.style.display = "block";
+    showPanel("missing");
+    return;
+  }
+
+  statusBadge.textContent = "Not Installed";
+  statusBadge.className = "badge err";
+  pairBox.style.display = "none";
+  missingMsg.textContent =
+    "PakDM Desktop was not found on this PC. Install Pak Download Manager to connect this browser bridge.";
+  showPanel("missing");
+}
+
+function refreshStatus() {
+  statusBadge.textContent = "Checking...";
+  statusBadge.className = "badge";
+  chrome.runtime.sendMessage({ action: "getStatus" }, (resp) => {
+    applyStatus(resp);
   });
 }
 
-toggle.addEventListener("change", () => {
-  chrome.storage.local.set({ captureEnabled: toggle.checked });
-});
-
-grab.addEventListener("click", () => {
+sendPageBtn.addEventListener("click", () => {
+  setFeedback("Sending active page link...");
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    const tab = tabs[0];
-    if (!tab?.url) return;
-    chrome.runtime.sendMessage({ action: "downloadMedia", url: tab.url }, () => {
-      window.close();
-    });
-  });
-});
-
-function formatBytes(bytes) {
-  if (!bytes || bytes <= 0) return "";
-  if (bytes >= 1048576) return ` • ${(bytes / 1048576).toFixed(1)} MB`;
-  if (bytes >= 1024) return ` • ${(bytes / 1024).toFixed(0)} KB`;
-  return ` • ${bytes} B`;
-}
-
-function renderSniffedStreams(tab) {
-  if (!tab?.id) return;
-  chrome.runtime.sendMessage({ action: "getSniffedMedia", tabId: tab.id }, (res) => {
-    const items = res?.items || [];
-    if (items.length === 0) return;
-    linksEl.innerHTML = "";
-    const hdr = document.createElement("div");
-    hdr.className = "box-title";
-    hdr.textContent = `Live Sniffed Streams (${items.length})`;
-    linksEl.appendChild(hdr);
-    items.slice(0, 15).forEach((it) => {
-      const row = document.createElement("div");
-      row.className = "link-row";
-      const name = document.createElement("span");
-      name.className = "link-name";
-      const rawName = (it.url || "").split("/").pop().split("?")[0] || it.url;
-      const tag = (it.ext || it.mime || "stream").toUpperCase();
-      name.textContent = `[${tag}${formatBytes(it.size)}] ${rawName}`;
-      name.title = it.url;
-      const btn = document.createElement("button");
-      btn.className = "dl-btn";
-      btn.textContent = "Get";
-      btn.onclick = () => {
-        chrome.runtime.sendMessage(
-          { action: "downloadSniffed", item: it, tabUrl: tab.url || "" },
-          () => {
-            btn.textContent = "Sent";
-            btn.disabled = true;
-          }
-        );
-      };
-      row.appendChild(name);
-      row.appendChild(btn);
-      linksEl.appendChild(row);
-    });
-  });
-}
-
-chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-  const tab = tabs[0];
-  if (!tab) return;
-  renderSniffedStreams(tab);
-  let host = "";
-  try {
-    host = new URL(tab.url || "").hostname.toLowerCase();
-  } catch (_) {}
-  chrome.runtime.sendMessage({ action: "getAdblockState", host }, (res) => {
-    if (!res) return;
-    if (adblockToggle) adblockToggle.checked = Boolean(res.adblockEnabled);
-    if (siteWhitelistBtn && host) {
-      siteWhitelistBtn.style.display = "block";
-      siteWhitelistBtn.textContent = res.siteWhitelisted
-        ? `Enable Ad-Block on ${host}`
-        : `Allow Ads on ${host}`;
-      siteWhitelistBtn.onclick = () => {
-        chrome.runtime.sendMessage(
-          { action: "toggleAdblockSite", host },
-          (r) => {
-            if (r) {
-              siteWhitelistBtn.textContent = r.siteWhitelisted
-                ? `Enable Ad-Block on ${host}`
-                : `Allow Ads on ${host}`;
-              chrome.tabs.reload(tab.id);
-            }
-          }
-        );
-      };
+    const tab = tabs?.[0];
+    if (!tab?.url) {
+      setFeedback("No active page URL available on this tab.", true);
+      return;
     }
-  });
-});
-
-if (adblockToggle) {
-  adblockToggle.addEventListener("change", () => {
-    chrome.runtime.sendMessage({
-      action: "toggleAdblockGlobal",
-      enabled: adblockToggle.checked
-    });
-  });
-}
-
-scanBtn.addEventListener("click", () => {
-  linksEl.textContent = "Scanning page...";
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    const tab = tabs[0];
-    if (!tab?.id) return;
-    chrome.scripting.executeScript(
-      {
-        target: { tabId: tab.id },
-        func: () => {
-          const exts = /\.(mp4|mkv|webm|mp3|m4a|flac|m3u8|mpd|torrent|zip|rar|7z|pdf|apk|exe|msi|iso)(\?|$)/i;
-          const found = new Set();
-          document.querySelectorAll("a[href], video source[src], video[src], audio[src]").forEach((el) => {
-            const u = el.href || el.src;
-            if (u && (u.startsWith("magnet:") || (u.startsWith("http") && exts.test(u)))) {
-              found.add(u);
-            }
-          });
-          return Array.from(found).slice(0, 30);
-        }
-      },
-      (results) => {
-        const urls = results?.[0]?.result || [];
-        linksEl.innerHTML = "";
-        if (urls.length === 0) {
-          linksEl.textContent = "No direct file links found. Use Download Page Video above.";
-          return;
-        }
-        urls.forEach((u) => {
-          const row = document.createElement("div");
-          row.className = "link-row";
-          const name = document.createElement("span");
-          name.className = "link-name";
-          name.textContent = u.split("/").pop().split("?")[0] || u;
-          name.title = u;
-          const btn = document.createElement("button");
-          btn.className = "dl-btn";
-          btn.textContent = "Get";
-          btn.onclick = () => {
-            chrome.runtime.sendMessage({ action: "downloadDirect", url: u, tabUrl: tab.url || "" }, () => {
-              btn.textContent = "Sent";
-              btn.disabled = true;
-            });
-          };
-          row.appendChild(name);
-          row.appendChild(btn);
-          linksEl.appendChild(row);
-        });
+    chrome.runtime.sendMessage({ action: "sendPageUrl", url: tab.url }, (resp) => {
+      if (resp?.ok) {
+        const idNote = resp.taskId ? ` (#${resp.taskId})` : "";
+        setFeedback(`Sent to PakDM${idNote}.`);
+      } else {
+        setFeedback(resp?.message || "Failed to send link to PakDM.", true);
       }
-    );
+    });
   });
 });
+
+openAppBtn.addEventListener("click", () => {
+  chrome.runtime.sendMessage({ action: "openMain" }, (resp) => {
+    if (resp?.ok) {
+      window.close();
+    } else {
+      setFeedback(resp?.message || "Could not focus PakDM.", true);
+    }
+  });
+});
+
+startAppBtn.addEventListener("click", () => {
+  startAppBtn.disabled = true;
+  startAppBtn.textContent = "Starting PakDM...";
+  setFeedback("");
+  chrome.runtime.sendMessage({ action: "startApp" }, (resp) => {
+    startAppBtn.disabled = false;
+    startAppBtn.textContent = "Start PakDM Desktop";
+    if (resp?.ok && (resp.status === "APP_STARTED" || resp.status === "APP_RUNNING")) {
+      refreshStatus();
+    } else {
+      setFeedback(resp?.message || "Failed to start PakDM Desktop.", true);
+    }
+  });
+});
+
+autoCaptureToggle.addEventListener("change", async () => {
+  const wantEnabled = autoCaptureToggle.checked;
+  setFeedback("");
+
+  if (wantEnabled) {
+    try {
+      const granted = await chrome.permissions.request({
+        permissions: ["downloads"]
+      });
+      if (!granted) {
+        autoCaptureToggle.checked = false;
+        setFeedback("Downloads permission is required for auto-capture.", true);
+        return;
+      }
+    } catch (err) {
+      autoCaptureToggle.checked = false;
+      setFeedback("Could not request downloads permission.", true);
+      return;
+    }
+  } else {
+    try {
+      await chrome.permissions.remove({ permissions: ["downloads"] });
+    } catch (_) {}
+  }
+
+  chrome.runtime.sendMessage(
+    { action: "setAutoCapture", enabled: wantEnabled },
+    (resp) => {
+      autoCaptureToggle.checked = Boolean(resp?.autoCaptureEnabled);
+      setFeedback(
+        autoCaptureToggle.checked
+          ? "Auto-capture enabled."
+          : "Auto-capture turned off (manual mode)."
+      );
+    }
+  );
+});
+
+copyExtIdBtn.addEventListener("click", async () => {
+  const id = extIdText.textContent.trim();
+  if (!id) return;
+  try {
+    await navigator.clipboard.writeText(id);
+    copyExtIdBtn.textContent = "Copied Extension ID!";
+    setTimeout(() => {
+      copyExtIdBtn.textContent = "Copy Extension ID for PakDM Setup";
+    }, 1800);
+  } catch (_) {}
+});
+
+refreshStatus();

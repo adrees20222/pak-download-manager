@@ -148,14 +148,82 @@ class MediaInspectionResult {
   });
 }
 
+enum YouTubeUrlKind {
+  notYouTube,
+  singleVideo,
+  singleVideoInPlaylist,
+  fullPlaylist,
+}
+
+class YouTubeUrlClassification {
+  final YouTubeUrlKind kind;
+  final String? videoId;
+  final String? playlistId;
+  final bool isAutoMix;
+
+  const YouTubeUrlClassification({
+    required this.kind,
+    this.videoId,
+    this.playlistId,
+    this.isAutoMix = false,
+  });
+
+  bool get isYouTube => kind != YouTubeUrlKind.notYouTube;
+
+  bool get shouldExtractPlaylistByDefault =>
+      kind == YouTubeUrlKind.fullPlaylist;
+
+  bool get hasOpenablePlaylist =>
+      kind == YouTubeUrlKind.singleVideoInPlaylist &&
+      playlistId != null &&
+      playlistId!.isNotEmpty &&
+      !isAutoMix;
+
+  String? get canonicalSingleVideoUrl =>
+      (videoId != null && videoId!.isNotEmpty)
+          ? 'https://www.youtube.com/watch?v=$videoId'
+          : null;
+
+  String? get canonicalPlaylistUrl =>
+      (playlistId != null && playlistId!.isNotEmpty)
+          ? 'https://www.youtube.com/playlist?list=$playlistId'
+          : null;
+}
+
+enum YtDlpErrorKind {
+  botCheck,
+  ageOrLogin,
+  geoBlocked,
+  privateOrDeleted,
+  missingJsRuntime,
+  formatUnavailable,
+  rateLimited,
+  network,
+  unknown,
+}
+
+class ClassifiedMediaError {
+  final YtDlpErrorKind kind;
+  final String userMessage;
+  final String rawDetail;
+
+  const ClassifiedMediaError({
+    required this.kind,
+    required this.userMessage,
+    required this.rawDetail,
+  });
+}
+
 class MediaToolStatus {
   final String? ytDlpPath;
   final String? ffmpegPath;
+  final String? denoPath;
 
-  const MediaToolStatus({this.ytDlpPath, this.ffmpegPath});
+  const MediaToolStatus({this.ytDlpPath, this.ffmpegPath, this.denoPath});
 
   bool get hasYtDlp => ytDlpPath != null;
   bool get hasFfmpeg => ffmpegPath != null;
+  bool get hasDeno => denoPath != null;
 }
 
 /// Media & Playlist resolver for YouTube, TikTok (no watermark), Instagram,
@@ -181,6 +249,206 @@ class MediaService {
   static bool isMediaSiteUrl(String rawUrl) {
     final host = Uri.tryParse(rawUrl.trim())?.host.toLowerCase() ?? '';
     return _mediaHosts.any((h) => host == h || host.endsWith('.$h'));
+  }
+
+  static final RegExp _ytVideoIdPattern = RegExp(r'^[a-zA-Z0-9_-]{11}$');
+
+  static String? _cleanVideoId(String? candidate) {
+    if (candidate == null) return null;
+    final trimmed = candidate.trim();
+    if (_ytVideoIdPattern.hasMatch(trimmed)) return trimmed;
+    final match = RegExp(r'^([a-zA-Z0-9_-]{11})').firstMatch(trimmed);
+    return match?.group(1);
+  }
+
+  /// Deterministically classifies YouTube URLs so `watch?v=ID&list=...` always
+  /// resolves to the single video by default while `/playlist?list=...` opens
+  /// the full Playlist Preview selector.
+  static YouTubeUrlClassification classifyYouTubeUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) {
+      return const YouTubeUrlClassification(kind: YouTubeUrlKind.notYouTube);
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme) {
+      return const YouTubeUrlClassification(kind: YouTubeUrlKind.notYouTube);
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      return const YouTubeUrlClassification(kind: YouTubeUrlKind.notYouTube);
+    }
+    final host = uri.host.toLowerCase();
+    final isShortHost = host == 'youtu.be' || host.endsWith('.youtu.be');
+    final isFullHost = host == 'youtube.com' ||
+        host.endsWith('.youtube.com') ||
+        host == 'youtube-nocookie.com' ||
+        host.endsWith('.youtube-nocookie.com');
+    if (!isShortHost && !isFullHost) {
+      return const YouTubeUrlClassification(kind: YouTubeUrlKind.notYouTube);
+    }
+
+    String? firstNonEmptyParam(String key) {
+      final values = uri.queryParametersAll[key];
+      if (values == null) return null;
+      for (final v in values) {
+        final t = v.trim();
+        if (t.isNotEmpty) return t;
+      }
+      return null;
+    }
+
+    final playlistId = firstNonEmptyParam('list');
+    String? videoId;
+
+    final segments = uri.pathSegments.where((s) => s.trim().isNotEmpty).toList();
+    if (isShortHost) {
+      if (segments.isNotEmpty) {
+        videoId = _cleanVideoId(segments.first);
+      }
+    } else {
+      if (segments.length >= 2) {
+        final first = segments.first.toLowerCase();
+        if (first == 'shorts' ||
+            first == 'live' ||
+            first == 'embed' ||
+            first == 'v') {
+          videoId = _cleanVideoId(segments[1]);
+        }
+      }
+      videoId ??= _cleanVideoId(firstNonEmptyParam('v'));
+    }
+
+    final isAutoMix =
+        playlistId != null && RegExp(r'^RD[A-Za-z0-9_-]*$').hasMatch(playlistId);
+
+    if (videoId != null) {
+      if (playlistId != null && playlistId.isNotEmpty) {
+        return YouTubeUrlClassification(
+          kind: YouTubeUrlKind.singleVideoInPlaylist,
+          videoId: videoId,
+          playlistId: playlistId,
+          isAutoMix: isAutoMix,
+        );
+      }
+      return YouTubeUrlClassification(
+        kind: YouTubeUrlKind.singleVideo,
+        videoId: videoId,
+      );
+    }
+
+    if (playlistId != null && playlistId.isNotEmpty) {
+      return YouTubeUrlClassification(
+        kind: YouTubeUrlKind.fullPlaylist,
+        playlistId: playlistId,
+        isAutoMix: isAutoMix,
+      );
+    }
+
+    return const YouTubeUrlClassification(kind: YouTubeUrlKind.notYouTube);
+  }
+
+  /// Maps raw `yt-dlp` / extractor errors into accurate, user-actionable guidance.
+  static ClassifiedMediaError classifyYtDlpError(String rawError) {
+    final cleaned = rawError.replaceFirst(RegExp(r'^Exception:\s*'), '').trim();
+    final lower = cleaned.toLowerCase();
+
+    if (lower.contains('not a bot') ||
+        lower.contains("confirm you're not a bot") ||
+        lower.contains('confirm you\u2019re not a bot') ||
+        lower.contains('bot check')) {
+      return ClassifiedMediaError(
+        kind: YtDlpErrorKind.botCheck,
+        userMessage:
+            'YouTube asked for bot verification. Open this video in PakDM Built-in Browser (sign in if needed) and tap Download.',
+        rawDetail: cleaned,
+      );
+    }
+    if (lower.contains('confirm your age') ||
+        lower.contains('age-restricted') ||
+        lower.contains('sign in') ||
+        lower.contains('login required') ||
+        lower.contains('members-only') ||
+        lower.contains('use --cookies')) {
+      return ClassifiedMediaError(
+        kind: YtDlpErrorKind.ageOrLogin,
+        userMessage:
+            'Login or age verification is required for this video. Open it in PakDM Built-in Browser and sign in first.',
+        rawDetail: cleaned,
+      );
+    }
+    if (lower.contains('not available in your country') ||
+        lower.contains('geo-restricted') ||
+        lower.contains('geo restricted') ||
+        lower.contains('uploader has not made this video available in your country')) {
+      return ClassifiedMediaError(
+        kind: YtDlpErrorKind.geoBlocked,
+        userMessage: 'This video is region-restricted in your location.',
+        rawDetail: cleaned,
+      );
+    }
+    if (lower.contains('private video') ||
+        lower.contains('video unavailable') ||
+        lower.contains('has been removed') ||
+        lower.contains('account associated with this video has been terminated')) {
+      return ClassifiedMediaError(
+        kind: YtDlpErrorKind.privateOrDeleted,
+        userMessage: 'This video is private, deleted, or unavailable.',
+        rawDetail: cleaned,
+      );
+    }
+    if (lower.contains('n challenge') ||
+        lower.contains('js runtime') ||
+        lower.contains('javascript runtime') ||
+        lower.contains('no supported javascript runtime') ||
+        lower.contains('ejs')) {
+      return ClassifiedMediaError(
+        kind: YtDlpErrorKind.missingJsRuntime,
+        userMessage:
+            'YouTube JS challenge solver needed (Deno/Node). Install Deno from Settings or open in PakDM Built-in Browser.',
+        rawDetail: cleaned,
+      );
+    }
+    if (lower.contains('requested format is not available') ||
+        lower.contains('no video formats found') ||
+        lower.contains('no downloadable streams')) {
+      return ClassifiedMediaError(
+        kind: YtDlpErrorKind.formatUnavailable,
+        userMessage:
+            'Requested resolution is unavailable for this video. Try another quality or Best Available.',
+        rawDetail: cleaned,
+      );
+    }
+    if (lower.contains('http error 429') ||
+        lower.contains('too many requests') ||
+        lower.contains('rate limit')) {
+      return ClassifiedMediaError(
+        kind: YtDlpErrorKind.rateLimited,
+        userMessage:
+            'Temporarily rate-limited by server. Wait a few moments and retry.',
+        rawDetail: cleaned,
+      );
+    }
+    if (lower.contains('timed out') ||
+        lower.contains('timeout') ||
+        lower.contains('failed to resolve') ||
+        lower.contains('getaddrinfo') ||
+        lower.contains('socketexception') ||
+        lower.contains('connection reset')) {
+      return ClassifiedMediaError(
+        kind: YtDlpErrorKind.network,
+        userMessage:
+            'Network error while fetching video info. Check your connection and retry.',
+        rawDetail: cleaned,
+      );
+    }
+
+    final shortMsg =
+        cleaned.length > 220 ? '${cleaned.substring(0, 220)}...' : cleaned;
+    return ClassifiedMediaError(
+      kind: YtDlpErrorKind.unknown,
+      userMessage: shortMsg.isEmpty ? 'Failed to inspect media URL.' : shortMsg,
+      rawDetail: cleaned,
+    );
   }
 
   static String sanitizeTitle(String title) {
@@ -231,48 +499,65 @@ class MediaService {
   static Future<MediaInspectionResult> inspectUrl(
     String rawUrl, {
     String? cookies,
+    bool forcePlaylist = false,
   }) async {
     final url = rawUrl.trim();
+    final ytClass = classifyYouTubeUrl(url);
+    final isYouTube = ytClass.isYouTube;
+    final shouldExtractPlaylist =
+        isYouTube && (forcePlaylist || ytClass.shouldExtractPlaylistByDefault);
+    final effectiveUrl = isYouTube
+        ? (shouldExtractPlaylist
+            ? (ytClass.canonicalPlaylistUrl ?? url)
+            : (ytClass.canonicalSingleVideoUrl ?? url))
+        : url;
+
+    final cacheKey = '${shouldExtractPlaylist ? 'pl:' : 'vid:'}$effectiveUrl';
     final hasCookies = cookies != null && cookies.trim().isNotEmpty;
     if (!hasCookies) {
-      final cached = _cache[url];
+      final cached = _cache[cacheKey];
       if (cached != null &&
           DateTime.now().difference(cached.at) < const Duration(minutes: 15)) {
         return cached.result;
       }
     }
 
-    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
-    final isYouTube =
-        host.contains('youtube.com') || host.contains('youtu.be');
-    final isYouTubePlaylist =
-        isYouTube && url.contains('list=') && !url.contains('watch?v=');
+    final host = Uri.tryParse(effectiveUrl)?.host.toLowerCase() ?? '';
 
     MediaInspectionResult res;
     Object? instagramErr;
+    Object? ytDlpErr;
     if ((Platform.isWindows || Platform.isLinux || Platform.isMacOS) &&
         isYouTube &&
-        !isYouTubePlaylist) {
+        !shouldExtractPlaylist) {
       try {
-        res = await _inspectWithYtDlp(url, cookies: cookies);
-        if (!hasCookies) _cache[url] = (at: DateTime.now(), result: res);
+        res = await _inspectWithYtDlp(
+          effectiveUrl,
+          cookies: cookies,
+          allowPlaylist: false,
+        );
+        if (!hasCookies) _cache[cacheKey] = (at: DateTime.now(), result: res);
         return res;
-      } catch (_) {
+      } catch (e) {
+        ytDlpErr = e;
         // Fall through to pure-Dart Innertube if yt-dlp fails.
       }
     }
-    if (isYouTube && !isYouTubePlaylist) {
+    if (isYouTube && !shouldExtractPlaylist) {
       try {
-        res = await _inspectYouTube(url);
-        if (!hasCookies) _cache[url] = (at: DateTime.now(), result: res);
+        res = await _inspectYouTube(effectiveUrl, allowPlaylist: false);
+        if (!hasCookies) _cache[cacheKey] = (at: DateTime.now(), result: res);
         return res;
-      } catch (_) {
+      } catch (e) {
+        if (ytDlpErr != null) {
+          throw ytDlpErr;
+        }
         // Fall through to yt-dlp on desktop if pure-Dart Innertube fails.
       }
     } else if (host.contains('instagram.com')) {
       try {
-        res = await _inspectInstagram(url, cookies: cookies);
-        if (!hasCookies) _cache[url] = (at: DateTime.now(), result: res);
+        res = await _inspectInstagram(effectiveUrl, cookies: cookies);
+        if (!hasCookies) _cache[cacheKey] = (at: DateTime.now(), result: res);
         return res;
       } catch (e) {
         instagramErr = e;
@@ -282,8 +567,12 @@ class MediaService {
 
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       try {
-        res = await _inspectWithYtDlp(url, cookies: cookies);
-        if (!hasCookies) _cache[url] = (at: DateTime.now(), result: res);
+        res = await _inspectWithYtDlp(
+          effectiveUrl,
+          cookies: cookies,
+          allowPlaylist: shouldExtractPlaylist,
+        );
+        if (!hasCookies) _cache[cacheKey] = (at: DateTime.now(), result: res);
         return res;
       } catch (_) {
         // Fall through to pure-Dart extractors if yt-dlp fails.
@@ -295,25 +584,29 @@ class MediaService {
     }
 
     if (isYouTube) {
-      res = await _inspectYouTube(url);
+      res = await _inspectYouTube(
+        effectiveUrl,
+        allowPlaylist: shouldExtractPlaylist,
+      );
     } else if (host.contains('tiktok.com')) {
-      res = await _inspectTikTok(url);
+      res = await _inspectTikTok(effectiveUrl);
     } else if (host.contains('x.com') || host.contains('twitter.com')) {
-      res = await _inspectTwitter(url);
+      res = await _inspectTwitter(effectiveUrl);
     } else if (host.contains('instagram.com')) {
-      res = await _inspectInstagram(url, cookies: cookies);
+      res = await _inspectInstagram(effectiveUrl, cookies: cookies);
     } else if (host.contains('snapchat.com')) {
-      res = await _inspectSnapchat(url);
+      res = await _inspectSnapchat(effectiveUrl);
     } else {
-      res = await _inspectGenericSocial(url);
+      res = await _inspectGenericSocial(effectiveUrl);
     }
-    if (!hasCookies) _cache[url] = (at: DateTime.now(), result: res);
+    if (!hasCookies) _cache[cacheKey] = (at: DateTime.now(), result: res);
     return res;
   }
 
   static Future<MediaInspectionResult> _inspectWithYtDlp(
     String url, {
     String? cookies,
+    bool allowPlaylist = false,
   }) async {
     var tools = await detectTools();
     if (!tools.hasYtDlp && Platform.isWindows) {
@@ -335,7 +628,7 @@ class MediaService {
         '--ignore-config',
         '--no-warnings',
         '--ignore-errors',
-        '--flat-playlist',
+        if (allowPlaylist) ...['--yes-playlist', '--flat-playlist'] else '--no-playlist',
         if (jsRuntime != null) ...['--js-runtimes', jsRuntime],
       ];
       final targetUri = Uri.tryParse(url);
@@ -629,31 +922,28 @@ class MediaService {
     }
   }
 
-  static String _normalizeYouTubeUrl(String url) {
-    final shorts = RegExp(
-      r'https?://(?:www\.|m\.)?youtube\.com/shorts/([a-zA-Z0-9_-]{11})',
-    ).firstMatch(url);
-    if (shorts != null) {
-      return 'https://www.youtube.com/watch?v=${shorts.group(1)}';
+  static String _normalizeYouTubeUrl(String url, {bool allowPlaylist = false}) {
+    final c = classifyYouTubeUrl(url);
+    if (!c.isYouTube) return url;
+    if (allowPlaylist && c.canonicalPlaylistUrl != null) {
+      return c.canonicalPlaylistUrl!;
     }
-    final shortBe = RegExp(
-      r'https?://youtu\.be/([a-zA-Z0-9_-]{11})',
-    ).firstMatch(url);
-    if (shortBe != null) {
-      return 'https://www.youtube.com/watch?v=${shortBe.group(1)}';
+    if (!allowPlaylist && c.canonicalSingleVideoUrl != null) {
+      return c.canonicalSingleVideoUrl!;
     }
     return url;
   }
 
-  static Future<MediaInspectionResult> _inspectYouTube(String rawUrl) async {
-    final url = _normalizeYouTubeUrl(rawUrl);
+  static Future<MediaInspectionResult> _inspectYouTube(
+    String rawUrl, {
+    bool allowPlaylist = false,
+  }) async {
+    final c = classifyYouTubeUrl(rawUrl);
+    final isPlaylist =
+        allowPlaylist || c.shouldExtractPlaylistByDefault;
+    final url = _normalizeYouTubeUrl(rawUrl, allowPlaylist: isPlaylist);
     final yt = YoutubeExplode();
     try {
-      final parsed = Uri.parse(url);
-      final isPlaylist = parsed.path.contains('/playlist') ||
-          (parsed.queryParameters.containsKey('list') &&
-              !parsed.queryParameters.containsKey('v'));
-
       if (isPlaylist) {
         final playlist = await yt.playlists.get(url);
         final videos = await yt.playlists.getVideos(url).take(250).toList();
@@ -2127,11 +2417,72 @@ class MediaService {
     final tools = await toolsDir();
     final ytName = Platform.isWindows ? 'yt-dlp.exe' : 'yt-dlp';
     final ffName = Platform.isWindows ? 'ffmpeg.exe' : 'ffmpeg';
+    final denoName = Platform.isWindows ? 'deno.exe' : 'deno';
 
     return MediaToolStatus(
       ytDlpPath: await _findBinary(ytName, tools),
       ffmpegPath: await _findBinary(ffName, tools),
+      denoPath: await _findBinary(denoName, tools),
     );
+  }
+
+  /// Installs official portable Deno into `tools/deno.exe` (Windows x64) to assist
+  /// yt-dlp with YouTube JS/EJS challenges. Optional; does not guarantee unlocking
+  /// all restricted videos.
+  static Future<String> installDeno({
+    void Function(String status)? onStatus,
+  }) async {
+    if (!Platform.isWindows) {
+      throw UnsupportedError(
+        'Portable Deno auto-install is currently supported on Windows desktop.',
+      );
+    }
+    final dir = await toolsDir();
+    final zipFile = File('${dir.path}\\deno_tmp.zip');
+    final target = File('${dir.path}\\deno.exe');
+
+    onStatus?.call('Downloading portable Deno JS runtime...');
+    final uri = Uri.parse(
+      'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip',
+    );
+    final client = http.Client();
+    IOSink? sink;
+    try {
+      final streamed = await client.send(http.Request('GET', uri));
+      if (streamed.statusCode != 200) {
+        throw HttpException(
+          'Failed to download Deno: HTTP ${streamed.statusCode}',
+        );
+      }
+      var got = 0;
+      sink = zipFile.openWrite();
+      await for (final chunk in streamed.stream) {
+        sink.add(chunk);
+        got += chunk.length;
+        onStatus?.call(
+          'Downloading Deno: ${(got / (1024 * 1024)).toStringAsFixed(1)} MB',
+        );
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+
+      onStatus?.call('Extracting deno.exe...');
+      final res = await Process.run('powershell', [
+        '-NoProfile',
+        '-Command',
+        "Expand-Archive -Path '${zipFile.path}' -DestinationPath '${dir.path}\\deno_ext' -Force; "
+            "Get-ChildItem -Recurse -Filter deno.exe '${dir.path}\\deno_ext' | Select-Object -First 1 | Copy-Item -Destination '${target.path}' -Force; "
+            "Remove-Item -Recurse -Force '${dir.path}\\deno_ext', '${zipFile.path}'",
+      ]);
+      if (res.exitCode != 0 || !await target.exists()) {
+        throw Exception('Failed to extract deno.exe');
+      }
+      return target.path;
+    } finally {
+      await sink?.close();
+      client.close();
+    }
   }
 
   static Future<String?> detectJsRuntimeArg() async {

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:pak_download_manager/services/native_host_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 
 /// First-launch Welcome & Thank You dialog with a 1-click Browser Extension
@@ -57,6 +58,29 @@ class WelcomeSetupDialog extends StatefulWidget {
 
 class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
   String? _statusMsg;
+  final TextEditingController _extIdCtrl = TextEditingController();
+  bool _pairing = false;
+
+  @override
+  void dispose() {
+    _extIdCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pairExtensionId() async {
+    final id = _extIdCtrl.text.trim();
+    if (id.isEmpty) return;
+    setState(() => _pairing = true);
+    final res = await NativeHostService.syncManifestsAndRegistry(
+      addChromiumExtensionId: id,
+    );
+    if (!mounted) return;
+    setState(() {
+      _pairing = false;
+      _statusMsg = res.message;
+      if (res.ok) _extIdCtrl.clear();
+    });
+  }
 
   Future<String?> _findWindowsBrowserExe(String exeName) async {
     final pf = Platform.environment['ProgramFiles'] ?? r'C:\Program Files';
@@ -300,7 +324,7 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                 _stepRow(
                   cs,
                   '3',
-                  'Click "Load unpacked" → press Ctrl + V → Select Folder. The status above will turn green immediately!',
+                  'Click "Load unpacked" → press Ctrl + V → Select Folder. Then open the PakDM Companion icon, copy its Extension ID, and paste it below to authorize Native Messaging.',
                 ),
                 const SizedBox(height: 12),
                 Wrap(
@@ -352,6 +376,31 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                       ),
                   ],
                 ),
+                if (Platform.isWindows) ...[
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _extIdCtrl,
+                          enabled: !_pairing,
+                          decoration: const InputDecoration(
+                            labelText: 'Pair Unpacked Chrome / Edge Extension ID',
+                            hintText: '32-char ID copied from PakDM Companion popup',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          onSubmitted: (_) => _pairExtensionId(),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.tonal(
+                        onPressed: _pairing ? null : _pairExtensionId,
+                        child: const Text('Pair'),
+                      ),
+                    ],
+                  ),
+                ],
                 if (_statusMsg != null) ...[
                   const SizedBox(height: 10),
                   Text(
@@ -365,7 +414,7 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                 ],
                 const SizedBox(height: 10),
                 Text(
-                  'Tip: Once our Chrome Web Store listing is approved, future updates will auto-prompt "Enable extension" in every browser like IDM.',
+                  'Firefox connects automatically via pakdm@madreesdigipro.com. Chrome / Edge extensions installed from official Web Stores will pair automatically once published.',
                   style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
                 ),
               ] else ...[

@@ -142,9 +142,10 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
       });
     } catch (e) {
       if (!mounted) return;
+      final classified = MediaService.classifyYtDlpError(e.toString());
       setState(() {
         _loading = false;
-        _error = e.toString();
+        _error = classified.userMessage;
       });
     }
   }
@@ -545,6 +546,23 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
                     'Select Resolution & Size:',
                     style: TextStyle(fontWeight: FontWeight.w500),
                   ),
+                  if (MediaService.classifyYouTubeUrl(_urlCtrl.text.trim())
+                      .hasOpenablePlaylist) ...[
+                    const SizedBox(height: 6),
+                    ActionChip(
+                      avatar: const Icon(Icons.playlist_play_rounded, size: 18),
+                      label: const Text('Open full playlist instead?'),
+                      onPressed: () {
+                        final pl = MediaService.classifyYouTubeUrl(
+                          _urlCtrl.text.trim(),
+                        ).canonicalPlaylistUrl;
+                        if (pl != null) {
+                          _urlCtrl.text = pl;
+                          _inspect();
+                        }
+                      },
+                    ),
+                  ],
                   const SizedBox(height: 6),
                   RadioGroup<int>(
                     groupValue: _selectedFormatIdx,

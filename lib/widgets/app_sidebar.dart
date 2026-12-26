@@ -10,7 +10,6 @@ class AppSidebar extends StatelessWidget {
     required this.proMode,
     required this.vaultUnlocked,
     required this.onOpenMediaDownloader,
-    required this.onOpenConverter,
     required this.onOpenSniffer,
     required this.onOpenRemoteZip,
     required this.onOpenHandoff,
@@ -27,7 +26,6 @@ class AppSidebar extends StatelessWidget {
   final bool proMode;
   final bool vaultUnlocked;
   final VoidCallback onOpenMediaDownloader;
-  final VoidCallback onOpenConverter;
   final VoidCallback onOpenSniffer;
   final VoidCallback onOpenRemoteZip;
   final VoidCallback onOpenHandoff;
@@ -110,12 +108,6 @@ class AppSidebar extends StatelessWidget {
             label: 'Video & Playlists',
             compact: compact,
             onTap: onOpenMediaDownloader,
-          ),
-          _SidebarItem(
-            icon: Icons.transform_rounded,
-            label: 'Media Converter',
-            compact: compact,
-            onTap: onOpenConverter,
           ),
           _SidebarItem(
             icon: vaultUnlocked

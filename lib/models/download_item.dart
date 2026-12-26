@@ -6,6 +6,13 @@ enum DownloadItemStatus {
   failed,
 }
 
+enum TaskKind {
+  http,
+  media,
+  torrent,
+  saf,
+}
+
 enum DownloadCategory {
   all('All', ''),
   video('Video', 'mp4,mkv,webm,avi,mov,flv,m3u8'),
@@ -57,6 +64,13 @@ class SegmentInfo {
     );
   }
 
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'start': start,
+        'pos': pos,
+        'end': end,
+      };
+
   double get fraction {
     final len = end - start;
     if (len <= 0) return 0;
@@ -91,6 +105,13 @@ class DownloadItem {
   String? playlistId;
   String? playlistTitle;
   String? videoId;
+  TaskKind taskKind;
+  String? etag;
+  String? lastModified;
+  bool isWeakEtag;
+  List<int>? torrentOnlyFiles;
+  double seedRatioLimit;
+  String? interruptionReason;
   List<SegmentInfo> segments;
   final DateTime createdAt;
 
@@ -121,6 +142,13 @@ class DownloadItem {
     this.playlistId,
     this.playlistTitle,
     this.videoId,
+    this.taskKind = TaskKind.http,
+    this.etag,
+    this.lastModified,
+    this.isWeakEtag = false,
+    this.torrentOnlyFiles,
+    this.seedRatioLimit = 0.0,
+    this.interruptionReason,
     this.segments = const [],
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
@@ -179,6 +207,14 @@ class DownloadItem {
         'playlistId': playlistId,
         'playlistTitle': playlistTitle,
         'videoId': videoId,
+        'taskKind': taskKind.name,
+        'etag': etag,
+        'lastModified': lastModified,
+        'isWeakEtag': isWeakEtag,
+        'torrentOnlyFiles': torrentOnlyFiles,
+        'seedRatioLimit': seedRatioLimit,
+        'interruptionReason': interruptionReason,
+        'segments': segments.map((s) => s.toJson()).toList(),
         'createdAt': createdAt.toIso8601String(),
       };
 
@@ -222,8 +258,48 @@ class DownloadItem {
       playlistId: json['playlistId']?.toString(),
       playlistTitle: json['playlistTitle']?.toString(),
       videoId: json['videoId']?.toString(),
+      taskKind: _parseTaskKind(json),
+      etag: json['etag']?.toString(),
+      lastModified: json['lastModified']?.toString(),
+      isWeakEtag: json['isWeakEtag'] as bool? ?? false,
+      torrentOnlyFiles: (json['torrentOnlyFiles'] is List)
+          ? (json['torrentOnlyFiles'] as List)
+              .whereType<num>()
+              .map((n) => n.toInt())
+              .toList()
+          : null,
+      seedRatioLimit: (json['seedRatioLimit'] as num?)?.toDouble() ?? 0.0,
+      interruptionReason: json['interruptionReason']?.toString(),
+      segments: (json['segments'] is List)
+          ? (json['segments'] as List)
+              .whereType<Map<String, dynamic>>()
+              .map(SegmentInfo.fromJson)
+              .toList()
+          : const [],
       createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ??
           DateTime.now(),
     );
+  }
+
+  static TaskKind _parseTaskKind(Map<String, dynamic> json) {
+    final raw = json['taskKind']?.toString();
+    if (raw != null && raw.isNotEmpty) {
+      return TaskKind.values.firstWhere(
+        (k) => k.name == raw,
+        orElse: () => TaskKind.http,
+      );
+    }
+    final u = (json['url'] ?? '').toString().toLowerCase();
+    if (u.startsWith('magnet:') || u.endsWith('.torrent')) {
+      return TaskKind.torrent;
+    }
+    final sp = (json['sourcePageUrl'] ?? '').toString().toLowerCase();
+    if (sp.contains('youtube.com') ||
+        sp.contains('youtu.be') ||
+        u.contains('.m3u8') ||
+        u.contains('hls_playlist')) {
+      return TaskKind.media;
+    }
+    return TaskKind.http;
   }
 }

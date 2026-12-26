@@ -139,7 +139,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _error = e.toString());
+      setState(() => _error = MediaService.classifyYtDlpError(e.toString()).userMessage);
     } finally {
       if (mounted) setState(() => _loading = false);
     }

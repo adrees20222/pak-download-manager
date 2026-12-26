@@ -1,15 +1,32 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-/// Token-protected localhost-only IPC server for browser Native Messaging (`pak-nmhost`).
-/// Rejects web `Origin` headers, validates `Host`, and requires `X-Pak-Token`.
+/// Token-protected localhost-only IPC server for PakDM internal multi-window
+/// popups and the Native Messaging bridge (`pak-nmhost`).
+///
+/// Security guarantees:
+///  - Binds strictly to `127.0.0.1` (loopback only).
+///  - Rejects any request carrying a browser `Origin` header (`403 Forbidden`)
+///    to prevent DNS rebinding and unauthorized third-party browser extensions.
+///  - Requires constant-time verified `X-Pak-Token` on ALL endpoints.
+///  - Enforces 64 KiB body cap, Protocol v3 versioning, and `requestId`
+///    idempotency/deduplication on `/v3/rpc`.
 class LocalIpcServer {
   static const int port = 41788;
+  static const int protocolVersion = 3;
+  static const int maxBodyBytes = 64 * 1024;
+  static const int _maxDedupIds = 256;
+
   HttpServer? _server;
   String _token = '';
+  int _boundPort = port;
+  final LinkedHashMap<String, String> _recentRequestTasks =
+      LinkedHashMap<String, String>();
 
   final void Function(Map<String, dynamic> payload) onCapture;
+  final Future<Map<String, dynamic>> Function(Map<String, dynamic> rpc)? onRpc;
   final Map<String, dynamic> Function()? getConfig;
   final void Function()? onExtensionPing;
   final List<Map<String, dynamic>> Function()? getTasks;
@@ -17,19 +34,27 @@ class LocalIpcServer {
 
   LocalIpcServer({
     required this.onCapture,
+    this.onRpc,
     this.getConfig,
     this.onExtensionPing,
     this.getTasks,
     this.onWindowAction,
   });
 
-  Future<void> start() async {
+  int get boundPort => _boundPort;
+  String get token => _token;
+
+  Future<void> start({int? listenPort, String? overrideToken}) async {
     if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
       return;
     }
-    _token = await _ensureToken();
+    _token = overrideToken ?? await _ensureToken();
     try {
-      _server = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
+      _server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        listenPort ?? port,
+      );
+      _boundPort = _server!.port;
       _server!.listen(_handleRequest);
     } catch (_) {
       // Port may already be bound by another instance or test runner.
@@ -45,7 +70,8 @@ class LocalIpcServer {
       base = '$home/.local/share';
     }
     return File(
-        '$base${Platform.pathSeparator}pak_download_manager${Platform.pathSeparator}ipc_token');
+      '$base${Platform.pathSeparator}pak_download_manager${Platform.pathSeparator}ipc_token',
+    );
   }
 
   static Future<String> readToken() async {
@@ -70,75 +96,184 @@ class LocalIpcServer {
     return hex;
   }
 
+  Future<String?> _readBoundedBody(HttpRequest req) async {
+    final chunks = <int>[];
+    var total = 0;
+    var exceeded = false;
+    await for (final chunk in req) {
+      total += chunk.length;
+      if (total > maxBodyBytes) {
+        exceeded = true;
+        if (total > maxBodyBytes * 4) break;
+        continue;
+      }
+      chunks.addAll(chunk);
+    }
+    if (exceeded) return null;
+    return utf8.decode(chunks);
+  }
+
+  void _recordRequestId(String requestId, String taskId) {
+    if (requestId.isEmpty) return;
+    _recentRequestTasks.remove(requestId);
+    _recentRequestTasks[requestId] = taskId;
+    while (_recentRequestTasks.length > _maxDedupIds) {
+      _recentRequestTasks.remove(_recentRequestTasks.keys.first);
+    }
+  }
+
+  Future<void> _sendJson(
+    HttpResponse res,
+    int statusCode,
+    Map<String, dynamic> body,
+  ) async {
+    res.statusCode = statusCode;
+    res.headers.contentType = ContentType.json;
+    res.write(jsonEncode(body));
+    await res.close();
+  }
+
   Future<void> _handleRequest(HttpRequest req) async {
     try {
-      // Block DNS rebinding and cross-origin browser requests.
+      // Block DNS rebinding: Host must match 127.0.0.1:<boundPort>.
       final host = req.headers.value(HttpHeaders.hostHeader) ?? '';
-      if (host != '127.0.0.1:$port') {
-        req.response.statusCode = HttpStatus.forbidden;
-        await req.response.close();
-        return;
-      }
-      final origin = req.headers.value('origin') ?? '';
-      final isExtension = origin.startsWith('chrome-extension://') ||
-          origin.startsWith('moz-extension://');
-      if (isExtension) {
-        onExtensionPing?.call();
-      }
-      if (origin.isNotEmpty && !isExtension) {
+      if (host != '127.0.0.1:$_boundPort') {
         req.response.statusCode = HttpStatus.forbidden;
         await req.response.close();
         return;
       }
 
-      if (!isExtension) {
-        final provided = req.headers.value('x-pak-token') ?? '';
-        if (!_constantTimeEquals(provided, _token)) {
-          req.response.statusCode = HttpStatus.unauthorized;
-          await req.response.close();
+      // Reject ALL requests carrying a browser Origin header (web pages OR
+      // arbitrary third-party extensions). Legitimate native clients
+      // (`pak-nmhost`, internal desktop windows) never send Origin and always
+      // authenticate with `X-Pak-Token`.
+      final origin = req.headers.value('origin') ?? '';
+      if (origin.isNotEmpty) {
+        req.response.statusCode = HttpStatus.forbidden;
+        await req.response.close();
+        return;
+      }
+
+      final provided = req.headers.value('x-pak-token') ?? '';
+      if (!_constantTimeEquals(provided, _token)) {
+        req.response.statusCode = HttpStatus.unauthorized;
+        await req.response.close();
+        return;
+      }
+
+      if (req.method == 'POST' && req.uri.path == '/v3/rpc') {
+        final rawBody = await _readBoundedBody(req);
+        if (rawBody == null) {
+          await _sendJson(req.response, HttpStatus.requestEntityTooLarge, {
+            'ok': false,
+            'protocolVersion': protocolVersion,
+            'status': 'ERROR',
+            'errorCode': 'PAYLOAD_TOO_LARGE',
+            'message': 'Request body exceeds 64 KiB.',
+          });
           return;
         }
+        final decoded = jsonDecode(rawBody);
+        if (decoded is! Map<String, dynamic>) {
+          await _sendJson(req.response, HttpStatus.badRequest, {
+            'ok': false,
+            'protocolVersion': protocolVersion,
+            'status': 'ERROR',
+            'errorCode': 'INVALID_REQUEST',
+            'message': 'JSON object expected.',
+          });
+          return;
+        }
+
+        final ver = (decoded['protocolVersion'] as num?)?.toInt();
+        if (ver != protocolVersion) {
+          await _sendJson(req.response, HttpStatus.badRequest, {
+            'ok': false,
+            'protocolVersion': protocolVersion,
+            'status': 'ERROR',
+            'errorCode': 'PROTOCOL_MISMATCH',
+            'message': 'Expected protocolVersion $protocolVersion.',
+          });
+          return;
+        }
+
+        final action = (decoded['action'] ?? '').toString();
+        final requestId = (decoded['requestId'] ?? '').toString().trim();
+        onExtensionPing?.call();
+
+        if (action == 'enqueueDownload' &&
+            requestId.isNotEmpty &&
+            _recentRequestTasks.containsKey(requestId)) {
+          await _sendJson(req.response, HttpStatus.ok, {
+            'ok': true,
+            'protocolVersion': protocolVersion,
+            'status': 'DUPLICATE_REQUEST',
+            'taskId': _recentRequestTasks[requestId],
+            'errorCode': 'DUPLICATE_REQUEST',
+            'message': 'Request already accepted.',
+          });
+          return;
+        }
+
+        if (onRpc == null) {
+          await _sendJson(req.response, HttpStatus.serviceUnavailable, {
+            'ok': false,
+            'protocolVersion': protocolVersion,
+            'status': 'ERROR',
+            'errorCode': 'APP_NOT_READY',
+            'message': 'Desktop RPC handler not ready.',
+          });
+          return;
+        }
+
+        final rpcResp = await onRpc!(decoded);
+        if (action == 'enqueueDownload' &&
+            rpcResp['ok'] == true &&
+            rpcResp['taskId'] != null) {
+          _recordRequestId(requestId, rpcResp['taskId'].toString());
+        }
+        await _sendJson(req.response, HttpStatus.ok, rpcResp);
+        return;
       }
 
       if (req.method == 'GET' && req.uri.path == '/config') {
         final cfg = getConfig?.call() ?? <String, dynamic>{};
-        req.response.statusCode = HttpStatus.ok;
-        req.response.headers.contentType = ContentType.json;
-        req.response.write(jsonEncode(cfg));
-        await req.response.close();
+        await _sendJson(req.response, HttpStatus.ok, cfg);
         return;
       }
 
       if (req.method == 'GET' && req.uri.path == '/tasks') {
         final tasks = getTasks?.call() ?? const <Map<String, dynamic>>[];
-        req.response.statusCode = HttpStatus.ok;
-        req.response.headers.contentType = ContentType.json;
-        req.response.write(jsonEncode({'ok': true, 'tasks': tasks}));
-        await req.response.close();
+        await _sendJson(req.response, HttpStatus.ok, {'ok': true, 'tasks': tasks});
         return;
       }
 
       if (req.method == 'POST' && req.uri.path == '/action') {
-        final body = await utf8.decoder.bind(req).join();
+        final body = await _readBoundedBody(req);
+        if (body == null) {
+          req.response.statusCode = HttpStatus.requestEntityTooLarge;
+          await req.response.close();
+          return;
+        }
         final decoded = jsonDecode(body);
         if (decoded is Map<String, dynamic>) {
           onWindowAction?.call(decoded);
-          req.response.statusCode = HttpStatus.ok;
-          req.response.headers.contentType = ContentType.json;
-          req.response.write('{"ok":true}');
-          await req.response.close();
+          await _sendJson(req.response, HttpStatus.ok, {'ok': true});
           return;
         }
       }
 
       if (req.method == 'POST' && req.uri.path == '/capture') {
-        final body = await utf8.decoder.bind(req).join();
+        final body = await _readBoundedBody(req);
+        if (body == null) {
+          req.response.statusCode = HttpStatus.requestEntityTooLarge;
+          await req.response.close();
+          return;
+        }
         final decoded = jsonDecode(body);
         if (decoded is Map<String, dynamic>) {
           onCapture(decoded);
-          req.response.statusCode = HttpStatus.ok;
-          req.response.write('{"ok":true}');
-          await req.response.close();
+          await _sendJson(req.response, HttpStatus.ok, {'ok': true});
           return;
         }
       }
@@ -146,8 +281,15 @@ class LocalIpcServer {
       req.response.statusCode = HttpStatus.badRequest;
       await req.response.close();
     } catch (_) {
-      req.response.statusCode = HttpStatus.internalServerError;
-      await req.response.close();
+      try {
+        await _sendJson(req.response, HttpStatus.internalServerError, {
+          'ok': false,
+          'protocolVersion': protocolVersion,
+          'status': 'ERROR',
+          'errorCode': 'INTERNAL_ERROR',
+          'message': 'Internal desktop IPC error.',
+        });
+      } catch (_) {}
     }
   }
 

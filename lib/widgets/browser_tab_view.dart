@@ -6,6 +6,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:pak_download_manager/services/browser_sniffer_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 
@@ -45,8 +46,67 @@ class _BrowserTabViewState extends State<BrowserTabView> {
   int _activeIndex = 0;
   int _nextTabId = 1;
   final TextEditingController _urlCtrl = TextEditingController();
-  bool _adBlockEnabled = true;
+  BrowserShieldMode _shieldMode = BrowserShieldMode.standard;
   int _blockedAdsCount = 0;
+  bool _webView2Missing = false;
+
+  bool _isShieldActiveFor(String pageUrl) =>
+      BrowserSnifferService.effectiveShieldMode(pageUrl, _shieldMode) !=
+      BrowserShieldMode.off;
+
+  bool _isStrictShieldFor(String pageUrl) =>
+      BrowserSnifferService.effectiveShieldMode(pageUrl, _shieldMode) ==
+      BrowserShieldMode.strict;
+
+  Future<void> _zapBlockingOverlay() async {
+    final ctrl = _activeTab.webCtrl;
+    if (ctrl == null || _activeTab.url.isEmpty) return;
+    try {
+      final res = await ctrl.evaluateJavascript(
+        source: BrowserSnifferService.overlayZapperJs,
+      );
+      final count = (res is num) ? res.toInt() : int.tryParse('$res') ?? 0;
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            count > 0
+                ? 'Hid $count blocking overlay(s) on this page.'
+                : 'No blocking full-screen overlay detected.',
+          ),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } catch (_) {}
+  }
+
+  Future<bool> _confirmDangerousDownload(String pageUrl, String nameOrUrl) async {
+    final host = Uri.tryParse(pageUrl)?.host ?? pageUrl;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.warning_amber_rounded, color: Colors.orange, size: 32),
+        title: const Text('Executable File Warning'),
+        content: Text(
+          'The page "$host" triggered an executable download:\n\n'
+          '$nameOrUrl\n\n'
+          'Executable files from untrusted sites or ad redirects can harm your device. '
+          'Only continue if you trust this download source.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Download Anyway'),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
   final List<(String, String)> _bookmarks = [
     ('YouTube', 'https://m.youtube.com'),
     ('Instagram', 'https://www.instagram.com'),
@@ -66,6 +126,15 @@ class _BrowserTabViewState extends State<BrowserTabView> {
       title: startUrl.isEmpty ? 'Browser Home' : 'Loading...',
     ));
     _urlCtrl.text = startUrl;
+    if (!kIsWeb &&
+        Platform.isWindows &&
+        !Platform.environment.containsKey('FLUTTER_TEST')) {
+      WebViewEnvironment.getAvailableVersion().then((ver) {
+        if (mounted && (ver == null || ver.trim().isEmpty)) {
+          setState(() => _webView2Missing = true);
+        }
+      }).catchError((_) {});
+    }
   }
 
   @override
@@ -376,6 +445,44 @@ class _BrowserTabViewState extends State<BrowserTabView> {
       );
     }
 
+    if (_webView2Missing) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.web_asset_off_rounded, size: 48),
+                const SizedBox(height: 12),
+                const Text(
+                  'Microsoft Edge WebView2 Runtime Required',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'PakDM Built-in Browser uses Microsoft Edge WebView2 on Windows. '
+                  'Install the free official runtime and restart PakDM.',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  onPressed: () => DeveloperAboutDialog.openUrl(
+                    context,
+                    'https://go.microsoft.com/fwlink/p/?LinkId=2124703',
+                  ),
+                  icon: const Icon(Icons.open_in_new),
+                  label: const Text('Download WebView2 Runtime'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     final tab = _activeTab;
     return Column(
       children: [
@@ -462,19 +569,28 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                 ),
               ),
               PopupMenuButton<String>(
-                tooltip: _adBlockEnabled
-                    ? 'Ad-Blocker ON ($_blockedAdsCount blocked)'
-                    : 'Ad-Blocker OFF',
+                tooltip:
+                    'Shield: ${_shieldMode.label} ($_blockedAdsCount blocked)',
                 icon: Icon(
-                  _adBlockEnabled ? Icons.shield : Icons.shield_outlined,
+                  _shieldMode == BrowserShieldMode.off
+                      ? Icons.shield_outlined
+                      : (_shieldMode == BrowserShieldMode.strict
+                          ? Icons.verified_user_rounded
+                          : Icons.shield),
                   size: 20,
-                  color: _adBlockEnabled ? const Color(0xFF0E7C5B) : null,
+                  color: _shieldMode == BrowserShieldMode.off
+                      ? null
+                      : const Color(0xFF0E7C5B),
                 ),
                 onSelected: (choice) {
                   final host = Uri.tryParse(tab.url)?.host.toLowerCase() ?? '';
                   setState(() {
-                    if (choice == 'toggle_global') {
-                      _adBlockEnabled = !_adBlockEnabled;
+                    if (choice == 'mode_standard') {
+                      _shieldMode = BrowserShieldMode.standard;
+                    } else if (choice == 'mode_strict') {
+                      _shieldMode = BrowserShieldMode.strict;
+                    } else if (choice == 'mode_off') {
+                      _shieldMode = BrowserShieldMode.off;
                     } else if (choice == 'toggle_site' && host.isNotEmpty) {
                       if (BrowserSnifferService.allowedExceptions.contains(host)) {
                         BrowserSnifferService.allowedExceptions.remove(host);
@@ -490,26 +606,49 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                   final siteWhitelisted = host.isNotEmpty &&
                       BrowserSnifferService.allowedExceptions.contains(host);
                   return [
-                    PopupMenuItem(
-                      value: 'toggle_global',
-                      child: Text(
-                        _adBlockEnabled
-                            ? 'Disable Ad-Blocker ($_blockedAdsCount blocked)'
-                            : 'Enable Ad-Blocker',
-                      ),
+                    CheckedPopupMenuItem(
+                      value: 'mode_standard',
+                      checked: _shieldMode == BrowserShieldMode.standard,
+                      child: const Text('Shield: Standard (Balanced)'),
                     ),
+                    CheckedPopupMenuItem(
+                      value: 'mode_strict',
+                      checked: _shieldMode == BrowserShieldMode.strict,
+                      child: const Text('Shield: Strict (Aggressive)'),
+                    ),
+                    CheckedPopupMenuItem(
+                      value: 'mode_off',
+                      checked: _shieldMode == BrowserShieldMode.off,
+                      child: const Text('Shield: Off (Global)'),
+                    ),
+                    const PopupMenuDivider(),
                     if (host.isNotEmpty)
                       PopupMenuItem(
                         value: 'toggle_site',
                         child: Text(
                           siteWhitelisted
-                              ? 'Enable Ad-Block on $host'
-                              : 'Allow Ads on $host',
+                              ? 'Enable Shield on $host'
+                              : 'Turn Shield Off for $host',
                         ),
                       ),
+                    PopupMenuItem(
+                      enabled: false,
+                      child: Text(
+                        Platform.isAndroid
+                            ? 'Blocked: $_blockedAdsCount • Note: Android WebView cannot inspect blob:/redirect sub-chains'
+                            : 'Blocked: $_blockedAdsCount ad/tracker requests',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
                   ];
                 },
               ),
+              if (tab.url.isNotEmpty)
+                IconButton(
+                  tooltip: 'Hide Blocking Overlay (Zapper)',
+                  icon: const Icon(Icons.layers_clear_outlined, size: 20),
+                  onPressed: _zapBlockingOverlay,
+                ),
               if (tab.url.isNotEmpty)
                 IconButton(
                   tooltip: 'Save Offline Study Bundle',
@@ -580,14 +719,16 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                           if (t == _activeTab) _urlCtrl.text = t.url;
                         }
                       });
-                      if (_adBlockEnabled && url != null) {
+                      if (url != null) {
                         final pageUrl = url.toString();
-                        final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
-                        if (host.isEmpty ||
-                            !BrowserSnifferService.allowedExceptions.contains(host)) {
-                          await ctrl.evaluateJavascript(
-                            source: BrowserSnifferService.antiPopunderJs,
-                          ).catchError((_) => null);
+                        if (_isShieldActiveFor(pageUrl)) {
+                          await ctrl
+                              .evaluateJavascript(
+                                source: BrowserSnifferService.buildAntiPopunderJs(
+                                  strict: _isStrictShieldFor(pageUrl),
+                                ),
+                              )
+                              .catchError((_) => null);
                         }
                       }
                     },
@@ -623,17 +764,17 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                     },
                     onLoadStop: (ctrl, url) async {
                       setState(() => t.loading = false);
-                      if (_adBlockEnabled && url != null) {
+                      if (url != null) {
                         final pageUrl = url.toString();
-                        final css = BrowserSnifferService.cosmeticCss(pageUrl);
-                        if (css.isNotEmpty) {
-                          await ctrl.injectCSSCode(source: css);
-                        }
-                        final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
-                        if (host.isEmpty ||
-                            !BrowserSnifferService.allowedExceptions.contains(host)) {
+                        if (_isShieldActiveFor(pageUrl)) {
+                          final css = BrowserSnifferService.cosmeticCss(pageUrl);
+                          if (css.isNotEmpty) {
+                            await ctrl.injectCSSCode(source: css);
+                          }
                           await ctrl.evaluateJavascript(
-                            source: BrowserSnifferService.antiPopunderJs,
+                            source: BrowserSnifferService.buildAntiPopunderJs(
+                              strict: _isStrictShieldFor(pageUrl),
+                            ),
                           );
                         }
                       }
@@ -649,15 +790,13 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                       }
                       final pageHost = Uri.tryParse(t.url)?.host.toLowerCase() ?? '';
                       final targetHost = Uri.tryParse(u)?.host.toLowerCase() ?? '';
-                      final siteWhitelisted = pageHost.isNotEmpty &&
-                          BrowserSnifferService.allowedExceptions.contains(pageHost);
                       final isOAuthPopup = targetHost.contains('accounts.google.') ||
                           targetHost.contains('login.microsoftonline.') ||
                           targetHost.contains('appleid.apple.') ||
                           u.contains('/oauth') ||
                           u.contains('dialog/oauth') ||
                           targetHost == 'github.com' && u.contains('/login');
-                      if (_adBlockEnabled && !siteWhitelisted && !isOAuthPopup) {
+                      if (_isShieldActiveFor(t.url) && !isOAuthPopup) {
                         final isThirdParty = targetHost.isNotEmpty &&
                             pageHost.isNotEmpty &&
                             targetHost != pageHost &&
@@ -684,7 +823,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                         _handleTorrentOrMagnet(u);
                         return NavigationActionPolicy.CANCEL;
                       }
-                      if (_adBlockEnabled &&
+                      if (_isShieldActiveFor(t.url) &&
                           BrowserSnifferService.shouldBlockUrl(
                             u,
                             sourceUrl: t.url,
@@ -697,7 +836,7 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                     },
                     shouldInterceptRequest: (_, req) async {
                       final u = req.url.toString();
-                      if (_adBlockEnabled &&
+                      if (_isShieldActiveFor(t.url) &&
                           BrowserSnifferService.shouldBlockUrl(
                             u,
                             sourceUrl: t.url,
@@ -737,6 +876,25 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                         ).firstMatch(fname);
                         if (m != null) {
                           fname = Uri.decodeComponent(m.group(1)!.trim());
+                        }
+                      }
+                      final displayTarget =
+                          (fname != null && fname.trim().isNotEmpty) ? fname : u;
+                      if (BrowserSnifferService.isDangerousExecutable(displayTarget) ||
+                          BrowserSnifferService.isDangerousExecutable(u)) {
+                        if (!mounted) {
+                          return DownloadStartResponse(
+                            handled: true,
+                            action: DownloadStartResponseAction.CANCEL,
+                          );
+                        }
+                        final allowed =
+                            await _confirmDangerousDownload(t.url, displayTarget);
+                        if (!allowed) {
+                          return DownloadStartResponse(
+                            handled: true,
+                            action: DownloadStartResponseAction.CANCEL,
+                          );
                         }
                       }
                       final cookies = await _readCookiesForUrl(u);

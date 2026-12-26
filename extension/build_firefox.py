@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-Generates a Firefox-compatible MV3 build in build/pakdm-extension-firefox/
-and packages build/pakdm-extension-firefox.zip with manifest.json at the zip root.
+Generates a Firefox-compatible MV3 Thin-Bridge build in
+build/pakdm-extension-firefox/ and packages build/pakdm-extension-firefox.zip
+with manifest.json at the zip root.
 """
 import json
 import shutil
 import zipfile
 from pathlib import Path
 
-SKIP_FILES = {"build_firefox.py", "compile_rules.py", "source_filters.txt"}
+SKIP_FILES = {"build_firefox.py"}
+
 
 def main():
     ext_dir = Path(__file__).resolve().parent
@@ -49,6 +51,7 @@ def main():
 
     print(f"Firefox extension folder: {out_dir}")
     print(f"Firefox extension zip:    {out_zip} ({out_zip.stat().st_size} bytes)")
+
 
 if __name__ == "__main__":
     main()

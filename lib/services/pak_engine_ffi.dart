@@ -31,6 +31,9 @@ typedef _TorrentInspectDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _InitDbNative = Bool Function(Pointer<Utf8>, Pointer<Utf8>);
 typedef _InitDbDart = bool Function(Pointer<Utf8>, Pointer<Utf8>);
 
+typedef _DeleteTaskNative = Bool Function(Uint64);
+typedef _DeleteTaskDart = bool Function(int);
+
 typedef _ListTasksNative = Pointer<Utf8> Function(Pointer<Utf8>, Uint32, Uint32);
 typedef _ListTasksDart = Pointer<Utf8> Function(Pointer<Utf8>, int, int);
 
@@ -51,6 +54,11 @@ typedef _AdblockShouldBlockDart = bool Function(
 typedef _AdblockCosmeticCssNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _AdblockCosmeticCssDart = Pointer<Utf8> Function(Pointer<Utf8>);
 
+typedef _VerifyEd25519Native = Bool Function(
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _VerifyEd25519Dart = bool Function(
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+
 /// Thin Dart FFI wrapper around `pak_ffi` (`rust/pak-ffi`).
 class PakEngineFfi {
   static final PakEngineFfi shared = PakEngineFfi();
@@ -64,12 +72,14 @@ class PakEngineFfi {
   _TorrentStartDart? _torrentStart;
   _TorrentInspectDart? _torrentInspect;
   _InitDbDart? _initDb;
+  _DeleteTaskDart? _deleteTask;
   _ListTasksDart? _listTasks;
   _GetDiagDart? _getDiag;
   _VerifyFileDart? _verifyFile;
   _SafeExtractZipDart? _safeExtractZip;
   _AdblockShouldBlockDart? _adblockShouldBlock;
   _AdblockCosmeticCssDart? _adblockCosmeticCss;
+  _VerifyEd25519Dart? _verifyEd25519;
 
   bool get isAvailable => _lib != null;
 
@@ -112,6 +122,10 @@ class PakEngineFfi {
                   'pak_inspect_torrent');
         } catch (_) {}
         _initDb = lib.lookupFunction<_InitDbNative, _InitDbDart>('pak_init_db');
+        try {
+          _deleteTask = lib.lookupFunction<_DeleteTaskNative, _DeleteTaskDart>(
+              'pak_delete_task');
+        } catch (_) {}
         _listTasks =
             lib.lookupFunction<_ListTasksNative, _ListTasksDart>('pak_list_tasks');
         _getDiag =
@@ -127,6 +141,10 @@ class PakEngineFfi {
           _adblockCosmeticCss = lib.lookupFunction<_AdblockCosmeticCssNative,
               _AdblockCosmeticCssDart>('pak_adblock_cosmetic_css');
         } catch (_) {}
+        try {
+          _verifyEd25519 = lib.lookupFunction<_VerifyEd25519Native,
+              _VerifyEd25519Dart>('pak_verify_ed25519');
+        } catch (_) {}
         _lib = lib;
         return;
       } catch (_) {
@@ -136,6 +154,7 @@ class PakEngineFfi {
   }
 
   int startDownload({
+    int? taskId,
     required String url,
     required String saveDir,
     String? filename,
@@ -152,6 +171,7 @@ class PakEngineFfi {
   }) {
     if (_start == null) return 0;
     final payload = jsonEncode({
+      if (taskId != null && taskId > 0) 'task_id': taskId,
       'url': url,
       'save_dir': saveDir,
       'filename': filename,
@@ -292,6 +312,11 @@ class PakEngineFfi {
     }
   }
 
+  bool deleteTask(int taskId) {
+    if (_deleteTask == null || taskId <= 0) return false;
+    return _deleteTask!(taskId);
+  }
+
   Map<String, dynamic> listTasks({String query = '', int limit = 100, int offset = 0}) {
     if (_listTasks == null || _free == null) {
       return {'ok': false, 'error': 'Native engine not loaded.'};
@@ -394,6 +419,24 @@ class PakEngineFfi {
     } finally {
       malloc.free(uPtr);
       if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  bool verifyEd25519({
+    required String publicKeyHex,
+    required String message,
+    required String signatureHex,
+  }) {
+    if (_verifyEd25519 == null) return false;
+    final pkPtr = publicKeyHex.toNativeUtf8();
+    final msgPtr = message.toNativeUtf8();
+    final sigPtr = signatureHex.toNativeUtf8();
+    try {
+      return _verifyEd25519!(pkPtr, msgPtr, sigPtr);
+    } finally {
+      malloc.free(pkPtr);
+      malloc.free(msgPtr);
+      malloc.free(sigPtr);
     }
   }
 }

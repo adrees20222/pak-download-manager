@@ -81,4 +81,38 @@ void main() {
     final plain = Uint8List.fromList([0xFF, 0xF1, 0x50, 0x80]);
     expect(DownloadController.stripId3v2Prefix(plain), plain);
   });
+
+  test('DownloadItem persists TaskKind, segments, ETag, and torrentOnlyFiles', () {
+    final original = DownloadItem(
+      uiId: 42,
+      url: 'magnet:?xt=urn:btih:abcdef',
+      filename: 'Sample.mkv',
+      saveDir: '/tmp',
+      category: DownloadCategory.video,
+      taskKind: TaskKind.torrent,
+      etag: '"v1-strong"',
+      lastModified: 'Sat, 26 Dec 2026 10:00:00 GMT',
+      isWeakEtag: false,
+      torrentOnlyFiles: const [0, 2],
+      seedRatioLimit: 0.5,
+      interruptionReason: 'network_lost',
+      segments: const [
+        SegmentInfo(id: 0, start: 0, pos: 512, end: 1024),
+        SegmentInfo(id: 1, start: 1024, pos: 1500, end: 2048),
+      ],
+      status: DownloadItemStatus.running,
+    );
+
+    final restored = DownloadItem.fromJson(original.toJson());
+    expect(restored.taskKind, TaskKind.torrent);
+    expect(restored.status, DownloadItemStatus.paused); // running resumes as paused
+    expect(restored.etag, '"v1-strong"');
+    expect(restored.lastModified, 'Sat, 26 Dec 2026 10:00:00 GMT');
+    expect(restored.torrentOnlyFiles, [0, 2]);
+    expect(restored.seedRatioLimit, 0.5);
+    expect(restored.interruptionReason, 'network_lost');
+    expect(restored.segments.length, 2);
+    expect(restored.segments[0].pos, 512);
+    expect(restored.segments[1].pos, 1500);
+  });
 }

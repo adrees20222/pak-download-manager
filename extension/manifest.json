@@ -1,64 +1,32 @@
 {
   "manifest_version": 3,
-  "name": "PakDM — Pak Download Manager Companion",
-  "version": "1.5.1",
-  "description": "PakDM: Catch browser downloads, videos, playlists & torrents with built-in MV3 ad-blocking.",
+  "name": "PakDM Companion — Pak Download Manager Bridge",
+  "version": "1.6.0",
+  "description": "Connects your browser downloads and selected links to the locally installed Pak Download Manager desktop app.",
   "icons": {
     "16": "icon16.png",
     "48": "icon48.png",
     "128": "icon128.png"
   },
   "permissions": [
-    "downloads",
-    "declarativeNetRequest",
     "nativeMessaging",
     "contextMenus",
-    "cookies",
     "activeTab",
-    "scripting",
-    "storage",
-    "webRequest",
-    "tabs"
+    "storage"
   ],
-  "declarative_net_request": {
-    "rule_resources": [
-      {
-        "id": "pakdm_adblock",
-        "enabled": true,
-        "path": "rules/easylist_dnr.json"
-      }
-    ]
-  },
-  "host_permissions": [
-    "<all_urls>"
+  "optional_permissions": [
+    "downloads"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "PakDM",
+    "default_title": "PakDM Companion",
     "default_icon": {
       "16": "icon16.png",
       "48": "icon48.png",
       "128": "icon128.png"
     }
-  },
-  "options_ui": {
-    "page": "popup.html",
-    "open_in_tab": false
-  },
-  "content_scripts": [
-    {
-      "matches": ["<all_urls>"],
-      "js": ["cosmetic.js"],
-      "run_at": "document_start"
-    },
-    {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "css": ["styles.css"],
-      "run_at": "document_idle"
-    }
-  ]
+  }
 }

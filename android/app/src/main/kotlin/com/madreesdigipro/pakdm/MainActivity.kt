@@ -46,9 +46,19 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onDestroy() {
+        DownloadKeepAliveService.onPauseAllRequested = null
+        super.onDestroy()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        DownloadKeepAliveService.onPauseAllRequested = {
+            runOnUiThread {
+                methodChannel?.invokeMethod("pauseAllDownloads", null)
+            }
+        }
         methodChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "getInitialSharedText" -> {

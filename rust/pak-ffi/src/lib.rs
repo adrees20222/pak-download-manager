@@ -6,8 +6,9 @@
 use pak_core::{
     adblock_engine, download_file, extract_remote_zip_entry, list_remote_zip, safe_extract_zip,
     torrent::{download_torrent_with_options, inspect_torrent},
-    verify_file_digests, ArchiveGuardLimits, DownloadConfig, DownloadIdentity, EngineDb,
-    InterruptionReason, ProgressSnapshot, RemoteZipEntry, Segment, TorrentProgress,
+    verify_file_digests, ArchiveGuardLimits, DownloadConfig, DownloadIdentity, DownloadRecord,
+    DownloadStatus, EngineDb, InterruptionReason, ProgressSnapshot, RemoteZipEntry, Segment,
+    TorrentProgress,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -21,6 +22,7 @@ use tokio::sync::mpsc;
 
 #[derive(Deserialize)]
 struct StartRequest {
+    task_id: Option<u64>,
     url: String,
     save_dir: String,
     filename: Option<String>,
@@ -47,6 +49,8 @@ enum FfiEvent {
         speed_bps: u64,
         active_connections: usize,
         segments: Vec<Segment>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        identity: Option<DownloadIdentity>,
     },
     #[serde(rename = "completed")]
     Completed { id: u64, final_path: String },
@@ -120,9 +124,44 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
     };
 
     let defaults = DownloadConfig::default();
+    let persistent_task_id = req.task_id.filter(|&tid| tid > 0).unwrap_or(id);
+    let save_dir_pb = PathBuf::from(&req.save_dir);
+
+    let mut saved_segments = req.saved_segments;
+    let mut expected_identity = req.expected_identity;
+    if saved_segments.as_ref().is_none_or(|s| s.is_empty()) {
+        if let Ok(guard) = host().db.lock() {
+            if let Some(ref db) = *guard {
+                if let Ok(Some((rec, db_id))) = db.get_task(persistent_task_id) {
+                    if rec.url == req.url
+                        && rec.save_dir == save_dir_pb
+                        && !rec.segments.is_empty()
+                    {
+                        saved_segments = Some(rec.segments);
+                        if expected_identity.is_none()
+                            && (db_id.etag.is_some()
+                                || db_id.last_modified.is_some()
+                                || db_id.total_size.is_some())
+                        {
+                            expected_identity = Some(db_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let rec_url = req.url.clone();
+    let rec_save_dir = save_dir_pb.clone();
+    let rec_filename = req
+        .filename
+        .clone()
+        .unwrap_or_else(|| "download.bin".to_string());
+    let rec_sha = req.expected_sha256.clone();
+
     let cfg = DownloadConfig {
         url: req.url,
-        save_dir: PathBuf::from(req.save_dir),
+        save_dir: save_dir_pb,
         filename: req.filename,
         max_connections: req.max_connections.unwrap_or(8),
         speed_limit_bps: req.speed_limit_bps.unwrap_or(0),
@@ -134,15 +173,77 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
         cookies: req.cookies.filter(|s| !s.is_empty()),
         expected_sha256: req.expected_sha256,
         proxy_url: req.proxy_url.filter(|s| !s.is_empty()),
-        expected_identity: req.expected_identity,
-        saved_segments: req.saved_segments,
+        expected_identity,
+        saved_segments,
         target_file,
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ProgressSnapshot>();
     host().rt.spawn(async move {
+        let last_snap = Arc::new(Mutex::new(None::<ProgressSnapshot>));
+        let last_snap_fwd = Arc::clone(&last_snap);
+        let fwd_url = rec_url.clone();
+        let fwd_dir = rec_save_dir.clone();
+        let fwd_name = rec_filename.clone();
+        let fwd_sha = rec_sha.clone();
+
         let forwarder = tokio::spawn(async move {
+            const CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+            const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+            let mut last_cp_at = std::time::Instant::now()
+                .checked_sub(CHECKPOINT_INTERVAL)
+                .unwrap_or_else(std::time::Instant::now);
+            let mut last_cp_bytes: u64 = 0;
+            let mut wrote_initial = false;
+
             while let Some(snap) = rx.recv().await {
+                let should_checkpoint = (!wrote_initial && snap.identity.is_some())
+                    || last_cp_at.elapsed() >= CHECKPOINT_INTERVAL
+                    || snap.downloaded_bytes.saturating_sub(last_cp_bytes) >= CHECKPOINT_BYTES;
+
+                if should_checkpoint {
+                    wrote_initial = true;
+                    last_cp_at = std::time::Instant::now();
+                    last_cp_bytes = snap.downloaded_bytes;
+                    if let Ok(guard) = host().db.lock() {
+                        if let Some(ref db) = *guard {
+                            let rec = DownloadRecord {
+                                id: persistent_task_id,
+                                url: fwd_url.clone(),
+                                filename: fwd_name.clone(),
+                                save_dir: fwd_dir.clone(),
+                                total_size: snap.total_bytes,
+                                downloaded: snap.downloaded_bytes,
+                                resumable: snap
+                                    .identity
+                                    .as_ref()
+                                    .map(|i| i.accept_ranges)
+                                    .unwrap_or(false),
+                                etag: snap
+                                    .identity
+                                    .as_ref()
+                                    .and_then(|i| i.etag.clone())
+                                    .unwrap_or_default(),
+                                last_modified: snap
+                                    .identity
+                                    .as_ref()
+                                    .and_then(|i| i.last_modified.clone())
+                                    .unwrap_or_default(),
+                                expected_sha256: fwd_sha.clone(),
+                                status: DownloadStatus::Running,
+                                error: None,
+                                segments: snap.segments.clone(),
+                                ..Default::default()
+                            };
+                            let _ = db.upsert_task(&rec, snap.identity.as_ref());
+                        }
+                    }
+                }
+
+                if let Ok(mut guard) = last_snap_fwd.lock() {
+                    *guard = Some(snap.clone());
+                }
+
                 push_event(FfiEvent::Progress {
                     id,
                     downloaded_bytes: snap.downloaded_bytes,
@@ -150,6 +251,7 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
                     speed_bps: snap.speed_bps,
                     active_connections: snap.active_connections,
                     segments: snap.segments,
+                    identity: snap.identity,
                 });
             }
         });
@@ -161,17 +263,75 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
             jobs.remove(&id);
         }
 
+        let final_snap = last_snap.lock().ok().and_then(|g| g.clone());
+        let persist_terminal = |status: DownloadStatus, err_msg: Option<String>, clear_segs: bool| {
+            if let Ok(guard) = host().db.lock() {
+                if let Some(ref db) = *guard {
+                    if let Some(ref snap) = final_snap {
+                        let rec = DownloadRecord {
+                            id: persistent_task_id,
+                            url: rec_url.clone(),
+                            filename: rec_filename.clone(),
+                            save_dir: rec_save_dir.clone(),
+                            total_size: snap.total_bytes,
+                            downloaded: if status == DownloadStatus::Completed {
+                                snap.total_bytes.unwrap_or(snap.downloaded_bytes)
+                            } else {
+                                snap.downloaded_bytes
+                            },
+                            resumable: snap
+                                .identity
+                                .as_ref()
+                                .map(|i| i.accept_ranges)
+                                .unwrap_or(false),
+                            etag: snap
+                                .identity
+                                .as_ref()
+                                .and_then(|i| i.etag.clone())
+                                .unwrap_or_default(),
+                            last_modified: snap
+                                .identity
+                                .as_ref()
+                                .and_then(|i| i.last_modified.clone())
+                                .unwrap_or_default(),
+                            expected_sha256: rec_sha.clone(),
+                            status,
+                            error: err_msg,
+                            segments: if clear_segs {
+                                Vec::new()
+                            } else {
+                                snap.segments.clone()
+                            },
+                            ..Default::default()
+                        };
+                        let _ = db.upsert_task(&rec, snap.identity.as_ref());
+                    }
+                }
+            }
+        };
+
         match result {
-            Ok(path) => push_event(FfiEvent::Completed {
-                id,
-                final_path: path.to_string_lossy().into_owned(),
-            }),
-            Err(pak_core::PakError::Cancelled) => push_event(FfiEvent::Cancelled { id }),
+            Ok(path) => {
+                persist_terminal(DownloadStatus::Completed, None, true);
+                push_event(FfiEvent::Completed {
+                    id,
+                    final_path: path.to_string_lossy().into_owned(),
+                });
+            }
+            Err(pak_core::PakError::Cancelled) => {
+                persist_terminal(DownloadStatus::Paused, None, false);
+                push_event(FfiEvent::Cancelled { id });
+            }
             Err(e) => {
                 let reason = e.classify();
+                let clear_segs = matches!(
+                    reason,
+                    InterruptionReason::ServerChangedFile | InterruptionReason::ChecksumMismatch
+                );
+                persist_terminal(DownloadStatus::Failed, Some(e.to_string()), clear_segs);
                 if let Ok(guard) = host().db.lock() {
                     if let Some(ref db) = *guard {
-                        let _ = db.append_diagnostic(id, "failed", &e.to_string());
+                        let _ = db.append_diagnostic(persistent_task_id, "failed", &e.to_string());
                     }
                 }
                 push_event(FfiEvent::Failed {
@@ -337,6 +497,7 @@ pub extern "C" fn pak_start_torrent(json_ptr: *const c_char) -> u64 {
                     speed_bps: tp.speed_bps,
                     active_connections: tp.peers,
                     segments: Vec::new(),
+                    identity: None,
                 });
             }
         });
@@ -397,6 +558,17 @@ pub extern "C" fn pak_init_db(db_path_ptr: *const c_char, legacy_json_ptr: *cons
     } else {
         false
     }
+}
+
+/// Deletes a task record and its saved segments from SQLite.
+#[no_mangle]
+pub extern "C" fn pak_delete_task(task_id: u64) -> bool {
+    if let Ok(guard) = host().db.lock() {
+        if let Some(ref db) = *guard {
+            return db.delete_task(task_id).is_ok();
+        }
+    }
+    false
 }
 
 /// Lists tasks from SQLite as JSON `{ok, tasks?, error?}`.
@@ -525,4 +697,20 @@ pub extern "C" fn pak_adblock_cosmetic_css(url_ptr: *const c_char) -> *mut c_cha
     CString::new(css)
         .unwrap_or_else(|_| CString::new("").unwrap())
         .into_raw()
+}
+
+/// Verifies an Ed25519 signature (`sig_hex`) over UTF-8 `msg` using `pubkey_hex`.
+#[no_mangle]
+pub extern "C" fn pak_verify_ed25519(
+    pubkey_ptr: *const c_char,
+    msg_ptr: *const c_char,
+    sig_ptr: *const c_char,
+) -> bool {
+    if pubkey_ptr.is_null() || msg_ptr.is_null() || sig_ptr.is_null() {
+        return false;
+    }
+    let pk = unsafe { CStr::from_ptr(pubkey_ptr) }.to_string_lossy();
+    let msg = unsafe { CStr::from_ptr(msg_ptr) }.to_bytes();
+    let sig = unsafe { CStr::from_ptr(sig_ptr) }.to_string_lossy();
+    pak_core::rules::verify_ed25519_raw(&pk, msg, &sig)
 }

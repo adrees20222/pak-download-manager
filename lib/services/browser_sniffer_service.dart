@@ -5,6 +5,15 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+enum BrowserShieldMode {
+  standard('Standard'),
+  strict('Strict'),
+  off('Off');
+
+  final String label;
+  const BrowserShieldMode(this.label);
+}
+
 class SniffedMedia {
   final String url;
   final String title;
@@ -39,9 +48,62 @@ class BrowserSnifferService {
     'mgid.com',
     'adsterra.com',
     'onclickads.net',
+    'my.rtmark.net',
+    'llvpn.com',
+    'luugy.com',
+    'ads.mixrootmod.com',
+    'gm.irruptbutment.com',
+    'abscloud.org',
+    'static.nresystems.com',
+    'directyp.org',
+    'vinnyvower.cfd',
+    'potencetoph.cfd',
+    'ixoraarsheen.rest',
   };
 
   static final Set<String> allowedExceptions = <String>{};
+  static final Map<String, BrowserShieldMode> siteShieldOverrides =
+      <String, BrowserShieldMode>{};
+
+  static const Set<String> _dangerousExtensions = {
+    'exe',
+    'msi',
+    'bat',
+    'cmd',
+    'scr',
+    'vbs',
+    'vbe',
+    'ps1',
+    'hta',
+    'com',
+    'pif',
+    'apk',
+  };
+
+  /// Returns true if a filename or download URL points to a runnable executable
+  /// that should trigger a user safety warning before downloading from web pages.
+  static bool isDangerousExecutable(String filenameOrUrl) {
+    final trimmed = filenameOrUrl.trim().toLowerCase();
+    if (trimmed.isEmpty) return false;
+    final clean = trimmed.split('?').first.split('#').first;
+    final dot = clean.lastIndexOf('.');
+    if (dot < 0 || dot == clean.length - 1) return false;
+    final ext = clean.substring(dot + 1);
+    return _dangerousExtensions.contains(ext);
+  }
+
+  static BrowserShieldMode effectiveShieldMode(
+    String pageUrl,
+    BrowserShieldMode globalMode,
+  ) {
+    final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
+    if (host.isNotEmpty) {
+      if (allowedExceptions.contains(host)) return BrowserShieldMode.off;
+      final override = siteShieldOverrides[host];
+      if (override != null) return override;
+    }
+    return globalMode;
+  }
 
   static bool isTorrentOrMagnet(String rawUrl) {
     final lower = rawUrl.trim().toLowerCase();
@@ -87,11 +149,17 @@ class BrowserSnifferService {
     return PakEngineFfi.shared.adblockCosmeticCss(pageUrl);
   }
 
-  /// Anti-popunder & invisible ad-overlay remover injected when Ad-Blocker is ON.
+  /// Anti-popunder & targeted multi-signature ad-overlay remover injected when
+  /// Shield is ON. Preserves legitimate cookie consents, login forms & real CAPTCHAs.
+  static String buildAntiPopunderJs({bool strict = false}) =>
+      antiPopunderJs.replaceAll('__PAKDM_STRICT_MODE__', strict ? 'true' : 'false');
+
   static const String antiPopunderJs = r'''
 (() => {
-  if (window.__pakdmAdShield) return;
+  const STRICT = __PAKDM_STRICT_MODE__;
+  if (window.__pakdmAdShield && window.__pakdmAdShieldStrict === STRICT) return;
   window.__pakdmAdShield = true;
+  window.__pakdmAdShieldStrict = STRICT;
   const pageHost = location.hostname;
   const origOpen = window.open;
   window.open = function(url, target, features) {
@@ -119,19 +187,57 @@ class BrowserSnifferService {
       return null;
     }
   };
+  const isProtectedLegitDialog = (el) => {
+    try {
+      if (el.querySelector('input[type="password"], form[action*="login"], iframe[src*="challenges.cloudflare.com"], iframe[src*="hcaptcha.com"], iframe[src*="recaptcha"]')) {
+        return true;
+      }
+      const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+      if (idCls.includes('cookie') || idCls.includes('consent') || idCls.includes('gdpr') || idCls.includes('onetrust')) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  };
   const cleanOverlays = () => {
     document.querySelectorAll('div,a,iframe').forEach(el => {
       const st = getComputedStyle(el);
       const z = parseInt(st.zIndex || '0', 10);
       if (z >= 999999 && (st.position === 'fixed' || st.position === 'absolute')) {
+        if (isProtectedLegitDialog(el)) return;
         const txt = (el.innerText || '').trim();
-        if (txt === '' && el.offsetWidth >= window.innerWidth * 0.6 && el.offsetHeight >= window.innerHeight * 0.5) {
+        // Signature 1: Invisible full-screen click-hijack trap
+        if (txt === '' && !el.querySelector('input,button,video,form') &&
+            el.offsetWidth >= window.innerWidth * 0.6 && el.offsetHeight >= window.innerHeight * 0.5) {
           el.remove();
+          return;
+        }
+        // Signature 2: Multi-signal fake verification / ad vignette wrapper
+        // (max-int z-index fixed wrapper hosting a sandboxed srcdoc iframe with allow-popups)
+        if (st.position === 'fixed' && z >= 2000000000) {
+          const sdFrame = el.tagName === 'IFRAME'
+            ? (el.hasAttribute('srcdoc') ? el : null)
+            : el.querySelector('iframe[srcdoc]');
+          if (sdFrame) {
+            const sb = (sdFrame.getAttribute('sandbox') || '').toLowerCase();
+            if (sb.includes('allow-popups') || STRICT) {
+              el.remove();
+              return;
+            }
+          }
         }
       }
       if (el.tagName === 'IFRAME') {
         const src = (el.getAttribute('src') || '').toLowerCase();
-        if (src.includes('ads') || src.includes('pop') || src.includes('banner') || src.includes('doubleclick') || src.includes('googlesyndication')) {
+        if (src.includes('ads') || src.includes('pop') || src.includes('banner') ||
+            src.includes('doubleclick') || src.includes('googlesyndication') ||
+            src.includes('rtmark.net') || src.includes('luugy.com')) {
+          el.remove();
+        }
+      }
+      if (STRICT && (st.position === 'fixed' || st.position === 'sticky')) {
+        const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+        if ((idCls.includes('popunder') || idCls.includes('ad-overlay') || idCls.includes('interstitial-ad')) && !isProtectedLegitDialog(el)) {
           el.remove();
         }
       }
@@ -163,6 +269,39 @@ class BrowserSnifferService {
     new MutationObserver(cleanOverlays).observe(document.documentElement, { childList: true, subtree: true });
   }
   setInterval(cleanOverlays, 1200);
+})();
+''';
+
+  /// User-controlled 1-click Overlay Zapper: removes the topmost blocking fixed
+  /// overlay covering the viewport and unlocks page scroll without blind auto-hiding.
+  static const String overlayZapperJs = r'''
+(() => {
+  let removed = 0;
+  const vw = window.innerWidth || 1;
+  const vh = window.innerHeight || 1;
+  const candidates = [];
+  document.querySelectorAll('div, section, aside, iframe, dialog').forEach(el => {
+    try {
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') return;
+      if (st.position !== 'fixed' && st.position !== 'sticky') return;
+      const rect = el.getBoundingClientRect();
+      const areaRatio = (rect.width * rect.height) / (vw * vh);
+      const z = parseInt(st.zIndex || '0', 10) || 0;
+      if (areaRatio >= 0.35 && (z >= 100 || rect.width >= vw * 0.85)) {
+        candidates.push({ el, z, areaRatio });
+      }
+    } catch (_) {}
+  });
+  candidates.sort((a, b) => (b.z - a.z) || (b.areaRatio - a.areaRatio));
+  for (const item of candidates.slice(0, 3)) {
+    item.el.style.setProperty('display', 'none', 'important');
+    item.el.style.setProperty('pointer-events', 'none', 'important');
+    removed++;
+  }
+  if (document.documentElement) document.documentElement.style.overflow = 'auto';
+  if (document.body) document.body.style.overflow = 'auto';
+  return removed;
 })();
 ''';
 

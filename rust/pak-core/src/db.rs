@@ -233,6 +233,109 @@ impl EngineDb {
         Ok(())
     }
 
+    pub fn get_task(
+        &self,
+        task_id: u64,
+    ) -> Result<Option<(DownloadRecord, DownloadIdentity)>, PakError> {
+        let conn = self.conn.lock().map_err(|_| {
+            PakError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "DB lock poisoned",
+            ))
+        })?;
+        let row = conn
+            .query_row(
+                "SELECT id, url, final_url, filename, save_dir, category, total_size, downloaded,
+                        resumable, etag, is_weak_etag, last_modified, expected_sha256, status, error, created_at
+                 FROM tasks WHERE id = ?1",
+                params![task_id as i64],
+                |r| {
+                    let id: i64 = r.get(0)?;
+                    let url: String = r.get(1)?;
+                    let final_url: String = r.get(2)?;
+                    let filename: String = r.get(3)?;
+                    let save_dir: String = r.get(4)?;
+                    let category: String = r.get(5)?;
+                    let total_size: Option<i64> = r.get(6)?;
+                    let downloaded: i64 = r.get(7)?;
+                    let resumable: i32 = r.get(8)?;
+                    let etag: String = r.get(9)?;
+                    let is_weak_etag: i32 = r.get(10)?;
+                    let last_modified: String = r.get(11)?;
+                    let expected_sha256: Option<String> = r.get(12)?;
+                    let status_s: String = r.get(13)?;
+                    let error: Option<String> = r.get(14)?;
+                    let created_at: i64 = r.get(15)?;
+
+                    let rec = DownloadRecord {
+                        id: id.max(0) as u64,
+                        url: url.clone(),
+                        filename,
+                        save_dir: std::path::PathBuf::from(save_dir),
+                        category,
+                        total_size: total_size.map(|v| v.max(0) as u64),
+                        downloaded: downloaded.max(0) as u64,
+                        resumable: resumable != 0,
+                        etag: etag.clone(),
+                        last_modified: last_modified.clone(),
+                        expected_sha256,
+                        status: str_to_status(&status_s),
+                        error,
+                        segments: Vec::new(),
+                        created_at,
+                    };
+                    let identity = DownloadIdentity {
+                        canonical_url: url,
+                        final_url,
+                        total_size: rec.total_size,
+                        etag: if etag.is_empty() { None } else { Some(etag) },
+                        is_weak_etag: is_weak_etag != 0,
+                        last_modified: if last_modified.is_empty() {
+                            None
+                        } else {
+                            Some(last_modified)
+                        },
+                        accept_ranges: rec.resumable,
+                    };
+                    Ok((rec, identity))
+                },
+            )
+            .optional()?;
+
+        let Some((mut rec, identity)) = row else {
+            return Ok(None);
+        };
+
+        let mut seg_stmt = conn.prepare(
+            "SELECT seg_id, start_byte, pos_byte, end_byte FROM segments WHERE task_id = ?1 ORDER BY seg_id ASC",
+        )?;
+        let segs = seg_stmt.query_map(params![rec.id as i64], |sr| {
+            Ok(Segment {
+                id: sr.get::<_, i64>(0)?.max(0) as usize,
+                start: sr.get::<_, i64>(1)?.max(0) as u64,
+                pos: sr.get::<_, i64>(2)?.max(0) as u64,
+                end: sr.get::<_, i64>(3)?.max(0) as u64,
+                busy: false,
+                last_progress_ms: 0,
+            })
+        })?;
+        for s in segs {
+            rec.segments.push(s?);
+        }
+        Ok(Some((rec, identity)))
+    }
+
+    pub fn delete_task(&self, task_id: u64) -> Result<(), PakError> {
+        let conn = self.conn.lock().map_err(|_| {
+            PakError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "DB lock poisoned",
+            ))
+        })?;
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id as i64])?;
+        Ok(())
+    }
+
     pub fn list_tasks(&self, query: Option<&str>, limit: usize, offset: usize) -> Result<Vec<DownloadRecord>, PakError> {
         let conn = self.conn.lock().map_err(|_| {
             PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
@@ -473,6 +576,11 @@ mod tests {
             ..Default::default()
         };
         db.upsert_task(&rec, None).unwrap();
+        let (loaded, loaded_id) = db.get_task(7).unwrap().expect("task 7 should exist");
+        assert_eq!(loaded.segments.len(), 1);
+        assert_eq!(loaded.segments[0].pos, 512);
+        assert_eq!(loaded_id.etag.as_deref(), Some("\"v1\""));
+
         let listed = db.list_tasks(Some("file"), 10, 0).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].segments.len(), 1);
@@ -482,6 +590,9 @@ mod tests {
             .unwrap();
         let diags = db.get_diagnostics(7).unwrap();
         assert!(!diags[0].detail.contains("secret999"));
+
+        db.delete_task(7).unwrap();
+        assert!(db.get_task(7).unwrap().is_none());
 
         db.record_domain_outcome("cdn.example.com", 12, 5_000_000, true)
             .unwrap();

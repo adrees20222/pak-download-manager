@@ -530,6 +530,24 @@ class DownloadController extends ChangeNotifier {
     final limitBps =
         ((speedLimitKbps ?? globalSpeedLimitKbps) * 1024).clamp(0, 1 << 30);
 
+    final isTorrent = trimmedUrl.startsWith('magnet:') ||
+        trimmedUrl.toLowerCase().endsWith('.torrent');
+    final lowerUrl = trimmedUrl.toLowerCase();
+    final isHlsOrDash = lowerUrl.contains('.m3u8') ||
+        lowerUrl.contains('.mpd') ||
+        lowerUrl.contains('hls_playlist') ||
+        lowerUrl.contains('manifest/hls');
+    final isYouTubePage = sourcePageUrl != null &&
+        (sourcePageUrl.contains('youtube.com') ||
+            sourcePageUrl.contains('youtu.be'));
+    final inferredKind = isTorrent
+        ? TaskKind.torrent
+        : (isYouTubePage || isHlsOrDash)
+            ? TaskKind.media
+            : (Platform.isAndroid && !_isDirDirectlyWritable(dir))
+                ? TaskKind.saf
+                : TaskKind.http;
+
     final item = DownloadItem(
       uiId: _nextUiId++,
       url: trimmedUrl,
@@ -549,132 +567,179 @@ class DownloadController extends ChangeNotifier {
       userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
       referer: referer?.trim().isEmpty == true ? null : referer?.trim(),
       cookies: cookies?.trim().isEmpty == true ? null : cookies?.trim(),
+      taskKind: inferredKind,
+      torrentOnlyFiles: torrentOnlyFiles != null ? List<int>.from(torrentOnlyFiles) : null,
       status: (queueOnlyMode || activeCount >= maxParallelDownloads)
           ? DownloadItemStatus.queued
           : DownloadItemStatus.running,
     );
 
+    _items.insert(0, item);
     if (item.status == DownloadItemStatus.queued) {
-      _items.insert(0, item);
       notifyListeners();
       _saveState();
       return item.uiId;
     }
 
-    final isTorrent = trimmedUrl.startsWith('magnet:') ||
-        trimmedUrl.toLowerCase().endsWith('.torrent');
+    _dispatchTask(item, explicitFilename: explicitName != null);
+    return item.uiId;
+  }
 
-    final lowerUrl = trimmedUrl.toLowerCase();
+  static bool _isDirDirectlyWritable(String dirPath) {
+    try {
+      final testDir = Directory(dirPath);
+      if (!testDir.existsSync()) {
+        testDir.createSync(recursive: true);
+      }
+      final probeFile = File('$dirPath${Platform.pathSeparator}.pak_probe');
+      probeFile.writeAsBytesSync(const [0], flush: true);
+      probeFile.deleteSync();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Unified task lifecycle dispatcher used by both `addDownload` and `resumeOrRetry`.
+  void _dispatchTask(DownloadItem item, {bool explicitFilename = true}) {
+    final isDesktop =
+        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+    final lowerUrl = item.url.toLowerCase();
+    final isTorrent = item.taskKind == TaskKind.torrent ||
+        lowerUrl.startsWith('magnet:') ||
+        lowerUrl.endsWith('.torrent');
     final isHlsOrDash = lowerUrl.contains('.m3u8') ||
         lowerUrl.contains('.mpd') ||
         lowerUrl.contains('hls_playlist') ||
         lowerUrl.contains('manifest/hls');
-    final isDesktop =
-        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
-    final isYouTubePage = sourcePageUrl != null &&
-        (sourcePageUrl.contains('youtube.com') ||
-            sourcePageUrl.contains('youtu.be'));
-    final useManagedYtDlp = isDesktop &&
-        ((isYouTubePage && ytDlpFormat != null) || isHlsOrDash);
+    final ytPage = item.sourcePageUrl ??
+        (item.referer != null &&
+                (item.referer!.contains('youtube.com') ||
+                    item.referer!.contains('youtu.be'))
+            ? item.referer
+            : null);
 
+    // 1. Torrent lifecycle (consistent across add, queue, pause, resume)
+    if (isTorrent) {
+      item.taskKind = TaskKind.torrent;
+      if (Platform.isAndroid && !_isDirDirectlyWritable(item.saveDir)) {
+        notifyListeners();
+        _saveState();
+        _startAndroidTorrent(item, onlyFiles: item.torrentOnlyFiles);
+        return;
+      }
+      final engineId = _ffi.startTorrent(
+        source: item.url,
+        saveDir: item.saveDir,
+        onlyFiles: item.torrentOnlyFiles,
+        seedRatioLimit: item.seedRatioLimit,
+      );
+      if (engineId == 0) {
+        item.status = DownloadItemStatus.failed;
+        item.error = _ffi.isAvailable
+            ? 'Could not start torrent download.'
+            : 'BitTorrent requires native engine (pak_ffi).';
+      } else {
+        item.engineId = engineId;
+      }
+      notifyListeners();
+      _saveState();
+      return;
+    }
+
+    // 2. Media lifecycle (YouTube / HLS / DASH)
+    final isYouTubePage = ytPage != null &&
+        (ytPage.contains('youtube.com') || ytPage.contains('youtu.be'));
+    final useManagedYtDlp = isDesktop &&
+        ((isYouTubePage && (item.ytDlpFormat != null || item.taskKind == TaskKind.media)) ||
+            isHlsOrDash);
     if (useManagedYtDlp) {
-      _items.insert(0, item);
+      item.taskKind = TaskKind.media;
       notifyListeners();
       _saveState();
       _startYtDlpDownload(
         item,
-        isHlsOrDash ? trimmedUrl : sourcePageUrl!,
-        isHlsOrDash ? (ytDlpFormat ?? 'bestvideo+bestaudio/best') : ytDlpFormat!,
+        isHlsOrDash ? item.url : ytPage!,
+        isHlsOrDash
+            ? (item.ytDlpFormat ?? 'bestvideo+bestaudio/best')
+            : (item.ytDlpFormat ?? 'bv*+ba/b'),
       );
-      return item.uiId;
+      return;
     }
 
-    if ((!_ffi.isAvailable || isHlsOrDash) && !isTorrent) {
-      _items.insert(0, item);
+    if (!isDesktop &&
+        item.sourcePageUrl != null &&
+        item.sourcePageUrl!.isNotEmpty &&
+        (item.url.contains('googlevideo.com') ||
+            (item.taskKind == TaskKind.media && item.downloadedBytes == 0 && !isHlsOrDash))) {
+      item.taskKind = TaskKind.media;
+      notifyListeners();
+      _saveState();
+      _refreshExpiredMediaAndRetry(item);
+      return;
+    }
+
+    if (!_ffi.isAvailable || isHlsOrDash) {
       notifyListeners();
       _saveState();
       _startDartDownload(item);
-      return item.uiId;
+      return;
     }
 
-    if (Platform.isAndroid && !isTorrent) {
-      bool directWritable = false;
-      try {
-        final testDir = Directory(item.saveDir);
-        if (!testDir.existsSync()) {
-          testDir.createSync(recursive: true);
-        }
-        final probeFile = File('${item.saveDir}${Platform.pathSeparator}.pak_probe');
-        probeFile.writeAsBytesSync(const [0], flush: true);
-        probeFile.deleteSync();
-        directWritable = true;
-      } catch (_) {}
-
-      if (!directWritable) {
-        _items.insert(0, item);
-        notifyListeners();
-        _saveState();
-        _startAndroidScopedDownload(
-          item,
-          resolvedName: explicitName != null ? resolvedName : 'download.bin',
-        );
-        return item.uiId;
-      }
+    // 3. Android SAF scoped storage lifecycle
+    if (Platform.isAndroid &&
+        (item.taskKind == TaskKind.saf || !_isDirDirectlyWritable(item.saveDir))) {
+      item.taskKind = TaskKind.saf;
+      notifyListeners();
+      _saveState();
+      _startAndroidScopedDownload(
+        item,
+        resolvedName:
+            (explicitFilename && item.filename.isNotEmpty) ? item.filename : 'download.bin',
+      );
+      return;
     }
 
-    if (Platform.isAndroid && isTorrent) {
-      bool directWritable = false;
-      try {
-        final testDir = Directory(item.saveDir);
-        if (!testDir.existsSync()) {
-          testDir.createSync(recursive: true);
-        }
-        final probeFile = File('${item.saveDir}${Platform.pathSeparator}.pak_probe');
-        probeFile.writeAsBytesSync(const [0], flush: true);
-        probeFile.deleteSync();
-        directWritable = true;
-      } catch (_) {}
+    // 4. Native Rust HTTP/HTTPS engine with persisted checkpoint & ETag identity
+    final savedSegs = item.segments.isNotEmpty
+        ? item.segments.map((s) => s.toJson()).toList()
+        : null;
+    final expectedId = (savedSegs != null &&
+            (item.etag != null || item.lastModified != null || item.totalBytes != null))
+        ? <String, dynamic>{
+            'canonical_url': item.url,
+            'final_url': item.url,
+            'total_size': item.totalBytes,
+            'etag': item.etag,
+            'is_weak_etag': item.isWeakEtag,
+            'last_modified': item.lastModified,
+            'accept_ranges': true,
+          }
+        : null;
 
-      if (!directWritable) {
-        _items.insert(0, item);
-        notifyListeners();
-        _saveState();
-        _startAndroidTorrent(item, onlyFiles: torrentOnlyFiles);
-        return item.uiId;
-      }
-    }
-
-    final engineId = isTorrent
-        ? _ffi.startTorrent(
-            source: item.url,
-            saveDir: item.saveDir,
-            onlyFiles: torrentOnlyFiles,
-          )
-        : _ffi.startDownload(
-            url: item.url,
-            saveDir: item.saveDir,
-            filename: explicitName != null ? resolvedName : null,
-            maxConnections: item.maxConnections,
-            speedLimitBps: item.speedLimitBps,
-            userAgent: item.userAgent,
-            referer: item.referer,
-            cookies: item.cookies,
-            expectedSha256: item.expectedSha256,
-          );
+    final engineId = _ffi.startDownload(
+      taskId: item.uiId,
+      url: item.url,
+      saveDir: item.saveDir,
+      filename: explicitFilename ? item.filename : null,
+      maxConnections: item.maxConnections,
+      speedLimitBps: item.speedLimitBps,
+      userAgent: item.userAgent,
+      referer: item.referer,
+      cookies: item.cookies,
+      expectedSha256: item.expectedSha256,
+      savedSegments: savedSegs,
+      expectedIdentity: expectedId,
+    );
 
     if (engineId == 0) {
       item.status = DownloadItemStatus.failed;
-      item.error = _ffi.isAvailable
-          ? 'Invalid download URL or parameters.'
-          : 'BitTorrent requires native engine (pak_ffi).';
+      item.error = 'Invalid download URL or parameters.';
     } else {
       item.engineId = engineId;
     }
-
-    _items.insert(0, item);
     notifyListeners();
     _saveState();
-    return item.uiId;
   }
 
   Future<void> _startAndroidTorrent(
@@ -1638,72 +1703,9 @@ class DownloadController extends ChangeNotifier {
 
   void resumeOrRetry(DownloadItem item) {
     item.error = null;
+    item.interruptionReason = null;
     item.status = DownloadItemStatus.running;
-    final isDesktop =
-        Platform.isWindows || Platform.isLinux || Platform.isMacOS;
-    final lowerUrl = item.url.toLowerCase();
-    final isHlsOrDash = lowerUrl.contains('.m3u8') ||
-        lowerUrl.contains('.mpd') ||
-        lowerUrl.contains('hls_playlist') ||
-        lowerUrl.contains('manifest/hls');
-    final ytPage = item.sourcePageUrl ??
-        (item.referer != null &&
-                (item.referer!.contains('youtube.com') ||
-                    item.referer!.contains('youtu.be'))
-            ? item.referer
-            : null);
-
-    if (!isDesktop &&
-        item.sourcePageUrl != null &&
-        item.sourcePageUrl!.isNotEmpty &&
-        (item.url.contains('googlevideo.com') || item.downloadedBytes == 0)) {
-      notifyListeners();
-      _saveState();
-      _refreshExpiredMediaAndRetry(item);
-      return;
-    }
-
-    if (isDesktop &&
-        ((ytPage != null &&
-                (ytPage.contains('youtube.com') ||
-                    ytPage.contains('youtu.be'))) ||
-            isHlsOrDash)) {
-      notifyListeners();
-      _saveState();
-      _startYtDlpDownload(
-        item,
-        isHlsOrDash ? item.url : ytPage!,
-        item.ytDlpFormat ?? 'bv*+ba/b',
-      );
-      return;
-    }
-    if ((!_ffi.isAvailable || isHlsOrDash) &&
-        !item.url.startsWith('magnet:') &&
-        !item.url.toLowerCase().endsWith('.torrent')) {
-      item.downloadedBytes = 0;
-      notifyListeners();
-      _startDartDownload(item);
-      return;
-    }
-    final engineId = _ffi.startDownload(
-      url: item.url,
-      saveDir: item.saveDir,
-      filename: item.filename,
-      maxConnections: item.maxConnections,
-      speedLimitBps: item.speedLimitBps,
-      userAgent: item.userAgent,
-      referer: item.referer,
-      cookies: item.cookies,
-      expectedSha256: item.expectedSha256,
-    );
-    if (engineId == 0) {
-      item.status = DownloadItemStatus.failed;
-      item.error = 'Could not start download.';
-    } else {
-      item.engineId = engineId;
-    }
-    notifyListeners();
-    _saveState();
+    _dispatchTask(item, explicitFilename: item.filename.isNotEmpty);
   }
 
   Future<void> _refreshExpiredMediaAndRetry(DownloadItem item) async {
@@ -1766,6 +1768,7 @@ class DownloadController extends ChangeNotifier {
         File(item.finalPath!).deleteSync();
       } catch (_) {}
     }
+    _ffi.deleteTask(item.uiId);
     _items.removeWhere((e) => e.uiId == item.uiId);
     notifyListeners();
     _saveState();
@@ -2001,6 +2004,14 @@ class DownloadController extends ChangeNotifier {
                 .map(SegmentInfo.fromJson)
                 .toList();
           }
+          final ident = ev['identity'];
+          if (ident is Map<String, dynamic>) {
+            final et = ident['etag']?.toString();
+            final lm = ident['last_modified']?.toString();
+            if (et != null && et.isNotEmpty) item.etag = et;
+            if (lm != null && lm.isNotEmpty) item.lastModified = lm;
+            item.isWeakEtag = ident['is_weak_etag'] as bool? ?? item.isWeakEtag;
+          }
           changed = true;
           break;
         case 'completed':
@@ -2030,7 +2041,32 @@ class DownloadController extends ChangeNotifier {
           item.status = DownloadItemStatus.failed;
           item.speedBps = 0;
           item.activeConnections = 0;
-          item.error = ev['error']?.toString() ?? 'Download failed';
+          final reasonObj = ev['reason'];
+          final reasonKind =
+              reasonObj is Map ? reasonObj['kind']?.toString() : null;
+          item.interruptionReason = reasonKind;
+          if (reasonKind == 'server_changed_file') {
+            item.segments = const [];
+            item.etag = null;
+            item.lastModified = null;
+            item.downloadedBytes = 0;
+            _ffi.deleteTask(item.uiId);
+            item.error =
+                'File changed on server (ETag/Range mismatch). Tap Retry to restart cleanly.';
+          } else if (reasonKind == 'disk_full') {
+            item.error = 'Disk full — free up storage space and retry.';
+          } else if (reasonKind == 'storage_permission_denied') {
+            item.error =
+                'Storage permission denied — reselect download folder in Settings.';
+          } else if (reasonKind == 'checksum_mismatch') {
+            item.segments = const [];
+            item.downloadedBytes = 0;
+            _ffi.deleteTask(item.uiId);
+            item.error =
+                'File checksum verification failed. Tap Retry to re-download.';
+          } else {
+            item.error = ev['error']?.toString() ?? 'Download failed';
+          }
           changed = true;
           shouldSave = true;
           break;

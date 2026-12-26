@@ -9,12 +9,44 @@ import android.content.Context
 import android.content.Intent
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 
+/**
+ * Foreground keep-alive service for active Android downloads.
+ *
+ * Lifecycle guarantees:
+ * - WakeLock & WifiLock are acquired once when activeCount transitions 0 -> 1,
+ *   renewed via a single 45-minute timer only while activeCount > 0, and released
+ *   immediately on activeCount == 0 or service destroy (no per-tick lock churn).
+ * - Notification "Pause All" dispatches [onPauseAllRequested] to Flutter so active
+ *   transfers checkpoint and pause cleanly (preserving .pak.part) before stopping.
+ * - Note (Android 15+): `dataSync` foreground services are subject to the OS
+ *   6-hour/24h runtime quota; multi-hour transfers will migrate to Android 14+
+ *   User-Initiated Data Transfer (UIDT) jobs in a future stage.
+ */
 class DownloadKeepAliveService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var locksAcquired: Boolean = false
+    private var currentActiveCount: Int = 0
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val lockRenewRunnable = object : Runnable {
+        override fun run() {
+            if (isRunning && currentActiveCount > 0) {
+                try {
+                    wakeLock?.let { wl ->
+                        if (wl.isHeld) wl.release()
+                        wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+                    }
+                } catch (_: Exception) {}
+                mainHandler.postDelayed(this, LOCK_RENEW_INTERVAL_MS)
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -28,13 +60,31 @@ class DownloadKeepAliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val action = intent?.action
+        if (action == ACTION_PAUSE_ALL) {
+            onPauseAllRequested?.invoke()
+            currentActiveCount = 0
+            releaseLocks()
             stopSelf()
             return START_NOT_STICKY
         }
+        if (action == ACTION_STOP) {
+            currentActiveCount = 0
+            releaseLocks()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val activeCount = intent?.getIntExtra("activeCount", 1) ?: 1
+        currentActiveCount = activeCount
+        if (activeCount <= 0) {
+            releaseLocks()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         isRunning = true
         ensureChannels(this)
-        val activeCount = intent?.getIntExtra("activeCount", 1) ?: 1
         val title = intent?.getStringExtra("title")
         val progress = intent?.getIntExtra("progress", -1) ?: -1
         val detail = intent?.getStringExtra("detail")
@@ -44,33 +94,41 @@ class DownloadKeepAliveService : Service() {
             buildProgressNotification(this, activeCount, title, progress, detail)
         )
 
-        if (wakeLock == null) {
-            val pm = getSystemService(POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "PakDownloadManager::BackgroundDownloadLock"
-            ).apply {
-                acquire(60 * 60 * 1000L) // max 1h safety timeout
-            }
-        }
-        if (wifiLock == null) {
-            val wm = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
-            @Suppress("DEPRECATION")
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wifiLock = wm?.createWifiLock(mode, "PakDownloadManager::WifiLock")?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
+        if (!locksAcquired) {
+            acquireLocks()
         }
         return START_STICKY
     }
 
-    override fun onDestroy() {
-        isRunning = false
+    private fun acquireLocks() {
+        if (locksAcquired) return
+        locksAcquired = true
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "PakDownloadManager::BackgroundDownloadLock"
+        ).apply {
+            setReferenceCounted(false)
+            acquire(WAKE_LOCK_TIMEOUT_MS)
+        }
+        val wm = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
+        @Suppress("DEPRECATION")
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        wifiLock = wm?.createWifiLock(mode, "PakDownloadManager::WifiLock")?.apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+        mainHandler.removeCallbacks(lockRenewRunnable)
+        mainHandler.postDelayed(lockRenewRunnable, LOCK_RENEW_INTERVAL_MS)
+    }
+
+    private fun releaseLocks() {
+        mainHandler.removeCallbacks(lockRenewRunnable)
+        locksAcquired = false
         try {
             wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Exception) {}
@@ -79,6 +137,12 @@ class DownloadKeepAliveService : Service() {
         } catch (_: Exception) {}
         wakeLock = null
         wifiLock = null
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        currentActiveCount = 0
+        releaseLocks()
         super.onDestroy()
     }
 
@@ -86,10 +150,16 @@ class DownloadKeepAliveService : Service() {
         private const val CHANNEL_ID = "pakdm_bg_downloads"
         private const val EVENTS_CHANNEL_ID = "pakdm_download_events"
         private const val NOTIFICATION_ID = 41788
+        private const val WAKE_LOCK_TIMEOUT_MS = 55 * 60 * 1000L
+        private const val LOCK_RENEW_INTERVAL_MS = 45 * 60 * 1000L
         const val ACTION_STOP = "com.madreesdigipro.pakdm.ACTION_STOP_SERVICE"
+        const val ACTION_PAUSE_ALL = "com.madreesdigipro.pakdm.ACTION_PAUSE_ALL"
 
         @Volatile
         var isRunning: Boolean = false
+
+        @Volatile
+        var onPauseAllRequested: (() -> Unit)? = null
 
         fun buildProgressNotification(
             ctx: Context,
@@ -127,17 +197,19 @@ class DownloadKeepAliveService : Service() {
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-            val stopIntent = Intent(ctx, DownloadKeepAliveService::class.java).apply {
-                action = ACTION_STOP
+            val pauseIntent = Intent(ctx, DownloadKeepAliveService::class.java).apply {
+                action = ACTION_PAUSE_ALL
             }
-            val stopPi = PendingIntent.getService(
+            val pausePi = PendingIntent.getService(
                 ctx,
                 1,
-                stopIntent,
+                pauseIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             @Suppress("DEPRECATION")
-            builder.addAction(0, "Pause / Stop", stopPi)
+            builder.addAction(0, "Pause All", pausePi)
+            @Suppress("DEPRECATION")
+            builder.addAction(0, "Open", pi)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             }
@@ -156,6 +228,12 @@ class DownloadKeepAliveService : Service() {
             progress: Int,
             detail: String
         ) {
+            if (activeCount <= 0) {
+                if (isRunning) {
+                    ctx.stopService(Intent(ctx, DownloadKeepAliveService::class.java))
+                }
+                return
+            }
             if (!isRunning) {
                 val svc = Intent(ctx, DownloadKeepAliveService::class.java).apply {
                     putExtra("activeCount", activeCount)

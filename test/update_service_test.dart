@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -115,6 +116,230 @@ void main() {
       expect(info, isNotNull);
       expect(info!.downloadUrl, endsWith('PakDownloadManager-Setup-v1.0.2.exe'));
       expect(info.assetSize, 20000000);
+    });
+  });
+
+  group('UpdateService safe cryptographic OTA verification', () {
+    test('sha256Hex matches standard NIST vector', () {
+      expect(
+        UpdateService.sha256Hex(utf8.encode('abc')),
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      );
+    });
+
+    test('accepts valid Ed25519 signature + exact size + matching SHA-256', () async {
+      final tmp = await Directory.systemTemp.createTemp('pakdm_ota_ok_');
+      try {
+        final payload = utf8.encode('PAKDM_INSTALLER_PAYLOAD_BYTES');
+        final sha = UpdateService.sha256Hex(payload);
+        final manifestJson = jsonEncode({
+          'version': 'v1.6.0',
+          'assets': {
+            'PakDownloadManager-Setup-v1.6.0.exe': {
+              'size': payload.length,
+              'sha256': sha,
+              'url': 'https://example.com/PakDownloadManager-Setup-v1.6.0.exe',
+            },
+          },
+        });
+        String? launchedPath;
+        final mock = MockClient((req) async {
+          if (req.url.path.endsWith('update-manifest.json')) {
+            return http.Response(manifestJson, 200);
+          }
+          if (req.url.path.endsWith('update-manifest.json.sig')) {
+            return http.Response('valid_sig_hex', 200);
+          }
+          return http.Response.bytes(payload, 200);
+        });
+
+        final outPath = await UpdateService.downloadAndInstall(
+          AppUpdateInfo(
+            tagName: 'v1.6.0',
+            name: 'PakDM 1.6.0',
+            body: 'Hardening',
+            assetName: 'PakDownloadManager-Setup-v1.6.0.exe',
+            assetSize: payload.length,
+            downloadUrl: 'https://example.com/PakDownloadManager-Setup-v1.6.0.exe',
+          ),
+          onProgress: (_, _) {},
+          client: mock,
+          currentVersionOverride: '1.5.1',
+          tempDirOverride: tmp,
+          verifyEd25519Override: (_, msg, sig) =>
+              msg == manifestJson && sig == 'valid_sig_hex',
+          launchInstallerOverride: (p) async => launchedPath = p,
+        );
+
+        expect(launchedPath, outPath);
+        expect(File(outPath).existsSync(), isTrue);
+        expect(File('$outPath.part').existsSync(), isFalse);
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('rejects invalid Ed25519 signature and does not save file', () async {
+      final tmp = await Directory.systemTemp.createTemp('pakdm_ota_sig_');
+      try {
+        final mock = MockClient((req) async {
+          if (req.url.path.endsWith('update-manifest.json')) {
+            return http.Response('{"version":"v1.6.0","assets":{}}', 200);
+          }
+          return http.Response('bad_sig', 200);
+        });
+        await expectLater(
+          UpdateService.downloadAndInstall(
+            const AppUpdateInfo(
+              tagName: 'v1.6.0',
+              name: 'PakDM',
+              body: '',
+              assetName: 'PakDownloadManager-Setup-v1.6.0.exe',
+              assetSize: 10,
+              downloadUrl: 'https://example.com/PakDownloadManager-Setup-v1.6.0.exe',
+            ),
+            onProgress: (_, _) {},
+            client: mock,
+            currentVersionOverride: '1.5.1',
+            tempDirOverride: tmp,
+            verifyEd25519Override: (_, _, _) => false,
+            launchInstallerOverride: (_) async {},
+          ),
+          throwsA(isA<FormatException>()),
+        );
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('rejects truncated download and deletes .part file', () async {
+      final tmp = await Directory.systemTemp.createTemp('pakdm_ota_trunc_');
+      try {
+        final full = utf8.encode('FULL_INSTALLER_DATA_1234567890');
+        final partial = full.sublist(0, 10);
+        final manifestJson = jsonEncode({
+          'version': 'v1.6.0',
+          'assets': {
+            'PakDownloadManager-Setup-v1.6.0.exe': {
+              'size': full.length,
+              'sha256': UpdateService.sha256Hex(full),
+              'url': 'https://example.com/PakDownloadManager-Setup-v1.6.0.exe',
+            },
+          },
+        });
+        final mock = MockClient((req) async {
+          if (req.url.path.endsWith('update-manifest.json')) {
+            return http.Response(manifestJson, 200);
+          }
+          if (req.url.path.endsWith('update-manifest.json.sig')) {
+            return http.Response('ok', 200);
+          }
+          return http.Response.bytes(partial, 200);
+        });
+
+        await expectLater(
+          UpdateService.downloadAndInstall(
+            AppUpdateInfo(
+              tagName: 'v1.6.0',
+              name: 'PakDM',
+              body: '',
+              assetName: 'PakDownloadManager-Setup-v1.6.0.exe',
+              assetSize: full.length,
+              downloadUrl: 'https://example.com/PakDownloadManager-Setup-v1.6.0.exe',
+            ),
+            onProgress: (_, _) {},
+            client: mock,
+            currentVersionOverride: '1.5.1',
+            tempDirOverride: tmp,
+            verifyEd25519Override: (_, _, _) => true,
+            launchInstallerOverride: (_) async {},
+          ),
+          throwsA(isA<HttpException>()),
+        );
+        expect(tmp.listSync(), isEmpty);
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('rejects wrong SHA-256 and deletes .part file', () async {
+      final tmp = await Directory.systemTemp.createTemp('pakdm_ota_sha_');
+      try {
+        final payload = utf8.encode('CORRUPTED_BYTES');
+        final manifestJson = jsonEncode({
+          'version': 'v1.6.0',
+          'assets': {
+            'PakDownloadManager-Setup-v1.6.0.exe': {
+              'size': payload.length,
+              'sha256': '0' * 64,
+              'url': 'https://example.com/PakDownloadManager-Setup-v1.6.0.exe',
+            },
+          },
+        });
+        final mock = MockClient((req) async {
+          if (req.url.path.endsWith('update-manifest.json')) {
+            return http.Response(manifestJson, 200);
+          }
+          if (req.url.path.endsWith('update-manifest.json.sig')) {
+            return http.Response('ok', 200);
+          }
+          return http.Response.bytes(payload, 200);
+        });
+
+        await expectLater(
+          UpdateService.downloadAndInstall(
+            AppUpdateInfo(
+              tagName: 'v1.6.0',
+              name: 'PakDM',
+              body: '',
+              assetName: 'PakDownloadManager-Setup-v1.6.0.exe',
+              assetSize: payload.length,
+              downloadUrl: 'https://example.com/PakDownloadManager-Setup-v1.6.0.exe',
+            ),
+            onProgress: (_, _) {},
+            client: mock,
+            currentVersionOverride: '1.5.1',
+            tempDirOverride: tmp,
+            verifyEd25519Override: (_, _, _) => true,
+            launchInstallerOverride: (_) async {},
+          ),
+          throwsA(isA<FormatException>()),
+        );
+        expect(tmp.listSync(), isEmpty);
+      } finally {
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('rejects insecure HTTP URL and downgrade versions', () async {
+      await expectLater(
+        UpdateService.downloadAndInstall(
+          const AppUpdateInfo(
+            tagName: 'v1.6.0',
+            name: 'PakDM',
+            body: '',
+            assetSize: 10,
+            downloadUrl: 'http://evil.example.com/setup.exe',
+          ),
+          onProgress: (_, _) {},
+          currentVersionOverride: '1.5.1',
+        ),
+        throwsA(isA<ArgumentError>()),
+      );
+      await expectLater(
+        UpdateService.downloadAndInstall(
+          const AppUpdateInfo(
+            tagName: 'v1.5.0',
+            name: 'PakDM',
+            body: '',
+            assetSize: 10,
+            downloadUrl: 'https://example.com/setup.exe',
+          ),
+          onProgress: (_, _) {},
+          currentVersionOverride: '1.5.1',
+        ),
+        throwsA(isA<StateError>()),
+      );
     });
   });
 }
