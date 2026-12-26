@@ -38,7 +38,7 @@ Watch the complete **3-minute animated feature walkthrough & setup guide** (with
 
 **Pak Download Manager (PakDM)** is a modern, open-source, high-speed download accelerator and all-in-one social media downloader built with a **native Rust multi-segment engine** (`pak-core` / `pak-ffi`) and **Flutter UI**. Designed to be ultra-lightweight, completely ad-free, and fully offline (no third-party servers, no accounts, no tracking), PakDM focuses natively on **Windows and Android**.
 
-Whether you want to accelerate large files with up to **32 parallel connections**, grab **watermark-free TikTok videos**, save **YouTube videos, Shorts, playlists & MP3/M4A audio**, download **Instagram Reels, Facebook & X/Twitter videos**, inspect **Remote ZIPs**, or download **BitTorrent / Magnet links** — PakDM handles everything in one clean interface.
+Whether you want to accelerate large files with up to **32 parallel connections**, grab **watermark-free TikTok videos**, save **YouTube videos, Shorts, playlists & MP3/M4A audio**, download **Instagram Reels, Facebook & X/Twitter videos**, or download **BitTorrent / Magnet links** — PakDM handles everything in one clean interface.
 
 ---
 
@@ -93,7 +93,7 @@ Choose the installer for your device from the **[Latest Release (v1.6.1)](https:
 ### 🛡️ Verification, Security & Pro Power Tools
 - **BLAKE3 & SHA-256 File Verifier + Zip-Bomb Guard:** Verify downloaded file checksums in-app and inspect/extract `.zip` archives safely with path-traversal and decompression-ratio protection.
 - **BitTorrent & Magnet Client** (Rust `librqbit` engine) + **Batch Wildcard Grabber** (`[01-20]`, `{a,b,c}`).
-- **Remote ZIP Inspector, Wi-Fi Handoff (QR Share) & Scheduler** (FFmpeg stays bundled internally for automatic HD video+audio merging and MP3/M4A audio extraction).
+- **Wi-Fi Handoff (QR Share) & Scheduler** (FFmpeg stays bundled internally for automatic HD video+audio merging and MP3/M4A audio extraction).
 
 ---
 
@@ -116,7 +116,7 @@ Most users have to install **3 to 4 separate apps** — a paid desktop accelerat
 | **1st-Click Magnet Capture in Browser** | ✅ Click-Hijack Bypass | ❌ | ⚠️ | ❌ |
 | **IDM-Grade Companion Extension (Chrome/Edge/Brave/Firefox)** | ✅ Auto-Connect + Instant Popup + Video Player Pill | ✅ Capture + Video Panel | ✅ Capture Only | ❌ |
 | **BLAKE3 / SHA-256 Verifier & Zip-Bomb Guard** | ✅ Built-in | ❌ | ❌ | ❌ |
-| **Remote ZIP Inspector & Wi-Fi Handoff (QR Share)** | ✅ Built-in | ❌ | ❌ | ❌ |
+| **Wi-Fi Handoff (QR Share)** | ✅ Built-in | ❌ | ❌ | ❌ |
 | **100% Offline & Serverless (Zero Telemetry)** | ✅ Zero Tracking | ✅ | ✅ | ❌ Analytics & Ads |
 
 ---

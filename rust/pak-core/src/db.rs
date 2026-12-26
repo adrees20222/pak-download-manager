@@ -138,7 +138,7 @@ impl EngineDb {
 
     fn init_schema_for_test(&self) -> Result<(), PakError> {
         let conn = self.conn.lock().map_err(|_| {
-            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+            PakError::Io(std::io::Error::other("DB lock poisoned"))
         })?;
         conn.execute_batch(
             "
@@ -175,7 +175,7 @@ impl EngineDb {
 
     pub fn upsert_task(&self, rec: &DownloadRecord, identity: Option<&DownloadIdentity>) -> Result<(), PakError> {
         let mut conn = self.conn.lock().map_err(|_| {
-            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+            PakError::Io(std::io::Error::other("DB lock poisoned"))
         })?;
         let tx = conn.transaction()?;
         let ts = now_ms();
@@ -238,8 +238,7 @@ impl EngineDb {
         task_id: u64,
     ) -> Result<Option<(DownloadRecord, DownloadIdentity)>, PakError> {
         let conn = self.conn.lock().map_err(|_| {
-            PakError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            PakError::Io(std::io::Error::other(
                 "DB lock poisoned",
             ))
         })?;
@@ -327,8 +326,7 @@ impl EngineDb {
 
     pub fn delete_task(&self, task_id: u64) -> Result<(), PakError> {
         let conn = self.conn.lock().map_err(|_| {
-            PakError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            PakError::Io(std::io::Error::other(
                 "DB lock poisoned",
             ))
         })?;
@@ -338,7 +336,7 @@ impl EngineDb {
 
     pub fn list_tasks(&self, query: Option<&str>, limit: usize, offset: usize) -> Result<Vec<DownloadRecord>, PakError> {
         let conn = self.conn.lock().map_err(|_| {
-            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+            PakError::Io(std::io::Error::other("DB lock poisoned"))
         })?;
         let pattern = query
             .map(|q| format!("%{}%", q.trim()))
@@ -402,7 +400,7 @@ impl EngineDb {
 
     pub fn append_diagnostic(&self, task_id: u64, stage: &str, detail: &str) -> Result<(), PakError> {
         let conn = self.conn.lock().map_err(|_| {
-            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+            PakError::Io(std::io::Error::other("DB lock poisoned"))
         })?;
         conn.execute(
             "INSERT INTO diagnostics_events (task_id, ts_ms, stage, detail) VALUES (?1, ?2, ?3, ?4)",
@@ -413,7 +411,7 @@ impl EngineDb {
 
     pub fn get_diagnostics(&self, task_id: u64) -> Result<Vec<DiagnosticEvent>, PakError> {
         let conn = self.conn.lock().map_err(|_| {
-            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+            PakError::Io(std::io::Error::other("DB lock poisoned"))
         })?;
         let mut stmt = conn.prepare(
             "SELECT ts_ms, stage, detail FROM diagnostics_events WHERE task_id = ?1 ORDER BY id ASC",
@@ -434,7 +432,7 @@ impl EngineDb {
 
     pub fn get_optimal_conns(&self, host: &str) -> Result<Option<usize>, PakError> {
         let conn = self.conn.lock().map_err(|_| {
-            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+            PakError::Io(std::io::Error::other("DB lock poisoned"))
         })?;
         let res: Option<i64> = conn
             .query_row(
@@ -454,7 +452,7 @@ impl EngineDb {
         success: bool,
     ) -> Result<(), PakError> {
         let conn = self.conn.lock().map_err(|_| {
-            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+            PakError::Io(std::io::Error::other("DB lock poisoned"))
         })?;
         let ts = now_ms();
         let existing: Option<(i64, i64, i64, i64)> = conn
@@ -513,7 +511,7 @@ impl EngineDb {
         }
         let already = {
             let conn = self.conn.lock().map_err(|_| {
-                PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+                PakError::Io(std::io::Error::other("DB lock poisoned"))
             })?;
             let val: Option<String> = conn
                 .query_row(
@@ -536,7 +534,7 @@ impl EngineDb {
         }
 
         let conn = self.conn.lock().map_err(|_| {
-            PakError::Io(std::io::Error::new(std::io::ErrorKind::Other, "DB lock poisoned"))
+            PakError::Io(std::io::Error::other("DB lock poisoned"))
         })?;
         conn.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('migrated_legacy_json', '1')",

@@ -4,10 +4,10 @@
 #![allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 
 use pak_core::{
-    adblock_engine, download_file, extract_remote_zip_entry, list_remote_zip, safe_extract_zip,
+    adblock_engine, download_file, safe_extract_zip,
     torrent::{download_torrent_with_options, inspect_torrent},
     verify_file_digests, ArchiveGuardLimits, DownloadConfig, DownloadIdentity, DownloadRecord,
-    DownloadStatus, EngineDb, InterruptionReason, ProgressSnapshot, RemoteZipEntry, Segment,
+    DownloadStatus, EngineDb, InterruptionReason, ProgressSnapshot, Segment,
     SpeedLimiter, TorrentProgress,
 };
 use serde::{Deserialize, Serialize};
@@ -64,10 +64,12 @@ enum FfiEvent {
     Cancelled { id: u64 },
 }
 
+type JobControl = (Arc<AtomicBool>, Arc<Notify>);
+
 struct EngineHost {
     rt: Runtime,
     next_id: AtomicU64,
-    jobs: Mutex<HashMap<u64, (Arc<AtomicBool>, Arc<Notify>)>>,
+    jobs: Mutex<HashMap<u64, JobControl>>,
     events: Mutex<VecDeque<FfiEvent>>,
     db: Mutex<Option<EngineDb>>,
     global_limiter: Arc<SpeedLimiter>,
@@ -189,6 +191,7 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
         target_file,
         global_limiter: Some(host().global_limiter.clone()),
         cancel_notify: Some(cancel_notify),
+        task_id: req.task_id,
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ProgressSnapshot>();
@@ -394,61 +397,6 @@ pub extern "C" fn pak_free_string(ptr: *mut c_char) {
             drop(CString::from_raw(ptr));
         }
     }
-}
-
-/// Lists entries inside a remote ZIP URL as JSON `{ok, entries?, error?}`.
-/// Caller must free the returned pointer with `pak_free_string`.
-#[no_mangle]
-pub extern "C" fn pak_list_remote_zip(url_ptr: *const c_char) -> *mut c_char {
-    let json = if url_ptr.is_null() {
-        "{\"ok\":false,\"error\":\"Null URL\"}".to_string()
-    } else {
-        let url = unsafe { CStr::from_ptr(url_ptr) }.to_string_lossy().into_owned();
-        match host().rt.block_on(list_remote_zip(&url)) {
-            Ok(entries) => serde_json::json!({ "ok": true, "entries": entries }).to_string(),
-            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
-        }
-    };
-    CString::new(json)
-        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
-        .into_raw()
-}
-
-#[derive(Deserialize)]
-struct ExtractRequest {
-    url: String,
-    entry: RemoteZipEntry,
-    save_dir: String,
-}
-
-/// Extracts a single entry from a remote ZIP URL. Returns JSON `{ok, path?, error?}`.
-#[no_mangle]
-pub extern "C" fn pak_extract_remote_zip_entry(json_ptr: *const c_char) -> *mut c_char {
-    let json = if json_ptr.is_null() {
-        "{\"ok\":false,\"error\":\"Null payload\"}".to_string()
-    } else {
-        let raw = unsafe { CStr::from_ptr(json_ptr) }.to_string_lossy();
-        match serde_json::from_str::<ExtractRequest>(&raw) {
-            Ok(req) => {
-                match host().rt.block_on(extract_remote_zip_entry(
-                    &req.url,
-                    &req.entry,
-                    &PathBuf::from(req.save_dir),
-                )) {
-                    Ok(p) => serde_json::json!({
-                        "ok": true,
-                        "path": p.to_string_lossy().into_owned()
-                    })
-                    .to_string(),
-                    Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
-                }
-            }
-            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
-        }
-    };
-    CString::new(json)
-        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
-        .into_raw()
 }
 
 #[derive(Deserialize)]

@@ -39,6 +39,8 @@ pub struct DownloadConfig {
     pub global_limiter: Option<Arc<SpeedLimiter>>,
     /// Optional external cancellation wake signal for immediate worker wakeup.
     pub cancel_notify: Option<Arc<Notify>>,
+    /// Optional stable task identifier used to scope `.pak.<task_id>.part` staging files.
+    pub task_id: Option<u64>,
 }
 
 impl std::fmt::Debug for DownloadConfig {
@@ -71,6 +73,7 @@ impl Default for DownloadConfig {
             target_file: None,
             global_limiter: None,
             cancel_notify: None,
+            task_id: None,
         }
     }
 }
@@ -273,6 +276,66 @@ impl WorkerCtx {
     }
 }
 
+async fn cancelled(flag: &AtomicBool, signal: Option<&Notify>) {
+    loop {
+        let wake = async {
+            if let Some(n) = signal { n.notified().await } else { std::future::pending::<()>().await }
+        };
+        if flag.load(Ordering::Acquire) { return; }
+        tokio::select! {
+            _ = wake => {},
+            _ = tokio::time::sleep(Duration::from_millis(40)) => {},
+        }
+    }
+}
+
+async fn verify_output(file: Arc<std::fs::File>, size: u64,
+    expected: Option<String>, cancel: Arc<AtomicBool>) -> Result<(), PakError> {
+    tokio::task::spawn_blocking(move || {
+        use sha2::{Digest, Sha256};
+        file.sync_data()?;
+        if file.metadata()?.len() != size {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Output length mismatch").into());
+        }
+        if let Some(hex) = expected {
+            let mut hash = Sha256::new();
+            let mut offset = 0;
+            let mut buf = [0u8; 65536];
+            while offset < size {
+                if cancel.load(Ordering::Acquire) { return Err(PakError::Cancelled); }
+                #[cfg(unix)]
+                let n = std::os::unix::fs::FileExt::read_at(&*file, &mut buf, offset)?;
+                #[cfg(windows)]
+                let n = std::os::windows::fs::FileExt::seek_read(&*file, &mut buf, offset)?;
+                if n == 0 { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
+                hash.update(&buf[..n]);
+                offset += n as u64;
+            }
+            let actual = format!("{:x}", hash.finalize());
+            let expected = hex.trim().to_ascii_lowercase();
+            if actual != expected { return Err(PakError::ChecksumMismatch { expected, actual }); }
+        }
+        if cancel.load(Ordering::Acquire) { return Err(PakError::Cancelled); }
+        Ok(())
+    }).await.map_err(std::io::Error::other)?
+}
+
+async fn replace_file_with_retry(
+    staged: &std::path::Path,
+    dest: &std::path::Path,
+) -> Result<(), PakError> {
+    for attempt in 0..3u8 {
+        match tokio::fs::rename(staged, dest).await {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 2 => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
+}
+
 /// Runs a complete multi-segment download to `save_dir/filename` (or `cfg.target_file`), returning the final path.
 pub async fn download_file(
     cfg: DownloadConfig,
@@ -285,11 +348,18 @@ pub async fn download_file(
         if cancel.load(Ordering::Relaxed) {
             return Err(PakError::Cancelled);
         }
-        match probe_url(&client, &cfg).await {
+        let result = tokio::select! {
+            _ = cancelled(&cancel, cfg.cancel_notify.as_deref()) => return Err(PakError::Cancelled),
+            result = probe_url(&client, &cfg) => result,
+        };
+        match result {
             Ok(p) => break p,
             Err(e) if e.is_retryable() && probe_attempt < 3 => {
                 probe_attempt += 1;
-                tokio::time::sleep(e.retry_delay(probe_attempt)).await;
+                tokio::select! {
+                    _ = cancelled(&cancel, cfg.cancel_notify.as_deref()) => return Err(PakError::Cancelled),
+                    _ = tokio::time::sleep(e.retry_delay(probe_attempt)) => {}
+                }
             }
             Err(e) => return Err(e),
         }
@@ -302,7 +372,22 @@ pub async fn download_file(
 
     let using_external_fd = cfg.target_file.is_some();
     let final_path = cfg.save_dir.join(&probe.filename);
-    let part_path = cfg.save_dir.join(format!("{}.pak.part", probe.filename));
+    let legacy_part_path = cfg.save_dir.join(format!("{}.pak.part", probe.filename));
+    let scoped_part_path = match cfg.task_id {
+        Some(tid) if tid > 0 => cfg.save_dir.join(format!("{}.pak.{tid}.part", probe.filename)),
+        _ => legacy_part_path.clone(),
+    };
+    // Preserve seamless resume for pre-upgrade `.pak.part` files when saved_segments exist.
+    let part_path = if !using_external_fd
+        && scoped_part_path != legacy_part_path
+        && cfg.saved_segments.as_ref().is_some_and(|s| !s.is_empty())
+        && !tokio::fs::try_exists(&scoped_part_path).await.unwrap_or(false)
+        && tokio::fs::try_exists(&legacy_part_path).await.unwrap_or(false)
+    {
+        legacy_part_path
+    } else {
+        scoped_part_path
+    };
 
     let reconciled_saved = match cfg.saved_segments.clone() {
         Some(segs) if !segs.is_empty() && probe.resumable => {
@@ -361,11 +446,16 @@ pub async fn download_file(
                 identity: Some(identity),
             });
         }
-        if !using_external_fd {
+        if let Some(file) = &cfg.target_file {
+            verify_output(file.clone(), 0, cfg.expected_sha256.clone(), cancel.clone()).await?;
+        } else {
             if let Some(ref expected) = cfg.expected_sha256 {
                 verify_sha256(&part_path, expected).await?;
             }
-            tokio::fs::rename(&part_path, &final_path).await?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(PakError::Cancelled);
+            }
+            replace_file_with_retry(&part_path, &final_path).await?;
         }
         return Ok(final_path);
     }
@@ -535,7 +625,7 @@ pub async fn download_file(
         let p = ctx.planner.lock().await;
         (p.total_downloaded(), p.all_done(), p.segments.clone())
     };
-    let final_total = total_size.or_else(|| if final_all_done { Some(final_done) } else { None });
+    let final_total = total_size.or(if final_all_done { Some(final_done) } else { None });
     if let Some(ref tx) = progress_tx {
         let _ = tx.send(ProgressSnapshot {
             downloaded_bytes: final_done,
@@ -571,12 +661,13 @@ pub async fn download_file(
     }
 
     if let Some(ref ext_file) = ctx.cfg.target_file {
-        ext_file.sync_data()?;
+        verify_output(ext_file.clone(), final_done, ctx.cfg.expected_sha256.clone(), cancel.clone()).await?;
     } else {
         if let Some(ref expected) = ctx.cfg.expected_sha256 {
             verify_sha256(&part_path, expected).await?;
         }
-        tokio::fs::rename(&part_path, &final_path).await?;
+        if cancel.load(Ordering::Acquire) { return Err(PakError::Cancelled); }
+        replace_file_with_retry(&part_path, &final_path).await?;
     }
     Ok(final_path)
 }
@@ -709,7 +800,9 @@ async fn fetch_segment(
                         return Err(e);
                     }
                     non_resumable_restarts += 1;
-                    if ctx.cfg.target_file.is_none() {
+                    if let Some(file) = &ctx.cfg.target_file {
+                        file.set_len(0)?;
+                    } else {
                         let f = tokio::fs::OpenOptions::new()
                             .create(true)
                             .write(true)
@@ -794,7 +887,10 @@ async fn fetch_segment_once(
         }
     }
 
-    let resp = ctx.client.get(ctx.url.clone()).headers(headers).send().await?;
+    let resp = tokio::select! {
+        _ = cancelled(&ctx.cancel, Some(&ctx.done_notify)) => return Err(PakError::Cancelled),
+        resp = ctx.client.get(ctx.url.clone()).headers(headers).send() => resp?,
+    };
     let status = resp.status();
     if status.as_u16() == 429 {
         let retry_after_secs = resp
@@ -840,7 +936,10 @@ async fn fetch_segment_once(
     let mut cursor = start_pos;
     let mut reached_clean_eof = true;
 
-    while let Some(chunk_res) = stream.next().await {
+    while let Some(chunk_res) = tokio::select! {
+        _ = cancelled(&ctx.cancel, Some(&ctx.done_notify)) => return Err(PakError::Cancelled),
+        next = stream.next() => next,
+    } {
         if ctx.cancel.load(Ordering::Relaxed) {
             if let Some(ref mut f) = part_file {
                 let _ = f.flush().await;
@@ -912,11 +1011,10 @@ async fn fetch_segment_once(
                 return Err(PakError::Cancelled);
             }
 
-            // Re-check end again after throttling yields so we NEVER overshoot `end`.
-            let post_end = {
-                let p = ctx.planner.lock().await;
-                p.segments[idx].end
-            };
+            // A split during write_all could give these same bytes to a second
+            // worker. Commit one bounded write and its cursor as a single unit.
+            let mut p = ctx.planner.lock().await;
+            let post_end = p.segments[idx].end;
             let allowed = if post_end == u64::MAX {
                 pre_allowed
             } else {
@@ -929,8 +1027,6 @@ async fn fetch_segment_once(
                     f.write_all(&chunk[..allowed]).await?;
                 }
                 cursor += allowed as u64;
-
-                let mut p = ctx.planner.lock().await;
                 p.segments[idx].pos = cursor;
                 p.segments[idx].last_progress_ms = ctx.now_ms();
             }
@@ -962,6 +1058,31 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn external_file_verifies_content_and_length() {
+        let path = std::env::temp_dir().join(format!("pak-fd-{}",std::process::id()));
+        let file = Arc::new(std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let bytes = vec![7; 70001];
+        write_at_external(&file, &bytes, 0).unwrap();
+        verify_output(file.clone(), 70001, Some(format!("{:x}", Sha256::digest(&bytes))), cancel.clone()).await.unwrap();
+        assert!(matches!(verify_output(file.clone(), 70001, Some("00".repeat(32)), cancel.clone()).await, Err(PakError::ChecksumMismatch { .. })));
+        assert!(verify_output(file.clone(), 1, None, cancel).await.is_err());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_probe_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file",listener.local_addr().unwrap());
+        let flag = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(download_file(DownloadConfig {url,..Default::default()},flag.clone(),None));
+        let _sock = tokio::time::timeout(Duration::from_secs(4),listener.accept()).await.unwrap().unwrap();
+        flag.store(true,Ordering::Release);
+        assert!(matches!(tokio::time::timeout(Duration::from_millis(300),task).await.unwrap().unwrap(),Err(PakError::Cancelled)));
+    }
 
     /// Spawns a local 127.0.0.1 HTTP/1.1 test server with configurable ETag and Range support.
     async fn spawn_mock_server(
@@ -1358,11 +1479,218 @@ mod tests {
         .await;
         let cancel_elapsed = cancel_t0.elapsed();
         assert!(matches!(cancelled, Err(PakError::Cancelled)));
+        // 150ms delay before cancel + <= 300ms shutdown budget = 450ms total ceiling.
         assert!(
-            cancel_elapsed < Duration::from_millis(900),
-            "Cancel while throttled took too long: {cancel_elapsed:?}"
+            cancel_elapsed < Duration::from_millis(450),
+            "Cancel while throttled exceeded 300ms budget: {cancel_elapsed:?}"
         );
         assert!(!dir.join("cancelled.bin").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_body_stream_cancel_under_300ms() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_started = Arc::new(Notify::new());
+        let body_started_srv = body_started.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let notify_srv = body_started_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.to_ascii_lowercase().contains("range: bytes=0-0") {
+                        let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/1048576\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nX";
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    // Send headers + first 1 KiB chunk, then stall forever!
+                    let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Length: 1048576\r\nContent-Range: bytes 0-1048575/1048576\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&[0xABu8; 1024]).await;
+                    notify_srv.notify_waiters();
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("pak_body_stall_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        let task = tokio::spawn(download_file(
+            DownloadConfig {
+                url: format!("http://127.0.0.1:{}/stall.bin", addr.port()),
+                save_dir: dir.clone(),
+                filename: Some("stall.bin".to_string()),
+                max_connections: 1,
+                cancel_notify: Some(cancel_notify.clone()),
+                task_id: Some(777),
+                ..Default::default()
+            },
+            cancel.clone(),
+            None,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(4), body_started.notified())
+            .await
+            .unwrap();
+        let t0 = Instant::now();
+        cancel.store(true, Ordering::Release);
+        cancel_notify.notify_waiters();
+
+        let res = tokio::time::timeout(Duration::from_millis(300), task)
+            .await
+            .expect("stalled body cancel exceeded 300ms")
+            .unwrap();
+        assert!(matches!(res, Err(PakError::Cancelled)));
+        assert!(t0.elapsed() <= Duration::from_millis(300));
+        assert!(!dir.join("stall.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_file_external_fd_end_to_end_and_zero_byte() {
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 199) as u8).collect();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+        let etag = Arc::new(std::sync::Mutex::new("\"etag-fd\"".to_string()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let url = spawn_mock_server(Arc::new(payload.clone()), etag, hits).await;
+
+        let dir = std::env::temp_dir().join(format!("pak_fd_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Multi-segment write into external FD with matching SHA-256 succeeds
+        let ok_path = dir.join("fd_ok.bin");
+        let ok_file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&ok_path)
+                .unwrap(),
+        );
+        download_file(
+            DownloadConfig {
+                url: url.clone(),
+                save_dir: dir.clone(),
+                filename: Some("fd_ok.bin".to_string()),
+                max_connections: 4,
+                expected_sha256: Some(expected_sha),
+                target_file: Some(ok_file),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&ok_path).unwrap(), payload);
+
+        // 2. Wrong expected_sha256 on external FD MUST return ChecksumMismatch
+        let bad_path = dir.join("fd_bad.bin");
+        let bad_file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&bad_path)
+                .unwrap(),
+        );
+        let err = download_file(
+            DownloadConfig {
+                url,
+                save_dir: dir.clone(),
+                filename: Some("fd_bad.bin".to_string()),
+                max_connections: 2,
+                expected_sha256: Some("00".repeat(32)),
+                target_file: Some(bad_file),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PakError::ChecksumMismatch { .. }));
+
+        // 3. 0-byte download via external FD enforces SHA-256 (empty hash passes, wrong fails)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let z_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let zero_url = format!("http://127.0.0.1:{}/empty.bin", z_addr.port());
+        let empty_sha = format!("{:x}", Sha256::digest([]));
+
+        let z_ok = dir.join("zero_ok.bin");
+        let z_file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&z_ok)
+                .unwrap(),
+        );
+        download_file(
+            DownloadConfig {
+                url: zero_url.clone(),
+                save_dir: dir.clone(),
+                filename: Some("zero_ok.bin".to_string()),
+                expected_sha256: Some(empty_sha),
+                target_file: Some(z_file),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::metadata(&z_ok).unwrap().len(), 0);
+
+        let z_bad = dir.join("zero_bad.bin");
+        let z_bad_file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&z_bad)
+                .unwrap(),
+        );
+        let z_err = download_file(
+            DownloadConfig {
+                url: zero_url,
+                save_dir: dir.clone(),
+                filename: Some("zero_bad.bin".to_string()),
+                expected_sha256: Some("ff".repeat(32)),
+                target_file: Some(z_bad_file),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(z_err, PakError::ChecksumMismatch { .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -15,9 +15,7 @@ pub async fn validate_verified_mirrors(
     let mut verified = Vec::new();
 
     for raw in mirror_urls {
-        let mut cfg = DownloadConfig::default();
-        cfg.url = raw.clone();
-        cfg.proxy_url = proxy_url.map(str::to_string);
+        let cfg = DownloadConfig { url: raw.clone(), proxy_url: proxy_url.map(str::to_string), ..Default::default() };
         if let Ok(probe) = probe_url(&client, &cfg).await {
             if !probe.resumable {
                 continue;

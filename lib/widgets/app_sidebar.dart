@@ -10,7 +10,6 @@ class AppSidebar extends StatelessWidget {
     required this.proMode,
     required this.onOpenMediaDownloader,
     required this.onOpenSniffer,
-    required this.onOpenRemoteZip,
     required this.onOpenHandoff,
     required this.onToggleProMode,
     required this.onOpenSettings,
@@ -24,7 +23,6 @@ class AppSidebar extends StatelessWidget {
   final bool proMode;
   final VoidCallback onOpenMediaDownloader;
   final VoidCallback onOpenSniffer;
-  final VoidCallback onOpenRemoteZip;
   final VoidCallback onOpenHandoff;
   final VoidCallback onToggleProMode;
   final VoidCallback onOpenSettings;
@@ -110,12 +108,6 @@ class AppSidebar extends StatelessWidget {
             label: 'Wi-Fi Handoff',
             compact: compact,
             onTap: onOpenHandoff,
-          ),
-          _SidebarItem(
-            icon: Icons.folder_zip_outlined,
-            label: 'Remote ZIP Explorer',
-            compact: compact,
-            onTap: onOpenRemoteZip,
           ),
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 8),

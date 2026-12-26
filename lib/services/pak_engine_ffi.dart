@@ -20,12 +20,6 @@ typedef _PollDart = Pointer<Utf8> Function();
 typedef _FreeNative = Void Function(Pointer<Utf8>);
 typedef _FreeDart = void Function(Pointer<Utf8>);
 
-typedef _ZipListNative = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _ZipListDart = Pointer<Utf8> Function(Pointer<Utf8>);
-
-typedef _ZipExtractNative = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _ZipExtractDart = Pointer<Utf8> Function(Pointer<Utf8>);
-
 typedef _TorrentStartNative = Uint64 Function(Pointer<Utf8>);
 typedef _TorrentStartDart = int Function(Pointer<Utf8>);
 
@@ -72,8 +66,6 @@ class PakEngineFfi {
   _SetGlobalSpeedDart? _setGlobalSpeed;
   _PollDart? _poll;
   _FreeDart? _free;
-  _ZipListDart? _zipList;
-  _ZipExtractDart? _zipExtract;
   _TorrentStartDart? _torrentStart;
   _TorrentInspectDart? _torrentInspect;
   _InitDbDart? _initDb;
@@ -103,8 +95,6 @@ class PakEngineFfi {
       final exeDir = File(Platform.resolvedExecutable).parent.path;
       candidates.addAll([
         '$exeDir${Platform.pathSeparator}pak_ffi.dll',
-        'rust${Platform.pathSeparator}target${Platform.pathSeparator}release${Platform.pathSeparator}pak_ffi.dll',
-        'pak_ffi.dll',
       ]);
     } else if (Platform.isAndroid) {
       candidates.add('libpak_ffi.so');
@@ -122,10 +112,6 @@ class PakEngineFfi {
         } catch (_) {}
         _poll = lib.lookupFunction<_PollNative, _PollDart>('pak_poll_events');
         _free = lib.lookupFunction<_FreeNative, _FreeDart>('pak_free_string');
-        _zipList = lib.lookupFunction<_ZipListNative, _ZipListDart>(
-            'pak_list_remote_zip');
-        _zipExtract = lib.lookupFunction<_ZipExtractNative, _ZipExtractDart>(
-            'pak_extract_remote_zip_entry');
         _torrentStart = lib.lookupFunction<_TorrentStartNative, _TorrentStartDart>(
             'pak_start_torrent');
         try {
@@ -231,48 +217,6 @@ class PakEngineFfi {
       return const [];
     } finally {
       _free!(ptr);
-    }
-  }
-
-  Map<String, dynamic> listRemoteZip(String url) {
-    if (_zipList == null || _free == null) {
-      return {'ok': false, 'error': 'Native engine not loaded.'};
-    }
-    final urlPtr = url.toNativeUtf8();
-    Pointer<Utf8>? outPtr;
-    try {
-      outPtr = _zipList!(urlPtr);
-      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
-    } catch (e) {
-      return {'ok': false, 'error': e.toString()};
-    } finally {
-      malloc.free(urlPtr);
-      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
-    }
-  }
-
-  Map<String, dynamic> extractRemoteZipEntry({
-    required String url,
-    required Map<String, dynamic> entry,
-    required String saveDir,
-  }) {
-    if (_zipExtract == null || _free == null) {
-      return {'ok': false, 'error': 'Native engine not loaded.'};
-    }
-    final payloadPtr = jsonEncode({
-      'url': url,
-      'entry': entry,
-      'save_dir': saveDir,
-    }).toNativeUtf8();
-    Pointer<Utf8>? outPtr;
-    try {
-      outPtr = _zipExtract!(payloadPtr);
-      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
-    } catch (e) {
-      return {'ok': false, 'error': e.toString()};
-    } finally {
-      malloc.free(payloadPtr);
-      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
     }
   }
 
