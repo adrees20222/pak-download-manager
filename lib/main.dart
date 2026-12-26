@@ -133,7 +133,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _mobileTabIndex = 0; // 0 = Home, 1 = Browser, 2 = Settings
   bool _showMobileDownloads = false;
   bool _shareOverlayMode = false;
-  String _appVersion = '1.6.1';
+  String _appVersion = '1.6.2';
   String? _browserUrl;
   final TextEditingController _homeQuickUrlCtrl = TextEditingController();
   final FocusNode _desktopSearchFocus = FocusNode();

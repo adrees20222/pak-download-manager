@@ -14,7 +14,7 @@
 
 **One open-source, lightweight app combining multi-segment acceleration, social video & playlist downloading, an ad-blocking built-in browser, and BitTorrent/Magnet support — 100% Free, Ad-Free, Offline-First.**
 
-[⬇️ Download Latest Release (v1.6.1)](https://github.com/adrees20222/pak-download-manager/releases/latest) • [🌐 Website](https://adrees20222.github.io/pak-download-manager/) • [🎬 Watch Demo Video](#-demo--walkthrough-video) • [🧩 Browser Extension Guide](#-browser-extension-setup-chrome--edge--brave) • [🤝 Support](https://madreesdigipro.blogspot.com/p/support.html) • [☕ Donate](https://madreesdigipro.blogspot.com/p/donate.html)
+[⬇️ Download Latest Release (v1.6.2)](https://github.com/adrees20222/pak-download-manager/releases/latest) • [🌐 Website](https://adrees20222.github.io/pak-download-manager/) • [🎬 Watch Demo Video](#-demo--walkthrough-video) • [🧩 Browser Extension Guide](#-browser-extension-setup-chrome--edge--brave) • [🤝 Support](https://madreesdigipro.blogspot.com/p/support.html) • [☕ Donate](https://madreesdigipro.blogspot.com/p/donate.html)
 
 </div>
 
@@ -44,18 +44,18 @@ Whether you want to accelerate large files with up to **32 parallel connections*
 
 ## ⬇️ Download Installers
 
-Choose the installer for your device from the **[Latest Release (v1.6.1)](https://github.com/adrees20222/pak-download-manager/releases/latest)**:
+Choose the installer for your device from the **[Latest Release (v1.6.2)](https://github.com/adrees20222/pak-download-manager/releases/latest)**:
 
 | Platform | File | Best For |
 | :--- | :--- | :--- |
-| **🪟 Windows (64-bit)** | `PakDownloadManager-Setup-v1.6.1.exe` | Full Windows installer (includes Rust engine, auto-connect Native Host, VC++/WebView2 checks, System Tray & Full Extension) |
-| **🤖 Android (Recommended)** | `pakdm-android-arm64-v8a-v1.6.1.apk` | Most modern 64-bit Android phones (smallest download ~39 MB) |
-| **🤖 Android (Universal)** | `pakdm-android-universal-v1.6.1.apk` | All-in-one APK compatible with every Android CPU architecture |
-| **🤖 Android (32-bit)** | `pakdm-android-armeabi-v7a-v1.6.1.apk` | Older 32-bit Android smartphones |
-| **🤖 Android (x86_64)** | `pakdm-android-x86_64-v1.6.1.apk` | Android tablets, Chromebooks & emulators |
-| **🧩 Browser Extension (Full)** | `pakdm-extension-v1.6.1.zip` | Zero-friction IDM Companion for Chrome, Edge & Brave (auto-connect fixed ID, instant Capture Popup, video player button & stream sniffer) |
-| **🛒 Chrome / Edge Store Build** | `pakdm-extension-chrome-store-v1.6.1.zip` | Store-compliant Companion build (generic downloads & non-YouTube HTML5 streams) |
-| **🦊 Firefox Extension** | [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) / `pakdm-firefox-v1.6.1.zip` | Auto-connect Companion Add-on for Mozilla Firefox |
+| **🪟 Windows (64-bit)** | `PakDownloadManager-Setup-v1.6.2.exe` | Full Windows installer (includes Rust engine, auto-connect Native Host, VC++/WebView2 checks, System Tray & Full Extension) |
+| **🤖 Android (Recommended)** | `pakdm-android-arm64-v8a-v1.6.2.apk` | Most modern 64-bit Android phones (smallest download ~41 MB) |
+| **🤖 Android (Universal)** | `pakdm-android-universal-v1.6.2.apk` | All-in-one APK compatible with every Android CPU architecture |
+| **🤖 Android (32-bit)** | `pakdm-android-armeabi-v7a-v1.6.2.apk` | Older 32-bit Android smartphones |
+| **🤖 Android (x86_64)** | `pakdm-android-x86_64-v1.6.2.apk` | Android tablets, Chromebooks & emulators |
+| **🧩 Browser Extension (Full)** | `pakdm-extension-v1.6.2.zip` | Zero-friction IDM Companion for Chrome, Edge & Brave (auto-connect fixed ID, instant Capture Popup, video player button & stream sniffer) |
+| **🛒 Chrome / Edge Store Build** | `pakdm-extension-chrome-store-v1.6.2.zip` | Store-compliant Companion build (generic downloads & non-YouTube HTML5 streams) |
+| **🦊 Firefox Extension** | [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) / `pakdm-firefox-v1.6.2.zip` | Auto-connect Companion Add-on for Mozilla Firefox |
 
 > **Platform Focus:** Active development and OTA updates focus on **Windows (64-bit)** and **Android**. Historical desktop archives from earlier releases remain available on the [Releases page](https://github.com/adrees20222/pak-download-manager/releases).
 >
@@ -101,7 +101,7 @@ Choose the installer for your device from the **[Latest Release (v1.6.1)](https:
 
 Most users have to install **3 to 4 separate apps** — a paid desktop accelerator (like IDM), a torrent client, an ad-heavy mobile video downloader (like SnapTube/VidMate), and a browser ad-blocker. **PakDM brings them together in one open-source, zero-ad package:**
 
-| Feature | PakDM (v1.6.1) | IDM | FDM / Motrix | SnapTube / VidMate |
+| Feature | PakDM (v1.6.2) | IDM | FDM / Motrix | SnapTube / VidMate |
 | :--- | :---: | :---: | :---: | :---: |
 | **100% Open Source, Free & Ad-Free** | ✅ MIT License | ❌ Paid ($24.95+) | ✅ / ⚠️ | ❌ Heavy Ads & Trackers |
 | **Cross-Platform (Windows + Android)** | ✅ Unified Rust Core | ❌ Windows Only | ⚠️ Desktop / Partial | ❌ Android Only |
@@ -157,7 +157,7 @@ flutter build apk --release --split-per-abi
 2. On first launch, the **Welcome & Extension Setup Guide** appears automatically (also accessible anytime via the top-bar Extension icon).
 3. Click **Setup in Chrome**, **Setup in Edge**, or **Brave** — PakDM opens the extensions page, opens the `extension` folder, and copies the exact folder path to your clipboard.
 4. Enable **Developer mode** (top-right toggle) → click **Load unpacked** → press **`Ctrl + V`** → **Select Folder**.
-5. Done! PakDM Companion auto-connects immediately via Native Messaging (**`Connected v1.6.1`**) with zero manual pairing or extra prompts! *(Firefox connects automatically via `pakdm@madreesdigipro.com`.)*
+5. Done! PakDM Companion auto-connects immediately via Native Messaging (**`Connected v1.6.2`**) with zero manual pairing or extra prompts! *(Firefox connects automatically via `pakdm@madreesdigipro.com`.)*
 
 ---
 

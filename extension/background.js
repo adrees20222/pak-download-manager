@@ -11,7 +11,7 @@
 const HOST_NAME = "com.pakdm.host";
 const PROTOCOL_VERSION = 3;
 const CLIENT_NAME = "pakdm-companion";
-const CLIENT_VERSION = chrome.runtime.getManifest()?.version || "1.6.1";
+const CLIENT_VERSION = chrome.runtime.getManifest()?.version || "1.6.2";
 const RPC_TIMEOUT_MS = 6500;
 const MAX_COOKIE_LEN = 7500;
 

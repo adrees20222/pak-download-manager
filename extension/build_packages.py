@@ -105,8 +105,11 @@ def main():
         )
         ff_zip = build_dir / f"pakdm-firefox-v{ver}.zip"
         write_zip(ff_dir, ff_zip, set())
-        # Also keep legacy build/pakdm-extension-firefox.zip alias updated
-        shutil.copy2(ff_zip, build_dir / "pakdm-extension-firefox.zip")
+        # Also keep legacy build/pakdm-extension-firefox.zip alias updated when unlocked
+        try:
+            shutil.copy2(ff_zip, build_dir / "pakdm-extension-firefox.zip")
+        except OSError:
+            pass
         print(f"[3/3] Firefox AMO ZIP:  {ff_zip} ({ff_zip.stat().st_size} bytes)")
 
     # 4. Isolated Local Debug Extension folder (NEVER published; connects ONLY

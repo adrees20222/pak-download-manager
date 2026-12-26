@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'package:flutter/foundation.dart';
 import '../services/legacy_recovery.dart';
 
 import 'package:flutter/material.dart';
@@ -193,14 +192,13 @@ class _SettingsDialogState extends State<SettingsDialog>
                     children: [
                       if (widget.controller.lastRecoveryNotice != null || widget.controller.lastStorageError != null)
                         Text(widget.controller.lastStorageError ?? widget.controller.lastRecoveryNotice!),
-                      if (kDebugMode)
-                        FutureBuilder<List<File>>(future:_legacyFiles,builder:(context,snapshot){
-                          final count=snapshot.data?.length ?? 0;
-                          if (count==0 && widget.controller.legacyVaultItemCount==0) return const SizedBox.shrink();
-                          return ListTile(title:const Text('Recover legacy files'),
-                            subtitle: Text(count==0 ? 'Legacy records exist but original files are unavailable.' : '$count files available'),
-                            onTap: count==0 || _exporting ? null : ()=>_recover(count));
-                        }),
+                      FutureBuilder<List<File>>(future:_legacyFiles,builder:(context,snapshot){
+                        final count=snapshot.data?.length ?? 0;
+                        if (count==0 && widget.controller.legacyVaultItemCount==0) return const SizedBox.shrink();
+                        return ListTile(title:const Text('Recover legacy files'),
+                          subtitle: Text(count==0 ? 'Legacy records exist but original files are unavailable.' : '$count files available'),
+                          onTap: count==0 || _exporting ? null : ()=>_recover(count));
+                      }),
                       if (Platform.isWindows)
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,

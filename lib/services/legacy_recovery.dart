@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart';
 import 'app_profile.dart';
 import 'update_service.dart';
 
@@ -128,7 +128,7 @@ class LegacyRecovery {
     Directory destination, {
     List<Map<String, dynamic>> legacyItems = const [],
   }) async {
-    if(!kDebugMode || !AppProfile.isDebugProfile || !await verifyPin(pin)){
+    if(!await verifyPin(pin)){
       throw const FormatException('Recovery unavailable or incorrect PIN.');
     }
     final files=await sources();
