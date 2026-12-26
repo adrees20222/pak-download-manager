@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
 """
-Builds all 3 PakDM Companion Extension packages from the single shared codebase:
-  1. build/pakdm-extension-v<ver>.zip               (Full Power Edition — deterministic fixed ID)
-  2. build/pakdm-extension-chrome-store-v<ver>.zip  (Chrome/Edge Web Store Edition — no key, no YouTube/site_adapters)
-  3. build/pakdm-firefox-v<ver>.zip                 (Firefox AMO Edition — gecko ID + data_collection_permissions)
+Builds PakDM Companion Extension packages cleanly while preserving strict
+Debug vs. Production isolation:
+
+  DEBUG MODE (`--debug-only` — NEVER touches production com.pakdm.host):
+    1. build/pakdm-extension-debug/        (Full Debug — com.pakdm.host.debug / port 41789)
+    2. build/pakdm-extension-store-debug/  (Store-Equivalent Debug — exact CWS permissions
+                                            & restrictions, no site_adapters.js, no key,
+                                            wired strictly to com.pakdm.host.debug!)
+
+  FULL MODE (release packaging — static-validated only during debug phase):
+    3. build/pakdm-extension-v<ver>.zip               (Full Power Edition — deterministic fixed ID)
+    4. build/pakdm-extension-chrome-store-v<ver>.zip  (Chrome/Edge Web Store Edition — no key, no YouTube/site_adapters)
+    5. build/pakdm-firefox-v<ver>.zip                 (Firefox AMO Edition — gecko ID + data_collection_permissions)
 """
 import json
 import shutil
+import sys
 import zipfile
 from pathlib import Path
 
 SKIP_ALWAYS = {"build_firefox.py", "build_packages.py"}
+STORE_EXCLUDED_FILES = SKIP_ALWAYS | {"site_adapters.js"}
 
 
 def write_zip(src_dir: Path, out_zip: Path, skip_names: set[str]):
@@ -23,6 +34,59 @@ def write_zip(src_dir: Path, out_zip: Path, skip_names: set[str]):
             zf.write(item, item.relative_to(src_dir).as_posix())
 
 
+def build_store_manifest(base_manifest: dict, *, debug_variant: bool = False) -> dict:
+    cws_manifest = json.loads(json.dumps(base_manifest))
+    cws_manifest.pop("key", None)
+    cws_manifest["name"] = (
+        "PakDM Companion [STORE DEBUG]"
+        if debug_variant
+        else "PakDM Companion — Pak Download Manager Bridge"
+    )
+    cws_manifest["description"] = (
+        "Connects browser file downloads and HTML5 media streams to the locally installed "
+        "Pak Download Manager desktop app."
+    )
+    cws_manifest["content_scripts"] = [
+        {
+            "matches": ["http://*/*", "https://*/*"],
+            "exclude_matches": [
+                "*://*.youtube.com/*",
+                "*://youtube.com/*",
+                "*://youtu.be/*",
+                "*://*.pixeldrain.com/*",
+            ],
+            "js": ["active_media_detector.js", "player_button.js"],
+            "css": ["styles.css"],
+            "run_at": "document_idle",
+        }
+    ]
+    return cws_manifest
+
+
+def validate_store_dir(store_dir: Path, expected_host: str) -> None:
+    manifest = json.loads((store_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest.get("manifest_version") == 3, "Must be MV3"
+    assert "key" not in manifest, "Store manifest must NOT include fixed key"
+    perms = set(manifest.get("permissions", []))
+    assert "declarativeNetRequest" not in perms, "Store build must have ZERO ad-blocking"
+    assert "declarativeNetRequestWithHostAccess" not in perms, "Store build must have ZERO ad-blocking"
+    assert not (store_dir / "site_adapters.js").exists(), "Store build must NOT contain site_adapters.js"
+    bg_src = (store_dir / "background.js").read_text(encoding="utf-8")
+    assert f'const HOST_NAME = "{expected_host}";' in bg_src, f"Expected HOST_NAME={expected_host}"
+
+
+def copy_tree(src_dir: Path, dest_dir: Path, skip_names: set[str]) -> None:
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for item in src_dir.rglob("*"):
+        if item.is_dir() or item.name in skip_names:
+            continue
+        dest = dest_dir / item.relative_to(src_dir)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, dest)
+
+
 def main():
     ext_dir = Path(__file__).resolve().parent
     root_dir = ext_dir.parent
@@ -31,65 +95,29 @@ def main():
 
     base_manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
     ver = base_manifest["version"]
+    debug_only = "--debug-only" in sys.argv
 
-    if "--debug-only" not in __import__("sys").argv:
+    if not debug_only:
         # 1. Full Power Edition (Chromium Bundled / GitHub — deterministic fixed ID)
         full_zip = build_dir / f"pakdm-extension-v{ver}.zip"
         write_zip(ext_dir, full_zip, SKIP_ALWAYS)
         print(f"[1/3] Full Power ZIP:   {full_zip} ({full_zip.stat().st_size} bytes)")
 
-        # 2. Chrome / Edge Web Store Edition (no 'key', no site_adapters.js, excludes YouTube)
+        # 2. Chrome / Edge Web Store Edition (static validation only during debug)
         cws_dir = build_dir / "pakdm-extension-chrome-store"
-        if cws_dir.exists():
-            shutil.rmtree(cws_dir)
-        cws_dir.mkdir(parents=True, exist_ok=True)
-        for item in ext_dir.rglob("*"):
-            if item.is_dir() or item.name in (SKIP_ALWAYS | {"site_adapters.js"}):
-                continue
-            dest = cws_dir / item.relative_to(ext_dir)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, dest)
-
-        cws_manifest = json.loads(json.dumps(base_manifest))
-        cws_manifest.pop("key", None)
-        cws_manifest["name"] = "PakDM Companion — Pak Download Manager Bridge"
-        cws_manifest["description"] = (
-            "Connects browser file downloads and HTML5 media streams to the locally installed "
-            "Pak Download Manager desktop app."
-        )
-        cws_manifest["content_scripts"] = [
-            {
-                "matches": ["http://*/*", "https://*/*"],
-                "exclude_matches": [
-                    "*://*.youtube.com/*",
-                    "*://youtube.com/*",
-                    "*://youtu.be/*",
-                    "*://*.pixeldrain.com/*",
-                ],
-                "js": ["player_button.js"],
-                "css": ["styles.css"],
-                "run_at": "document_idle",
-            }
-        ]
+        copy_tree(ext_dir, cws_dir, STORE_EXCLUDED_FILES)
+        cws_manifest = build_store_manifest(base_manifest, debug_variant=False)
         (cws_dir / "manifest.json").write_text(
             json.dumps(cws_manifest, indent=2) + "\n", encoding="utf-8"
         )
+        validate_store_dir(cws_dir, "com.pakdm.host")
         cws_zip = build_dir / f"pakdm-extension-chrome-store-v{ver}.zip"
         write_zip(cws_dir, cws_zip, set())
         print(f"[2/3] Chrome Store ZIP: {cws_zip} ({cws_zip.stat().st_size} bytes)")
 
-        # 3. Firefox AMO Edition (gecko ID + data_collection_permissions, no Chromium 'key')
+        # 3. Firefox AMO Edition
         ff_dir = build_dir / "pakdm-extension-firefox"
-        if ff_dir.exists():
-            shutil.rmtree(ff_dir)
-        ff_dir.mkdir(parents=True, exist_ok=True)
-        for item in ext_dir.rglob("*"):
-            if item.is_dir() or item.name in SKIP_ALWAYS:
-                continue
-            dest = ff_dir / item.relative_to(ext_dir)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, dest)
-
+        copy_tree(ext_dir, ff_dir, SKIP_ALWAYS)
         ff_manifest = json.loads(json.dumps(base_manifest))
         ff_manifest.pop("key", None)
         ff_manifest["background"] = {"scripts": ["background.js"]}
@@ -105,39 +133,50 @@ def main():
         )
         ff_zip = build_dir / f"pakdm-firefox-v{ver}.zip"
         write_zip(ff_dir, ff_zip, set())
-        # Also keep legacy build/pakdm-extension-firefox.zip alias updated when unlocked
         try:
             shutil.copy2(ff_zip, build_dir / "pakdm-extension-firefox.zip")
         except OSError:
             pass
         print(f"[3/3] Firefox AMO ZIP:  {ff_zip} ({ff_zip.stat().st_size} bytes)")
 
-    # 4. Isolated Local Debug Extension folder (NEVER published; connects ONLY
-    # to `com.pakdm.host.debug` on port 41789 so production browser extension
-    # `com.pakdm.host` remains 100% untouched during live debug testing).
+    # 4. Isolated Full Debug Extension (`com.pakdm.host.debug` / port 41789)
     dbg_dir = build_dir / "pakdm-extension-debug"
-    if dbg_dir.exists():
-        shutil.rmtree(dbg_dir)
-    dbg_dir.mkdir(parents=True, exist_ok=True)
-    for item in ext_dir.rglob("*"):
-        if item.is_dir() or item.name in SKIP_ALWAYS:
-            continue
-        dest = dbg_dir / item.relative_to(ext_dir)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, dest)
+    copy_tree(ext_dir, dbg_dir, SKIP_ALWAYS)
     dbg_manifest = json.loads(json.dumps(base_manifest))
-    dbg_manifest.pop("key", None)  # Separate dev ID so it never clashes with production fixed ID
+    dbg_manifest.pop("key", None)
     dbg_manifest["name"] = "PakDM Companion [DEBUG]"
     (dbg_dir / "manifest.json").write_text(
         json.dumps(dbg_manifest, indent=2) + "\n", encoding="utf-8"
     )
     bg_path = dbg_dir / "background.js"
-    bg_src = bg_path.read_text(encoding="utf-8").replace(
-        'const HOST_NAME = "com.pakdm.host";',
-        'const HOST_NAME = "com.pakdm.host.debug";',
+    bg_path.write_text(
+        bg_path.read_text(encoding="utf-8").replace(
+            'const HOST_NAME = "com.pakdm.host";',
+            'const HOST_NAME = "com.pakdm.host.debug";',
+        ),
+        encoding="utf-8",
     )
-    bg_path.write_text(bg_src, encoding="utf-8")
-    print(f"[DBG] Isolated Debug Dir: {dbg_dir}")
+    print(f"[DBG 1/2] Full Debug Dir:        {dbg_dir}")
+
+    # 5. Isolated Store-Equivalent Debug Extension (`com.pakdm.host.debug` / port 41789)
+    # Matches exact Chrome Web Store permissions & feature restrictions while never
+    # touching the production `com.pakdm.host` desktop instance.
+    store_dbg_dir = build_dir / "pakdm-extension-store-debug"
+    copy_tree(ext_dir, store_dbg_dir, STORE_EXCLUDED_FILES)
+    store_dbg_manifest = build_store_manifest(base_manifest, debug_variant=True)
+    (store_dbg_dir / "manifest.json").write_text(
+        json.dumps(store_dbg_manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    sbg_path = store_dbg_dir / "background.js"
+    sbg_path.write_text(
+        sbg_path.read_text(encoding="utf-8").replace(
+            'const HOST_NAME = "com.pakdm.host";',
+            'const HOST_NAME = "com.pakdm.host.debug";',
+        ),
+        encoding="utf-8",
+    )
+    validate_store_dir(store_dbg_dir, "com.pakdm.host.debug")
+    print(f"[DBG 2/2] Store-Equiv Debug Dir: {store_dbg_dir}")
 
 
 if __name__ == "__main__":

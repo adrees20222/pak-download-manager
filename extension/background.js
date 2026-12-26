@@ -342,7 +342,28 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 const PENDING_CAPTURES_KEY = "pakdmPendingCaptures";
 const PENDING_WATCHDOG_ALARM = "pakdm-pending-watchdog";
+const RECONNECT_WATCHDOG_ALARM = "pakdm-reconnect-watchdog";
 const PENDING_TTL_MS = 90000;
+let lastConnectedAt = 0;
+
+function redactUrlForLog(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    return `${u.origin}${u.pathname}`;
+  } catch (_) {
+    return "[redacted-url]";
+  }
+}
+
+async function performStartupHandshake() {
+  const resp = await sendNativeRpc("status", {}, 3500);
+  if (resp?.ok && resp.status === "APP_RUNNING") {
+    lastConnectedAt = Date.now();
+    await syncDesktopConfig();
+    return { connected: true, protocolVersion: resp.protocolVersion || PROTOCOL_VERSION };
+  }
+  return { connected: false, status: resp?.status || "APP_NOT_RUNNING" };
+}
 
 /**
  * Only real numeric PakDM task IDs authorize cancelling a browser download.
@@ -534,12 +555,21 @@ if (chrome.alarms?.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm?.name === PENDING_WATCHDOG_ALARM) {
       reconcilePendingCaptures().catch(() => {});
+    } else if (alarm?.name === RECONNECT_WATCHDOG_ALARM) {
+      performStartupHandshake().catch(() => {});
+      reconcilePendingCaptures().catch(() => {});
     }
   });
 }
 
-// Reconcile immediately on service worker wake & browser restart.
+// Reconcile pending captures on worker wake; schedule reconnect alarm without
+// spawning native host unconditionally on unrelated passive service-worker wakes.
 reconcilePendingCaptures().catch(() => {});
+if (chrome.alarms?.create) {
+  try {
+    chrome.alarms.create(RECONNECT_WATCHDOG_ALARM, { periodInMinutes: 1.5 });
+  } catch (_) {}
+}
 
 // --- Instant Browser Download Auto-Capture (ON by default) ---
 chrome.storage.local.get({ autoCaptureEnabled: true }, (res) => {
@@ -642,12 +672,12 @@ chrome.runtime.onInstalled.addListener(() => {
       contexts: ["page"]
     });
   });
-  syncDesktopConfig().catch(() => {});
+  performStartupHandshake().catch(() => {});
   reconcilePendingCaptures().catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  syncDesktopConfig().catch(() => {});
+  performStartupHandshake().catch(() => {});
   reconcilePendingCaptures().catch(() => {});
 });
 
