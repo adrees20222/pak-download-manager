@@ -50,7 +50,8 @@ class LocalIpcServer {
   String get token => _token;
 
   Future<void> start({int? listenPort, String? overrideToken}) async {
-    if (!Platform.isWindows) {
+    // Allow explicit test bindings (listenPort / overrideToken) on Linux CI runners.
+    if (!Platform.isWindows && listenPort == null && overrideToken == null) {
       return;
     }
     _token = overrideToken ?? await _ensureToken();
