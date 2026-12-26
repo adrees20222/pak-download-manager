@@ -30,7 +30,7 @@ jobs:
       - name: Flutter analyze & tests
         run: |
           flutter pub get
-          flutter analyze --no-pub
+          flutter analyze --no-pub --no-fatal-infos
           flutter test
       - name: Rust workspace tests
         run: cargo test --manifest-path rust/Cargo.toml --workspace

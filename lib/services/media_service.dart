@@ -2011,7 +2011,7 @@ class MediaService {
       }
 
       if (formats.isEmpty && hlsManifestUrl.startsWith('http')) {
-        return _parseVisionOsHlsManifest(
+        return await _parseVisionOsHlsManifest(
           hlsManifestUrl,
           title: title.isNotEmpty ? title : 'youtube_$videoId',
           durationSec: durationSec,
