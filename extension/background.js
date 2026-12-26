@@ -293,6 +293,18 @@ if (chrome.webRequest) {
       const reqMeta = reqHeadersByReqId.get(details.requestId) || {};
       reqHeadersByReqId.delete(details.requestId);
 
+      // Suppress background preloaded Instagram Reels stream chunks so badge &
+      // popup only surface the single currently visible reel via ActiveMediaDetector.
+      const refLower = String(reqMeta.referer || "").toLowerCase();
+      const urlLower = String(details.url || "").toLowerCase();
+      if (
+        refLower.includes("instagram.com") ||
+        urlLower.includes("cdninstagram.com") ||
+        (refLower.includes("tiktok.com") && info.ext !== "torrent")
+      ) {
+        return;
+      }
+
       let map = tabMedia.get(details.tabId);
       if (!map) {
         map = new Map();

@@ -765,6 +765,116 @@ class BrowserSnifferService {
     );
   }
 
+  /// Click-time active media snapshot JS for TikTok scrolling feeds and Instagram
+  /// single-current-reel detection in PakDM Built-in Browser (non-Fiber priority,
+  /// zero clipboard hijacking, never forwards bare tiktok.com homepage).
+  static const String activeMediaSnapshotJs = r'''
+(() => {
+  const host = (location.hostname || '').toLowerCase();
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 720;
+
+  function selectActiveVideo() {
+    let best = null;
+    let bestScore = -1;
+    for (const v of document.querySelectorAll('video')) {
+      const r = v.getBoundingClientRect();
+      if (!r || r.width < 120 || r.height < 120) continue;
+      const iw = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+      const ih = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+      const ratio = (iw * ih) / Math.max(r.width * r.height, 1);
+      if (ratio < 0.35) continue;
+      const playing = !v.paused && !v.ended && v.readyState >= 2;
+      const centerBonus = Math.max(0, 1 - Math.abs((r.top + r.bottom) / 2 - vh / 2) / Math.max(vh, 1));
+      const score = (playing ? 10 : 0) + ratio * 5 + centerBonus * 3;
+      if (score > bestScore) {
+        bestScore = score;
+        best = { video: v, ratio };
+      }
+    }
+    return best;
+  }
+
+  function findContainer(el, sels) {
+    let cur = el;
+    for (let i = 0; i < 14 && cur; i++) {
+      if (cur.matches && sels.some(s => { try { return cur.matches(s); } catch (_) { return false; } })) return cur;
+      cur = cur.parentElement;
+    }
+    return el?.parentElement || null;
+  }
+
+  if (host === 'tiktok.com' || host.endsWith('.tiktok.com')) {
+    if (/\/(?:video|photo)\/\d{8,24}/i.test(location.pathname)) {
+      return { ok: true, platform: 'tiktok', kind: 'media', url: location.href.split('?')[0] };
+    }
+    const active = selectActiveVideo();
+    if (!active) return { ok: false, ambiguous: true, platform: 'tiktok', reason: 'No visible playing TikTok video on screen.' };
+    const container = findContainer(active.video, ['article', '[data-e2e="recommend-list-item-container"]', '[data-e2e="browse-video"]']);
+    const link = container?.querySelector?.('a[href*="/video/"], a[href*="/photo/"]');
+    const href = link?.getAttribute?.('href') || link?.href || '';
+    const lm = href.match(/(?:https?:\/\/(?:www\.|m\.)?tiktok\.com)?(\/@[^/?#]+\/(?:video|photo)\/\d{8,24}|\/(?:video|photo)\/\d{8,24})/i);
+    if (lm) return { ok: true, platform: 'tiktok', kind: 'media', url: 'https://www.tiktok.com' + lm[1] };
+
+    let vidId = null;
+    let node = active.video;
+    for (let i = 0; i < 8 && node && !vidId; i++) {
+      const m = String(node.id || '').match(/xgwrapper-\d+-(\d{15,24})/i);
+      if (m) vidId = m[1];
+      node = node.parentElement;
+    }
+    if (!vidId) {
+      const xg = container?.querySelector?.('[id^="xgwrapper-"]');
+      const m = String(xg?.id || '').match(/xgwrapper-\d+-(\d{15,24})/i);
+      if (m) vidId = m[1];
+    }
+    if (vidId) {
+      const authorEl = container?.querySelector?.('[data-e2e="video-author-uniqueid"], a[href^="/@"]');
+      let author = '_';
+      if (authorEl) {
+        const am = String(authorEl.getAttribute?.('href') || '').match(/\/@([a-zA-Z0-9._-]+)/);
+        const txt = String(authorEl.textContent || '').trim().replace(/^@/, '');
+        if (am && am[1]) author = am[1];
+        else if (/^[a-zA-Z0-9._-]+$/.test(txt)) author = txt;
+      }
+      return { ok: true, platform: 'tiktok', kind: 'media', url: 'https://www.tiktok.com/@' + author + '/video/' + vidId };
+    }
+    const direct = String(active.video.currentSrc || active.video.src || '').trim();
+    if (direct.startsWith('http://') || direct.startsWith('https://')) {
+      return { ok: true, platform: 'tiktok', kind: 'download', url: direct };
+    }
+    return { ok: false, ambiguous: true, platform: 'tiktok', reason: 'Could not confirm the exact video URL on this scrolling feed. Tap Share -> Copy Link on the video.' };
+  }
+
+  if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
+    const um = location.pathname.match(/^\/(reels?|p)\/([A-Za-z0-9_-]{5,32})(?:\/|$)/i);
+    if (um) {
+      const seg = um[1].toLowerCase().startsWith('reel') ? 'reel' : 'p';
+      return { ok: true, platform: 'instagram', kind: 'media', url: 'https://www.instagram.com/' + seg + '/' + um[2] + '/' };
+    }
+    const active = selectActiveVideo();
+    if (!active || active.ratio < 0.5) {
+      return { ok: false, ambiguous: true, platform: 'instagram', reason: 'Scroll directly onto a single visible Instagram Reel before downloading.' };
+    }
+    const container = findContainer(active.video, ['article', '[role="presentation"]']);
+    const link = container?.querySelector?.('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]');
+    const href = link?.getAttribute?.('href') || link?.href || '';
+    const lm = href.match(/\/(reels?|p)\/([A-Za-z0-9_-]{5,32})(?:\/|\?|$)/i);
+    if (lm) {
+      const seg = lm[1].toLowerCase().startsWith('reel') ? 'reel' : 'p';
+      return { ok: true, platform: 'instagram', kind: 'media', url: 'https://www.instagram.com/' + seg + '/' + lm[2] + '/' };
+    }
+    const direct = String(active.video.currentSrc || active.video.src || '').trim();
+    if (direct.startsWith('http://') || direct.startsWith('https://')) {
+      return { ok: true, platform: 'instagram', kind: 'download', url: direct };
+    }
+    return { ok: false, ambiguous: true, platform: 'instagram', reason: 'Could not uniquely identify the current reel. Open the reel or use Share -> Copy Link.' };
+  }
+
+  return { ok: false, ambiguous: false, platform: 'other', url: location.href };
+})();
+''';
+
   /// Lightweight TrustedTypes-safe JS sniffer injected into pages.
   static const String snifferJs = r'''
 (function() {

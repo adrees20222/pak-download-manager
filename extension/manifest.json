@@ -39,7 +39,7 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["player_button.js", "site_adapters.js"],
+      "js": ["active_media_detector.js", "player_button.js", "site_adapters.js"],
       "css": ["styles.css"],
       "run_at": "document_idle"
     }

@@ -9,6 +9,7 @@ import 'package:pak_download_manager/services/browser_sniffer_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/element_rules_service.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/services/pixeldrain_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/blocked_elements_dialog.dart';
 import 'package:pak_download_manager/widgets/bookmarks_manager_dialog.dart';
@@ -310,7 +311,197 @@ class _BrowserTabViewState extends State<BrowserTabView> {
     });
   }
 
+  bool _isTikTokOrInstagram(String url) {
+    final h = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    return h == 'tiktok.com' ||
+        h.endsWith('.tiktok.com') ||
+        h == 'instagram.com' ||
+        h.endsWith('.instagram.com');
+  }
+
+  Future<void> _handleFabDownload(_BrowserTabState t) async {
+    if (PixeldrainService.isPixeldrainFileUrl(t.url)) {
+      await _promptPixeldrainInspectDownload(t.url);
+      return;
+    }
+    if (_isTikTokOrInstagram(t.url) && t.webCtrl != null) {
+      try {
+        final raw = await t.webCtrl!.evaluateJavascript(
+          source: BrowserSnifferService.activeMediaSnapshotJs,
+        );
+        if (!mounted) return;
+        if (raw is Map) {
+          final snap = Map<String, dynamic>.from(raw);
+          if (snap['ok'] == true &&
+              snap['url'] != null &&
+              snap['url'].toString().isNotEmpty) {
+            final resolvedUrl = snap['url'].toString();
+            final kind = (snap['kind'] ?? 'media').toString();
+            if (kind == 'download') {
+              await _downloadMedia(SniffedMedia(
+                url: resolvedUrl,
+                title: t.title.isNotEmpty ? t.title : 'video',
+                kind: 'mp4',
+                referer: t.url,
+              ));
+            } else {
+              await MediaDownloadDialog.show(
+                context,
+                controller: widget.controller,
+                initialUrl: resolvedUrl,
+              );
+            }
+            return;
+          }
+          if (snap['ambiguous'] == true) {
+            final reason = (snap['reason'] ??
+                    'Could not confirm the exact video URL. Use Share -> Copy Link on the video.')
+                .toString();
+            await _showManualShareFallbackDialog(reason);
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (t.detected.isNotEmpty && !MediaService.isMediaSiteUrl(t.url)) {
+      _showDetectedSheet();
+    } else {
+      await MediaDownloadDialog.show(
+        context,
+        controller: widget.controller,
+        initialUrl: t.url,
+      );
+    }
+  }
+
+  Future<void> _showManualShareFallbackDialog(String reason) async {
+    final linkCtrl = TextEditingController();
+    final submitted = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Confirm Current Video Link'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(reason, style: const TextStyle(fontSize: 13)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: linkCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Paste copied Share link (optional)',
+                hintText: 'https://www.tiktok.com/... or https://www.instagram.com/reel/...',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, linkCtrl.text.trim()),
+            child: const Text('Inspect Link'),
+          ),
+        ],
+      ),
+    );
+    linkCtrl.dispose();
+    if (submitted != null && submitted.isNotEmpty && mounted) {
+      await MediaDownloadDialog.show(
+        context,
+        controller: widget.controller,
+        initialUrl: submitted,
+      );
+    }
+  }
+
+  Future<void> _promptPixeldrainInspectDownload(String rawUrl) async {
+    final info = await PixeldrainService.inspect(rawUrl);
+    if (!mounted) return;
+    final nameCtrl = TextEditingController(
+      text: info?.name ?? PixeldrainService.extractFileId(rawUrl) ?? 'pixeldrain_file',
+    );
+    var useFastMirror = widget.controller.pixeldrainFastMirror;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModal) => AlertDialog(
+          title: const Text('Pixeldrain File Inspection'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'File Name',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text('Type: ${info?.fileTypeLabel ?? 'File'}'),
+              Text(
+                'Size: ${info?.sizeBytes != null ? '${(info!.sizeBytes! / (1024 * 1024)).toStringAsFixed(2)} MB' : 'Unknown'}',
+              ),
+              Text(
+                'Integrity: ${info?.hasSha256 == true ? 'Official SHA-256 Verified' : 'Unverified (No Hash)'}',
+              ),
+              const SizedBox(height: 6),
+              CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                value: useFastMirror,
+                onChanged: (v) => setModal(() => useFastMirror = v ?? false),
+                title: const Text(
+                  'Use optional third-party fast mirror (official is default)',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(ctx, true),
+              icon: const Icon(Icons.download_rounded),
+              label: const Text('Start Download'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final chosenName = nameCtrl.text.trim();
+    nameCtrl.dispose();
+    if (confirmed == true && mounted) {
+      final uiId = widget.controller.addDownload(
+        url: rawUrl,
+        filename: chosenName.isNotEmpty ? chosenName : info?.name,
+        expectedSha256: info?.sha256,
+        usePixeldrainFastMirror: useFastMirror,
+      );
+      if (uiId > 0) {
+        await DownloadProgressDialog.show(
+          context,
+          controller: widget.controller,
+          uiId: uiId,
+        );
+      }
+    }
+  }
+
   void _addDetected(_BrowserTabState tab, SniffedMedia media) {
+    // Suppress background preloaded Instagram/TikTok streams so FAB only targets
+    // the single visible active reel/video via ActiveMediaSnapshot.
+    if (_isTikTokOrInstagram(tab.url)) return;
     if (tab.detected.any((m) => m.url == media.url)) return;
     if (!mounted) return;
     setState(() {
@@ -1204,29 +1395,24 @@ class _BrowserTabViewState extends State<BrowserTabView> {
                     },
                   ),
                   if (t.detected.isNotEmpty ||
-                      MediaService.isMediaSiteUrl(t.url))
+                      MediaService.isMediaSiteUrl(t.url) ||
+                      PixeldrainService.isPixeldrainFileUrl(t.url))
                     Positioned(
                       right: 16,
                       bottom: 16,
                       child: FloatingActionButton(
                         heroTag: 'pakdm_dl_fab_${t.id}',
-                        tooltip: t.detected.isNotEmpty
-                            ? '${t.detected.length} Media Detected'
-                            : 'Download Media',
-                        onPressed: () {
-                          if (t.detected.isNotEmpty &&
-                              !MediaService.isMediaSiteUrl(t.url)) {
-                            _showDetectedSheet();
-                          } else {
-                            MediaDownloadDialog.show(
-                              context,
-                              controller: widget.controller,
-                              initialUrl: t.url,
-                            );
-                          }
-                        },
+                        tooltip: PixeldrainService.isPixeldrainFileUrl(t.url)
+                            ? 'Inspect & Download Pixeldrain File'
+                            : (_isTikTokOrInstagram(t.url)
+                                ? 'Download Current Video / Reel'
+                                : (t.detected.isNotEmpty
+                                    ? '${t.detected.length} Media Detected'
+                                    : 'Download Media')),
+                        onPressed: () => _handleFabDownload(t),
                         child: Badge(
-                          isLabelVisible: t.detected.isNotEmpty,
+                          isLabelVisible:
+                              t.detected.isNotEmpty && !_isTikTokOrInstagram(t.url),
                           label: Text('${t.detected.length}'),
                           child: const Icon(Icons.download_rounded),
                         ),

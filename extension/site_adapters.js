@@ -15,6 +15,7 @@
   const host = location.hostname.toLowerCase();
   const isYouTube = host === "youtube.com" || host.endsWith(".youtube.com");
   const isTikTok = host === "tiktok.com" || host.endsWith(".tiktok.com");
+  const isInstagram = host === "instagram.com" || host.endsWith(".instagram.com");
   const isPixeldrain = host === "pixeldrain.com" || host.endsWith(".pixeldrain.com");
 
   let ytButtonMode = "player"; // "player" | "bar" | "floating"
@@ -40,6 +41,9 @@
       return true;
     }
     if (isTikTok) {
+      return true;
+    }
+    if (isInstagram) {
       return true;
     }
     return false;
@@ -173,31 +177,26 @@
     }
   }
 
-  // --- Clean DOM TikTok Adapter (NO clipboard hijacking!) ---
-  function findCleanTikTokUrl() {
-    if (/\/video\/\d+/i.test(location.pathname)) {
-      return location.href.split("?")[0];
+  function showInlineNotice(msg) {
+    let toast = document.getElementById("pakdm-inline-toast");
+    if (!toast) {
+      toast = document.createElement("div");
+      toast.id = "pakdm-inline-toast";
+      toast.style.cssText =
+        "position:fixed;right:18px;top:124px;z-index:2147483647;max-width:320px;" +
+        "background:#111827;color:#f9fafb;border:1px solid #10b981;border-radius:10px;" +
+        "padding:10px 12px;font:12.5px/1.4 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.4);";
+      document.documentElement.appendChild(toast);
     }
-    const videos = Array.from(document.querySelectorAll("video"));
-    let active = null;
-    for (const v of videos) {
-      const r = v.getBoundingClientRect();
-      if (r.width >= 180 && r.height >= 200 && r.top < window.innerHeight * 0.7 && r.bottom > window.innerHeight * 0.3) {
-        active = v;
-        break;
-      }
-    }
-    let node = active;
-    for (let i = 0; i < 12 && node; i++) {
-      const link = node.querySelector?.('a[href*="/video/"]');
-      if (link?.href) return link.href.split("?")[0];
-      node = node.parentElement;
-    }
-    const canon = document.querySelector('link[rel="canonical"]')?.getAttribute("href");
-    if (canon && /\/video\/\d+/i.test(canon)) return canon.split("?")[0];
-    return location.href.split("?")[0];
+    toast.textContent = msg;
+    toast.style.display = "block";
+    clearTimeout(toast.__t);
+    toast.__t = setTimeout(() => {
+      toast.style.display = "none";
+    }, 4500);
   }
 
+  // --- Shared Active Media Detector: TikTok Adapter (NO clipboard hijacking!) ---
   function syncTikTokUi() {
     if (!isTikTok) return;
     const hasVideo = document.querySelector("video") !== null;
@@ -205,25 +204,63 @@
       hideAdapterPill();
       return;
     }
-    ensureAdapterPill("⬇ Download TikTok (No Watermark)", () => {
-      const targetUrl = findCleanTikTokUrl();
+    ensureAdapterPill("⬇ Download Current TikTok", () => {
+      const snap = window.__pakdmActiveMedia?.resolveSnapshot?.();
+      if (!snap || !snap.ok || !snap.url) {
+        showInlineNotice(
+          snap?.reason ||
+            "Could not confirm current TikTok video link. Tap Share -> Copy Link on the video."
+        );
+        return;
+      }
       safeSend({
-        action: "downloadMedia",
-        url: targetUrl,
+        action: snap.kind === "download" ? "downloadDirect" : "downloadMedia",
+        url: snap.url,
         tabUrl: location.href,
         source: "floating_button"
       });
     });
   }
 
-  // --- Pixeldrain Adapter (Desktop App resolves fast mirror via OTA) ---
+  // --- Shared Active Media Detector: Instagram Single-Current-Reel Adapter ---
+  function syncInstagramUi() {
+    if (!isInstagram) return;
+    const snap = window.__pakdmActiveMedia?.resolveSnapshot?.();
+    const hasActiveVideo = Boolean(snap?.ok) || document.querySelector("video") !== null;
+    if (!hasActiveVideo) {
+      hideAdapterPill();
+      return;
+    }
+    const label = snap?.shortcode
+      ? `⬇ Download Reel (${snap.shortcode.slice(0, 8)})`
+      : "⬇ Download Current Reel";
+    ensureAdapterPill(label, () => {
+      // Always take fresh snapshot at click time (never trust stale scroll state)
+      const fresh = window.__pakdmActiveMedia?.resolveSnapshot?.();
+      if (!fresh || !fresh.ok || !fresh.url) {
+        showInlineNotice(
+          fresh?.reason ||
+            "Scroll directly onto one visible Instagram Reel or use Share -> Copy Link."
+        );
+        return;
+      }
+      safeSend({
+        action: fresh.kind === "download" ? "downloadDirect" : "downloadMedia",
+        url: fresh.url,
+        tabUrl: location.href,
+        source: "floating_button"
+      });
+    });
+  }
+
+  // --- Pixeldrain Adapter (Desktop App inspects official filename/type/size/SHA-256 first) ---
   function syncPixeldrainUi() {
     if (!isPixeldrain) return;
     if (!/\/(?:u|api\/file)\/[a-zA-Z0-9_-]+/i.test(location.pathname)) {
       hideAdapterPill();
       return;
     }
-    ensureAdapterPill("⬇ Fast Download with PakDM", () => {
+    ensureAdapterPill("⬇ Inspect & Download with PakDM", () => {
       safeSend({
         action: "downloadDirect",
         url: location.href,
@@ -236,6 +273,7 @@
   function syncAll() {
     syncYouTubeUi();
     syncTikTokUi();
+    syncInstagramUi();
     syncPixeldrainUi();
   }
 
@@ -262,6 +300,7 @@
   if (isYouTube) {
     window.addEventListener("yt-navigate-finish", () => setTimeout(syncYouTubeUi, 350));
   }
+  window.addEventListener("pakdm-media-invalidated", () => setTimeout(syncAll, 80));
   setInterval(syncAll, 1400);
   syncAll();
 })();
