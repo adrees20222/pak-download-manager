@@ -134,7 +134,7 @@ class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
                   style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
                 ),
                 Text(
-                  'Version $_version • ${Platform.operatingSystem.toUpperCase()}',
+                  'Version $_version${AppProfile.debugLabel} • ${Platform.operatingSystem.toUpperCase()}',
                   style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                 ),
               ],

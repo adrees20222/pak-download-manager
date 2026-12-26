@@ -108,12 +108,6 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   COMPONENT Runtime)
 
 # Install Rust native engine (pak_ffi.dll) and Native Messaging host (pak-nmhost.exe)
-set(PAK_RUST_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/../rust/target/release")
-if(EXISTS "${PAK_RUST_RELEASE}/pak_ffi.dll")
-  install(FILES "${PAK_RUST_RELEASE}/pak_ffi.dll" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
-endif()
-if(EXISTS "${PAK_RUST_RELEASE}/pak-nmhost.exe")
-  install(FILES "${PAK_RUST_RELEASE}/pak-nmhost.exe" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
-endif()
+set(PAK_RUST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../rust/target/$<IF:$<CONFIG:Debug>,debug,release>")
+install(FILES "${PAK_RUST_DIR}/pak_ffi.dll" "${PAK_RUST_DIR}/pak-nmhost.exe"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)

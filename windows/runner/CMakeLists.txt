@@ -40,18 +40,17 @@ target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 add_dependencies(${BINARY_NAME} flutter_assemble)
 
 # Bundle Rust native engine (pak_ffi.dll) and Native Messaging host (pak-nmhost.exe)
-set(PAK_RUST_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/../../rust/target/release")
-if(EXISTS "${PAK_RUST_RELEASE}/pak_ffi.dll")
-  add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-      "${PAK_RUST_RELEASE}/pak_ffi.dll"
-      "$<TARGET_FILE_DIR:${BINARY_NAME}>/pak_ffi.dll"
-  )
-endif()
-if(EXISTS "${PAK_RUST_RELEASE}/pak-nmhost.exe")
-  add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-      "${PAK_RUST_RELEASE}/pak-nmhost.exe"
-      "$<TARGET_FILE_DIR:${BINARY_NAME}>/pak-nmhost.exe"
-  )
-endif()
+# Strictly match CMake configuration: Debug builds copy rust/target/debug only
+# (never falling back to release) and also stage pak-nmhost-debug.exe.
+set(PAK_RUST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../rust/target/$<IF:$<CONFIG:Debug>,debug,release>")
+add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${PAK_RUST_DIR}/pak_ffi.dll"
+    "$<TARGET_FILE_DIR:${BINARY_NAME}>/pak_ffi.dll"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${PAK_RUST_DIR}/pak-nmhost.exe"
+    "$<TARGET_FILE_DIR:${BINARY_NAME}>/pak-nmhost.exe"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${PAK_RUST_DIR}/pak-nmhost.exe"
+    "$<TARGET_FILE_DIR:${BINARY_NAME}>/$<IF:$<CONFIG:Debug>,pak-nmhost-debug.exe,pak-nmhost.exe>"
+)

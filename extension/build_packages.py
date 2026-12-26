@@ -32,81 +32,82 @@ def main():
     base_manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
     ver = base_manifest["version"]
 
-    # 1. Full Power Edition (Chromium Bundled / GitHub — deterministic fixed ID)
-    full_zip = build_dir / f"pakdm-extension-v{ver}.zip"
-    write_zip(ext_dir, full_zip, SKIP_ALWAYS)
-    print(f"[1/3] Full Power ZIP:   {full_zip} ({full_zip.stat().st_size} bytes)")
+    if "--debug-only" not in __import__("sys").argv:
+        # 1. Full Power Edition (Chromium Bundled / GitHub — deterministic fixed ID)
+        full_zip = build_dir / f"pakdm-extension-v{ver}.zip"
+        write_zip(ext_dir, full_zip, SKIP_ALWAYS)
+        print(f"[1/3] Full Power ZIP:   {full_zip} ({full_zip.stat().st_size} bytes)")
 
-    # 2. Chrome / Edge Web Store Edition (no 'key', no site_adapters.js, excludes YouTube)
-    cws_dir = build_dir / "pakdm-extension-chrome-store"
-    if cws_dir.exists():
-        shutil.rmtree(cws_dir)
-    cws_dir.mkdir(parents=True, exist_ok=True)
-    for item in ext_dir.rglob("*"):
-        if item.is_dir() or item.name in (SKIP_ALWAYS | {"site_adapters.js"}):
-            continue
-        dest = cws_dir / item.relative_to(ext_dir)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, dest)
+        # 2. Chrome / Edge Web Store Edition (no 'key', no site_adapters.js, excludes YouTube)
+        cws_dir = build_dir / "pakdm-extension-chrome-store"
+        if cws_dir.exists():
+            shutil.rmtree(cws_dir)
+        cws_dir.mkdir(parents=True, exist_ok=True)
+        for item in ext_dir.rglob("*"):
+            if item.is_dir() or item.name in (SKIP_ALWAYS | {"site_adapters.js"}):
+                continue
+            dest = cws_dir / item.relative_to(ext_dir)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dest)
 
-    cws_manifest = json.loads(json.dumps(base_manifest))
-    cws_manifest.pop("key", None)
-    cws_manifest["name"] = "PakDM Companion — Pak Download Manager Bridge"
-    cws_manifest["description"] = (
-        "Connects browser file downloads and HTML5 media streams to the locally installed "
-        "Pak Download Manager desktop app."
-    )
-    cws_manifest["content_scripts"] = [
-        {
-            "matches": ["http://*/*", "https://*/*"],
-            "exclude_matches": [
-                "*://*.youtube.com/*",
-                "*://youtube.com/*",
-                "*://youtu.be/*",
-                "*://*.pixeldrain.com/*",
-            ],
-            "js": ["player_button.js"],
-            "css": ["styles.css"],
-            "run_at": "document_idle",
+        cws_manifest = json.loads(json.dumps(base_manifest))
+        cws_manifest.pop("key", None)
+        cws_manifest["name"] = "PakDM Companion — Pak Download Manager Bridge"
+        cws_manifest["description"] = (
+            "Connects browser file downloads and HTML5 media streams to the locally installed "
+            "Pak Download Manager desktop app."
+        )
+        cws_manifest["content_scripts"] = [
+            {
+                "matches": ["http://*/*", "https://*/*"],
+                "exclude_matches": [
+                    "*://*.youtube.com/*",
+                    "*://youtube.com/*",
+                    "*://youtu.be/*",
+                    "*://*.pixeldrain.com/*",
+                ],
+                "js": ["player_button.js"],
+                "css": ["styles.css"],
+                "run_at": "document_idle",
+            }
+        ]
+        (cws_dir / "manifest.json").write_text(
+            json.dumps(cws_manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        cws_zip = build_dir / f"pakdm-extension-chrome-store-v{ver}.zip"
+        write_zip(cws_dir, cws_zip, set())
+        print(f"[2/3] Chrome Store ZIP: {cws_zip} ({cws_zip.stat().st_size} bytes)")
+
+        # 3. Firefox AMO Edition (gecko ID + data_collection_permissions, no Chromium 'key')
+        ff_dir = build_dir / "pakdm-extension-firefox"
+        if ff_dir.exists():
+            shutil.rmtree(ff_dir)
+        ff_dir.mkdir(parents=True, exist_ok=True)
+        for item in ext_dir.rglob("*"):
+            if item.is_dir() or item.name in SKIP_ALWAYS:
+                continue
+            dest = ff_dir / item.relative_to(ext_dir)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dest)
+
+        ff_manifest = json.loads(json.dumps(base_manifest))
+        ff_manifest.pop("key", None)
+        ff_manifest["background"] = {"scripts": ["background.js"]}
+        ff_manifest["browser_specific_settings"] = {
+            "gecko": {
+                "id": "pakdm@madreesdigipro.com",
+                "strict_min_version": "140.0",
+                "data_collection_permissions": {"required": ["none"]},
+            }
         }
-    ]
-    (cws_dir / "manifest.json").write_text(
-        json.dumps(cws_manifest, indent=2) + "\n", encoding="utf-8"
-    )
-    cws_zip = build_dir / f"pakdm-extension-chrome-store-v{ver}.zip"
-    write_zip(cws_dir, cws_zip, set())
-    print(f"[2/3] Chrome Store ZIP: {cws_zip} ({cws_zip.stat().st_size} bytes)")
-
-    # 3. Firefox AMO Edition (gecko ID + data_collection_permissions, no Chromium 'key')
-    ff_dir = build_dir / "pakdm-extension-firefox"
-    if ff_dir.exists():
-        shutil.rmtree(ff_dir)
-    ff_dir.mkdir(parents=True, exist_ok=True)
-    for item in ext_dir.rglob("*"):
-        if item.is_dir() or item.name in SKIP_ALWAYS:
-            continue
-        dest = ff_dir / item.relative_to(ext_dir)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, dest)
-
-    ff_manifest = json.loads(json.dumps(base_manifest))
-    ff_manifest.pop("key", None)
-    ff_manifest["background"] = {"scripts": ["background.js"]}
-    ff_manifest["browser_specific_settings"] = {
-        "gecko": {
-            "id": "pakdm@madreesdigipro.com",
-            "strict_min_version": "140.0",
-            "data_collection_permissions": {"required": ["none"]},
-        }
-    }
-    (ff_dir / "manifest.json").write_text(
-        json.dumps(ff_manifest, indent=2) + "\n", encoding="utf-8"
-    )
-    ff_zip = build_dir / f"pakdm-firefox-v{ver}.zip"
-    write_zip(ff_dir, ff_zip, set())
-    # Also keep legacy build/pakdm-extension-firefox.zip alias updated
-    shutil.copy2(ff_zip, build_dir / "pakdm-extension-firefox.zip")
-    print(f"[3/3] Firefox AMO ZIP:  {ff_zip} ({ff_zip.stat().st_size} bytes)")
+        (ff_dir / "manifest.json").write_text(
+            json.dumps(ff_manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        ff_zip = build_dir / f"pakdm-firefox-v{ver}.zip"
+        write_zip(ff_dir, ff_zip, set())
+        # Also keep legacy build/pakdm-extension-firefox.zip alias updated
+        shutil.copy2(ff_zip, build_dir / "pakdm-extension-firefox.zip")
+        print(f"[3/3] Firefox AMO ZIP:  {ff_zip} ({ff_zip.stat().st_size} bytes)")
 
     # 4. Isolated Local Debug Extension folder (NEVER published; connects ONLY
     # to `com.pakdm.host.debug` on port 41789 so production browser extension

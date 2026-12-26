@@ -166,14 +166,32 @@ class MainActivity : FlutterActivity() {
                         }.start()
                     }
                 }
+                "finishTargetFd" -> {
+                    val key = call.argument<String>("uri")
+                    val uri = pendingOutputs[key]
+                    if (uri == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                        result.success(false)
+                    } else {
+                        val done = runCatching {
+                            if (call.argument<Boolean>("publish") == true) {
+                                val values = ContentValues()
+                                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                                contentResolver.update(uri, values, null, null) == 1
+                            } else contentResolver.delete(uri, null, null) == 1
+                        }.getOrDefault(false)
+                        if (done) pendingOutputs.remove(key)
+                        result.success(done)
+                    }
+                }
                 "openTargetFd" -> {
                     val args = call.arguments as? Map<*, *>
                     val displayName = args?.get("filename") as? String ?: "download.bin"
                     val mimeType = args?.get("mimeType") as? String ?: "application/octet-stream"
-                    val subDir = args?.get("subDir") as? String ?: "PakDM"
+                    val subDir = if (packageName.endsWith(".debug")) "PakDM_Debug" else "PakDM"
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         try {
                             val values = ContentValues().apply {
+                                put(MediaStore.Downloads.IS_PENDING, 1)
                                 put(MediaStore.Downloads.DISPLAY_NAME, displayName)
                                 put(MediaStore.Downloads.MIME_TYPE, mimeType)
                                 put(
@@ -182,12 +200,14 @@ class MainActivity : FlutterActivity() {
                                 )
                             }
                             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                            val pfd = uri?.let { contentResolver.openFileDescriptor(it, "rw") }
+                            val pfd = uri?.let { runCatching { contentResolver.openFileDescriptor(it, "rw") }.getOrNull() }
                             if (uri != null && pfd != null) {
+                                pendingOutputs[uri.toString()] = uri
                                 // Transfers sole ownership of raw FD to Rust `OwnedFd`.
                                 val rawFd = pfd.detachFd()
                                 result.success(mapOf("fd" to rawFd, "uri" to uri.toString()))
                             } else {
+                                if (uri != null) contentResolver.delete(uri, null, null)
                                 result.success(null)
                             }
                         } catch (_: Exception) {
@@ -201,6 +221,8 @@ class MainActivity : FlutterActivity() {
             }
         }
     }
+
+    private val pendingOutputs = mutableMapOf<String, Uri>()
 
     private fun muxMp4AndAudio(videoPath: String, audioPath: String, outPath: String): Boolean {
         val vExt = MediaExtractor()

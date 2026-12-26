@@ -34,9 +34,6 @@ android {
     if (keystorePropertiesFile.exists()) {
         keystoreProperties.load(FileInputStream(keystorePropertiesFile))
     }
-    val allowUnsignedCiBuild =
-        (project.findProperty("allowUnsignedCiBuild")?.toString()?.toBoolean() == true) ||
-            (System.getenv("PAKDM_ALLOW_UNSIGNED_CI_BUILD")?.equals("true", ignoreCase = true) == true)
 
     signingConfigs {
         create("release") {
@@ -47,6 +44,13 @@ android {
                 storePassword = keystoreProperties.getProperty("storePassword")
             }
         }
+    }
+
+    sourceSets {
+        getByName("main").jniLibs.setSrcDirs(emptyList<String>())
+        getByName("release").jniLibs.srcDir("src/main/jniLibs")
+        getByName("profile").jniLibs.srcDir("src/main/jniLibs")
+        getByName("debug").jniLibs.srcDir("../../build/debug-jni")
     }
 
     buildTypes {
@@ -62,8 +66,6 @@ android {
             isShrinkResources = false
             signingConfig = if (keystorePropertiesFile.exists()) {
                 signingConfigs.getByName("release")
-            } else if (allowUnsignedCiBuild) {
-                signingConfigs.getByName("debug")
             } else {
                 // Fail loudly on release tasks when production signing config
                 // is absent so a debug-signed APK can never be distributed.
@@ -79,13 +81,9 @@ gradle.taskGraph.whenReady {
         (n.contains("assemblerelease") || n.contains("bundlerelease"))
     }
     val keystoreFile = rootProject.file("key.properties")
-    val allowUnsignedCi =
-        (project.findProperty("allowUnsignedCiBuild")?.toString()?.toBoolean() == true) ||
-            (System.getenv("PAKDM_ALLOW_UNSIGNED_CI_BUILD")?.equals("true", ignoreCase = true) == true)
-    if (isReleaseTask && !keystoreFile.exists() && !allowUnsignedCi) {
+    if (isReleaseTask && !keystoreFile.exists()) {
         throw org.gradle.api.GradleException(
-            "Production android/key.properties is required for release builds to preserve signing continuity. " +
-                "Pass -PallowUnsignedCiBuild=true ONLY for non-distributed CI compilation checks."
+            "Production android/key.properties is required for release builds to preserve signing continuity."
         )
     }
 }

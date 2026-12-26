@@ -6,6 +6,8 @@ import 'package:path_provider/path_provider.dart';
 /// Central runtime profile isolation so debug builds never collide with or
 /// mutate an installed production Pak Download Manager instance.
 class AppProfile {
+  static const buildCommit = String.fromEnvironment('PAKDM_GIT_SHA', defaultValue: 'local');
+  static String get debugLabel => isDebugProfile ? ' [DEBUG $buildCommit]' : '';
   static bool? _debugOverrideForTest;
   static String? _supportDirOverrideForTest;
   static String? _configDirOverrideForTest;
