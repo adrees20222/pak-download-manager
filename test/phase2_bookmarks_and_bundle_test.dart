@@ -20,7 +20,7 @@ void main() {
     svc.resetForTest();
     try {
       await svc.init();
-      expect(svc.bookmarks.length, greaterThanOrEqualTo(6));
+      expect(svc.bookmarks, isEmpty);
 
       // Sensitive auth params stripped automatically
       final added = await svc.addOrUpdate(

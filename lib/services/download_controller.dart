@@ -684,7 +684,9 @@ class DownloadController extends ChangeNotifier {
             }
           }
         }
-        proMode = raw['proMode'] as bool? ?? true;
+        // Detailed download controls are always enabled. Keep reading legacy
+        // state files, but ignore their removed Normal/Pro preference.
+        proMode = true;
         welcomeShown = raw['welcomeDismissedV2'] as bool? ?? false;
         customSaveDirSet = raw['customSaveDirSet'] as bool? ?? false;
         defaultMaxConnections =
@@ -769,7 +771,6 @@ class DownloadController extends ChangeNotifier {
     return {
       'acceptedTasks': {..._acceptedTasks, if (key != null && keyId != null) key: keyId},
       'schemaVersion': 2,
-      'proMode': proMode,
       'welcomeDismissedV2': welcomeShown,
       'customSaveDirSet': customSaveDirSet,
       'duplicateRule': duplicateRule,
@@ -3393,9 +3394,8 @@ class DownloadController extends ChangeNotifier {
   }
 
   void toggleProMode() {
-    proMode = !proMode;
-    notifyListeners();
-    _saveState();
+    // Backward-compatible no-op for old internal call sites.
+    proMode = true;
   }
 
   void updateSettings({

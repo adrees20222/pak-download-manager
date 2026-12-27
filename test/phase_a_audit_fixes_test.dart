@@ -69,27 +69,17 @@ void main() {
     }
   });
 
-  test('Quick Access preserves original 6 URLs and migrates generic GitHub to PakDM repo',
+  test('fresh bookmark store is empty and legacy user bookmarks are preserved',
       () async {
     final tmp = await Directory.systemTemp.createTemp('pakdm_quick_access_');
     AppProfile.setOverridesForTest(supportDir: tmp.path, configDir: tmp.path);
     try {
       final svc = BookmarksService();
       await svc.init(forceReload: true);
-      final urls = svc.bookmarks.map((b) => b.url).toList();
-      expect(urls, contains('https://m.youtube.com'));
-      expect(urls, contains('https://www.instagram.com'));
-      expect(urls, contains('https://www.tiktok.com'));
-      expect(urls, contains('https://m.facebook.com'));
-      expect(urls, contains('https://x.com'));
-      expect(urls, contains('https://archive.org'));
-      expect(
-        urls,
-        contains('https://github.com/adrees20222/pak-download-manager'),
-      );
-      expect(urls, isNot(contains('https://github.com')));
+      expect(svc.bookmarks, isEmpty);
 
-      // Verify legacy saved profile auto-migrates bm_seed_6 while preserving custom bookmarks
+      // Preserve legacy entries because old records do not reliably mark
+      // whether an app-seeded bookmark was edited by the user.
       final file = File('${tmp.path}${Platform.pathSeparator}browser_bookmarks.json');
       await file.writeAsString(jsonEncode({
         'show_bar': true,
@@ -116,10 +106,8 @@ void main() {
       }));
       final migratedSvc = BookmarksService();
       await migratedSvc.init(forceReload: true);
-      expect(
-        migratedSvc.bookmarks.firstWhere((b) => b.id == 'bm_seed_6').url,
-        'https://github.com/adrees20222/pak-download-manager',
-      );
+      expect(migratedSvc.bookmarks.firstWhere((b) => b.id == 'bm_seed_6').url,
+          'https://github.com');
       expect(
         migratedSvc.bookmarks.firstWhere((b) => b.id == 'bm_custom_1').url,
         'https://example.org/docs',

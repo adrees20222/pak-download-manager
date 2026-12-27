@@ -11,6 +11,7 @@ import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/address_refresh_session.dart';
+import 'package:pak_download_manager/services/appearance_service.dart';
 import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/ipc_server.dart';
@@ -19,7 +20,6 @@ import 'package:pak_download_manager/services/native_host_service.dart';
 import 'package:pak_download_manager/services/update_service.dart';
 import 'package:pak_download_manager/services/url_router.dart';
 import 'package:pak_download_manager/services/url_sanitizer.dart';
-import 'package:pak_download_manager/services/wifi_handoff_service.dart';
 import 'package:pak_download_manager/theme/pakdm_theme.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/add_download_dialog.dart';
@@ -29,7 +29,6 @@ import 'package:pak_download_manager/widgets/batch_grabber_dialog.dart';
 import 'package:pak_download_manager/widgets/browser_tab_view.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/drop_bubble_window.dart';
-import 'package:pak_download_manager/widgets/handoff_dialog.dart';
 import 'package:pak_download_manager/widgets/import_export_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
@@ -89,21 +88,36 @@ Future<void> main(List<String> args) async {
   runApp(PakDownloadManagerApp(startMinimized: startMinimized));
 }
 
-class PakDownloadManagerApp extends StatelessWidget {
+class PakDownloadManagerApp extends StatefulWidget {
   const PakDownloadManagerApp({super.key, this.startMinimized = false});
 
   final bool startMinimized;
 
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Pak Download Manager${AppProfile.debugLabel}',
-      debugShowCheckedModeBanner: false,
-      theme: PakDmTheme.lightTheme(),
-      darkTheme: PakDmTheme.darkTheme(),
-      home: HomeScreen(startMinimized: startMinimized),
-    );
+  State<PakDownloadManagerApp> createState() => _PakDownloadManagerAppState();
+}
+
+class _PakDownloadManagerAppState extends State<PakDownloadManagerApp> {
+  final AppearanceService _appearance = AppearanceService.shared;
+
+  @override
+  void initState() {
+    super.initState();
+    _appearance.load();
   }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: _appearance,
+        builder: (context, _) => MaterialApp(
+          title: 'Pak Download Manager${AppProfile.debugLabel}',
+          debugShowCheckedModeBanner: false,
+          theme: PakDmTheme.lightTheme(),
+          darkTheme: PakDmTheme.darkTheme(),
+          themeMode: _appearance.themeMode,
+          home: HomeScreen(startMinimized: widget.startMinimized),
+        ),
+      );
 }
 
 class HomeScreen extends StatefulWidget {
@@ -121,7 +135,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final DownloadController _controller = DownloadController();
   final ValueNotifier<bool> _extensionConnected = ValueNotifier<bool>(false);
   late final LocalIpcServer _ipc;
-  late final WifiHandoffService _handoff;
   Timer? _clipboardTimer;
   String _lastClipboardUrl = '';
   DateTime? _suppressClipboardUntil;
@@ -206,12 +219,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (Platform.isWindows && !Platform.environment.containsKey('FLUTTER_TEST')) {
       unawaited(NativeHostService.syncManifestsAndRegistry());
     }
-    _handoff = WifiHandoffService(
-      onIncomingLink: (url, kind) => _handleBrowserCapture({
-        'url': url,
-        'kind': kind ?? 'download',
-      }),
-    );
     _initAndroidShareListener();
     _initClipboardWatcher();
     if (AppProfile.allowLiveOtaUpdates) {
@@ -1031,7 +1038,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _highlightTimer?.cancel();
     _homeQuickUrlCtrl.dispose();
     _ipc.stop();
-    _handoff.stopReceiver();
     _extensionConnected.dispose();
     _controller.dispose();
     super.dispose();
@@ -1485,7 +1491,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         Navigator.of(context).pop();
                       },
                       categoryCounts: categoryCounts,
-                      proMode: _controller.proMode,
                       onOpenMediaDownloader: () {
                         Navigator.of(context).pop();
                         MediaDownloadDialog.show(context, controller: _controller);
@@ -1493,14 +1498,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       onOpenSniffer: () {
                         Navigator.of(context).pop();
                         MiniBrowserDialog.show(context, _controller);
-                      },
-                      onOpenHandoff: () {
-                        Navigator.of(context).pop();
-                        HandoffDialog.show(context, _handoff);
-                      },
-                      onToggleProMode: () {
-                        Navigator.of(context).pop();
-                        _controller.toggleProMode();
                       },
                       onOpenSettings: () {
                         Navigator.of(context).pop();
@@ -1645,11 +1642,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               if (isWide && showInlineTools) ...[
                 if (Platform.isWindows) ...[
                   IconButton(
-                    tooltip: 'Wi-Fi Handoff (Phone ↔ PC)',
-                    onPressed: () => HandoffDialog.show(context, _handoff),
-                    icon: const Icon(Icons.wifi_tethering_rounded),
-                  ),
-                  IconButton(
                     tooltip: 'Floating Drop Bubble',
                     onPressed: () => DesktopWindowService.openToolWindow(
                       toolKey: 'drop_bubble',
@@ -1688,8 +1680,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   icon: const Icon(Icons.apps_rounded),
                   onSelected: (choice) {
                     switch (choice) {
-                      case 'handoff':
-                        HandoffDialog.show(context, _handoff);
                       case 'bubble':
                         DesktopWindowService.openToolWindow(
                           toolKey: 'drop_bubble',
@@ -1708,10 +1698,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   },
                   itemBuilder: (_) => [
                     if (Platform.isWindows) ...[
-                      const PopupMenuItem(
-                        value: 'handoff',
-                        child: Text('Wi-Fi Handoff (Phone ↔ PC)'),
-                      ),
                       const PopupMenuItem(
                         value: 'bubble',
                         child: Text('Floating Drop Bubble'),
@@ -1757,15 +1743,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     });
                   },
                   categoryCounts: categoryCounts,
-                  proMode: _controller.proMode,
                   onOpenMediaDownloader: () => MediaDownloadDialog.show(
                     context,
                     controller: _controller,
                   ),
                   onOpenSniffer: () =>
                       MiniBrowserDialog.show(context, _controller),
-                  onOpenHandoff: () => HandoffDialog.show(context, _handoff),
-                  onToggleProMode: _controller.toggleProMode,
                   onOpenSettings: () =>
                       SettingsDialog.show(context, _controller),
                   onOpenAbout: openAbout,
@@ -2094,8 +2077,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           : isWide
                               ? _DesktopDownloadTable(
                                   items: items,
-                                  proMode: _controller.proMode,
-                                  highlightedUiId: _highlightedUiId,
+                                              highlightedUiId: _highlightedUiId,
                                   onPause: _controller.pauseOrCancel,
                                   onResume: (item) {
                                     final mediaPage = item.sourcePageUrl ??
@@ -2145,8 +2127,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               itemBuilder: (_, idx) => _DownloadCard(
                                 key: ValueKey(items[idx].taskUuid),
                                 item: items[idx],
-                                proMode: _controller.proMode,
-                                highlighted: items[idx].uiId == _highlightedUiId,
+                                          highlighted: items[idx].uiId == _highlightedUiId,
                                 enableAddressRefresh:
                                     _controller.enableAddressRefresh,
                                 speedHistory: _controller
@@ -2264,17 +2245,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             leading: const Icon(Icons.schedule_rounded),
                             title: const Text('Scheduler'),
                             onTap: () => SchedulerDialog.show(context, _controller),
-                          ),
-                          ListTile(
-                            leading: const Icon(Icons.wifi_tethering_rounded),
-                            title: const Text('Wi-Fi Handoff (Phone ↔ PC)'),
-                            onTap: () => HandoffDialog.show(context, _handoff),
-                          ),
-                          SwitchListTile(
-                            secondary: const Icon(Icons.analytics_outlined),
-                            title: const Text('Pro Mode (Detailed Segments)'),
-                            value: _controller.proMode,
-                            onChanged: (_) => _controller.toggleProMode(),
                           ),
                           ListTile(
                             leading: _checkingUpdate
@@ -2433,7 +2403,6 @@ class _EmptyState extends StatelessWidget {
 
 class _DownloadCard extends StatefulWidget {
   final DownloadItem item;
-  final bool proMode;
   final bool highlighted;
   final bool enableAddressRefresh;
   final List<int> speedHistory;
@@ -2449,7 +2418,6 @@ class _DownloadCard extends StatefulWidget {
   const _DownloadCard({
     super.key,
     required this.item,
-    required this.proMode,
     this.highlighted = false,
     this.enableAddressRefresh = true,
     this.speedHistory = const [],
@@ -2520,7 +2488,7 @@ class _DownloadCardState extends State<_DownloadCard> {
                 ],
               ),
               const SizedBox(height: 4),
-              if (widget.proMode) ...[
+              ...[
                 Text(
                   item.safeDisplayUrl,
                   maxLines: 1,
@@ -2538,7 +2506,7 @@ class _DownloadCardState extends State<_DownloadCard> {
                     : null,
                 borderRadius: BorderRadius.circular(4),
               ),
-              if (widget.proMode && item.segments.isNotEmpty) ...[
+              if (item.segments.isNotEmpty) ...[
                 const SizedBox(height: 6),
                 SizedBox(
                   height: 6,
@@ -2562,19 +2530,13 @@ class _DownloadCardState extends State<_DownloadCard> {
                 children: [
                   Expanded(
                     child: Text(
-                      widget.proMode
-                          ? (item.taskKind == TaskKind.bundle
-                              ? '${item.bundleAssetsDone} / ${item.bundleAssetsTotal} resources  •  $doneText${item.status == DownloadItemStatus.running ? '  •  ${DownloadItem.formatBytes(item.speedBps)}/s' : ''}'
-                              : (item.status == DownloadItemStatus.running
-                                  ? '$doneText / $totalText  •  ${DownloadItem.formatBytes(item.speedBps)}/s  •  ETA ${item.etaText}  •  ${item.activeConnections} conns'
-                                  : item.error != null
-                                      ? item.error!
-                                      : '$doneText / $totalText  •  ${item.category.label}'))
-                          : (item.error != null
-                              ? item.error!
-                              : (item.taskKind == TaskKind.bundle
-                                  ? '${item.bundleAssetsDone}/${item.bundleAssetsTotal} resources • $doneText'
-                                  : '$doneText / $totalText${progress != null ? ' (${(progress * 100).toStringAsFixed(0)}%)' : ''}')),
+                      (item.taskKind == TaskKind.bundle
+                          ? '${item.bundleAssetsDone} / ${item.bundleAssetsTotal} resources  •  $doneText${item.status == DownloadItemStatus.running ? '  •  ${DownloadItem.formatBytes(item.speedBps)}/s' : ''}'
+                          : (item.status == DownloadItemStatus.running
+                              ? '$doneText / $totalText  •  ${DownloadItem.formatBytes(item.speedBps)}/s  •  ETA ${item.etaText}  •  ${item.activeConnections} conns'
+                              : item.error != null
+                                  ? item.error!
+                                  : '$doneText / $totalText  •  ${item.category.label}')),
                       style: Theme.of(context).textTheme.bodySmall,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -2796,7 +2758,6 @@ class _StatusBadge extends StatelessWidget {
 
 class _DesktopDownloadTable extends StatelessWidget {
   final List<DownloadItem> items;
-  final bool proMode;
   final int? highlightedUiId;
   final bool enableAddressRefresh;
   final ValueChanged<DownloadItem> onPause;
@@ -2810,7 +2771,6 @@ class _DesktopDownloadTable extends StatelessWidget {
 
   const _DesktopDownloadTable({
     required this.items,
-    required this.proMode,
     this.highlightedUiId,
     this.enableAddressRefresh = true,
     required this.onPause,

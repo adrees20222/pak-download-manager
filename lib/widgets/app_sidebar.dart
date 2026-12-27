@@ -7,11 +7,8 @@ class AppSidebar extends StatelessWidget {
     required this.selectedCategory,
     required this.onSelectCategory,
     required this.categoryCounts,
-    required this.proMode,
     required this.onOpenMediaDownloader,
     required this.onOpenSniffer,
-    required this.onOpenHandoff,
-    required this.onToggleProMode,
     required this.onOpenSettings,
     required this.onOpenAbout,
     this.compact = false,
@@ -20,11 +17,8 @@ class AppSidebar extends StatelessWidget {
   final DownloadCategory selectedCategory;
   final ValueChanged<DownloadCategory> onSelectCategory;
   final Map<DownloadCategory, int> categoryCounts;
-  final bool proMode;
   final VoidCallback onOpenMediaDownloader;
   final VoidCallback onOpenSniffer;
-  final VoidCallback onOpenHandoff;
-  final VoidCallback onToggleProMode;
   final VoidCallback onOpenSettings;
   final VoidCallback onOpenAbout;
   final bool compact;
@@ -102,12 +96,6 @@ class AppSidebar extends StatelessWidget {
             label: 'Video & Playlists',
             compact: compact,
             onTap: onOpenMediaDownloader,
-          ),
-          _SidebarItem(
-            icon: Icons.wifi_tethering_rounded,
-            label: 'Wi-Fi Handoff',
-            compact: compact,
-            onTap: onOpenHandoff,
           ),
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 8),

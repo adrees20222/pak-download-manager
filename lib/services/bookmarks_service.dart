@@ -172,21 +172,8 @@ class BookmarksService extends ChangeNotifier {
                 .whereType<Map>()
                 .map((e) =>
                     BrowserBookmark.fromJson(Map<String, dynamic>.from(e))));
-          var migrated = false;
-          for (final bm in _bookmarks) {
-            final cleanUrl = bm.url.replaceFirst(RegExp(r'/+$'), '').toLowerCase();
-            if (bm.id == 'bm_seed_6' && cleanUrl == 'https://github.com') {
-              bm.title = 'PakDM GitHub';
-              bm.url = 'https://github.com/adrees20222/pak-download-manager';
-              bm.updatedAt = DateTime.now();
-              migrated = true;
-            }
-          }
           _ensureDefaultFolder();
           _sortAll();
-          if (migrated) {
-            await _persist();
-          }
           notifyListeners();
           return;
         }
@@ -194,7 +181,7 @@ class BookmarksService extends ChangeNotifier {
         // Corrupt file falls back cleanly to starter bookmarks without crashing.
       }
     }
-    _seedDefaults();
+    _seedEmptyDefaults();
     await _persist();
     notifyListeners();
   }
@@ -208,7 +195,7 @@ class BookmarksService extends ChangeNotifier {
     }
   }
 
-  void _seedDefaults() {
+  void _seedEmptyDefaults() {
     _folders
       ..clear()
       ..addAll([
@@ -216,26 +203,7 @@ class BookmarksService extends ChangeNotifier {
         BookmarkFolder(id: 'media', name: 'Media', sortOrder: 1),
         BookmarkFolder(id: 'tools', name: 'Research', sortOrder: 2),
       ]);
-    final starters = <(String, String, String)>[
-      ('YouTube', 'https://m.youtube.com', 'media'),
-      ('Instagram', 'https://www.instagram.com', 'media'),
-      ('TikTok', 'https://www.tiktok.com', 'media'),
-      ('Facebook', 'https://m.facebook.com', 'media'),
-      ('X', 'https://x.com', 'media'),
-      ('Archive.org', 'https://archive.org', 'tools'),
-      ('PakDM GitHub', 'https://github.com/adrees20222/pak-download-manager', 'tools'),
-    ];
     _bookmarks.clear();
-    for (var i = 0; i < starters.length; i++) {
-      final (title, url, folder) = starters[i];
-      _bookmarks.add(BrowserBookmark(
-        id: 'bm_seed_$i',
-        title: title,
-        url: url,
-        folderId: folder,
-        sortOrder: i,
-      ));
-    }
   }
 
   void _sortAll() {

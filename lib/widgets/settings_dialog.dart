@@ -3,6 +3,7 @@ import '../services/legacy_recovery.dart';
 
 import 'package:flutter/material.dart';
 import 'package:pak_download_manager/services/autostart_service.dart';
+import 'package:pak_download_manager/services/appearance_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
@@ -89,6 +90,7 @@ class _SettingsDialogState extends State<SettingsDialog>
   late bool _torrentPublicTrackers;
   late String _duplicateRule;
   late String _proxyMode;
+  late ThemeMode _themeMode;
 
   @override
   void initState() {
@@ -109,6 +111,7 @@ class _SettingsDialogState extends State<SettingsDialog>
     _torrentPublicTrackers = c.torrentPublicTrackersOptIn;
     _duplicateRule = c.duplicateRule;
     _proxyMode = c.proxyMode;
+    _themeMode = AppearanceService.shared.themeMode;
     _limitCtrl = TextEditingController(text: c.globalSpeedLimitKbps.toString());
     _dirCtrl = TextEditingController(text: c.defaultSaveDir);
     _proxyHostCtrl = TextEditingController(text: c.proxyHost);
@@ -163,6 +166,7 @@ class _SettingsDialogState extends State<SettingsDialog>
       pixeldrainMirror: _pixeldrainMirror,
       torrentPublicTrackers: _torrentPublicTrackers,
     );
+    await AppearanceService.shared.setThemeMode(_themeMode);
     if (Platform.isWindows) {
       await AutostartService.setEnabled(_autostart);
     }
@@ -196,6 +200,36 @@ class _SettingsDialogState extends State<SettingsDialog>
                   // 1. General
                   ListView(
                     children: [
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.palette_outlined),
+                        title: const Text('Appearance'),
+                        subtitle: const Text('System, light, or dark theme'),
+                        trailing: DropdownButton<ThemeMode>(
+                          value: _themeMode,
+                          underline: const SizedBox.shrink(),
+                          onChanged: (value) {
+                            if (value != null) {
+                              setState(() => _themeMode = value);
+                              AppearanceService.shared.setThemeMode(value);
+                            }
+                          },
+                          items: const [
+                            DropdownMenuItem(
+                              value: ThemeMode.system,
+                              child: Text('System'),
+                            ),
+                            DropdownMenuItem(
+                              value: ThemeMode.light,
+                              child: Text('Light'),
+                            ),
+                            DropdownMenuItem(
+                              value: ThemeMode.dark,
+                              child: Text('Dark'),
+                            ),
+                          ],
+                        ),
+                      ),
                       if (widget.controller.lastRecoveryNotice != null || widget.controller.lastStorageError != null)
                         Text(widget.controller.lastStorageError ?? widget.controller.lastRecoveryNotice!),
                       FutureBuilder<List<File>>(future:_legacyFiles,builder:(context,snapshot){
