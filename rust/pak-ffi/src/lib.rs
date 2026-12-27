@@ -439,10 +439,10 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
             }
             Err(e) => {
                 let reason = e.classify();
-                let clear_segs = matches!(
-                    reason,
-                    InterruptionReason::ServerChangedFile | InterruptionReason::ChecksumMismatch
-                );
+                // P1-C: Only clear SQLite segments when a completed file failed
+                // integrity verification and was quarantined; preserve valid
+                // partial checkpoints on ServerChangedFile / LocalPartial* / RangeNotSupported!
+                let clear_segs = matches!(reason, InterruptionReason::ChecksumMismatch);
                 let rev = persist_terminal(DownloadStatus::Failed, Some(e.to_string()), clear_segs);
                 if let Ok(guard) = host().db.lock() {
                     if let Some(ref db) = *guard {

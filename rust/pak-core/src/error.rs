@@ -14,6 +14,9 @@ pub enum InterruptionReason {
     ForbiddenOrExpired { status: u16 },
     NotFound,
     ServerChangedFile,
+    LocalPartialMissing,
+    LocalPartialChanged,
+    RangeNotSupported,
     DiskFull,
     StoragePermissionDenied,
     ChecksumMismatch,
@@ -43,6 +46,15 @@ pub enum PakError {
     #[error("Remote file changed on server (ETag/Last-Modified mismatch)")]
     FileChanged,
 
+    #[error("Saved partial file is missing: {0}")]
+    LocalPartialMissing(String),
+
+    #[error("Saved partial file was modified or truncated externally: {0}")]
+    LocalPartialChanged(String),
+
+    #[error("Server does not support HTTP byte ranges for resuming saved data")]
+    RangeNotSupported,
+
     #[error("File system error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -67,6 +79,9 @@ impl PakError {
         match self {
             PakError::Cancelled => InterruptionReason::Cancelled,
             PakError::FileChanged => InterruptionReason::ServerChangedFile,
+            PakError::LocalPartialMissing(_) => InterruptionReason::LocalPartialMissing,
+            PakError::LocalPartialChanged(_) => InterruptionReason::LocalPartialChanged,
+            PakError::RangeNotSupported => InterruptionReason::RangeNotSupported,
             PakError::ChecksumMismatch { .. } => InterruptionReason::ChecksumMismatch,
             PakError::InsecureDowngrade => InterruptionReason::InsecureDowngrade,
             PakError::RateLimited { retry_after_secs } => InterruptionReason::RateLimited {

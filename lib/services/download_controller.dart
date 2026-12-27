@@ -2751,46 +2751,128 @@ class DownloadController extends ChangeNotifier {
     _dispatchTask(item, explicitFilename: item.filename.isNotEmpty);
   }
 
+  /// Matches a freshly inspected media format against the original task's
+  /// requested `mediaFormatId` / `mediaQualityLabel` / `mediaAudioTrack`
+  /// without silently picking `formats.first` when the representation changed.
+  static MediaFormatOption? selectMatchingMediaFormat(
+    DownloadItem item,
+    List<MediaFormatOption> formats,
+  ) {
+    if (formats.isEmpty) return null;
+    final reqFormatId = item.mediaFormatId?.trim().toLowerCase();
+    if (reqFormatId != null && reqFormatId.isNotEmpty) {
+      for (final f in formats) {
+        if (f.formatSelector?.trim().toLowerCase() == reqFormatId ||
+            f.label.trim().toLowerCase() == reqFormatId) {
+          return f;
+        }
+      }
+      return null;
+    }
+    final reqYtFmt = item.ytDlpFormat?.trim().toLowerCase();
+    if (reqYtFmt != null && reqYtFmt.isNotEmpty) {
+      for (final f in formats) {
+        if (f.formatSelector?.trim().toLowerCase() == reqYtFmt) {
+          return f;
+        }
+      }
+      return null;
+    }
+    final reqQuality = item.mediaQualityLabel?.trim().toLowerCase();
+    if (reqQuality != null && reqQuality.isNotEmpty) {
+      for (final f in formats) {
+        if (f.label.trim().toLowerCase().contains(reqQuality)) {
+          return f;
+        }
+      }
+      return null;
+    }
+    // Only when the original task had no pinned representation metadata at all
+    // AND no partial bytes were committed is a default format acceptable.
+    if (item.downloadedBytes == 0) {
+      return formats.first;
+    }
+    return null;
+  }
+
+  /// P1-C: Scoped strictly to `TaskKind.media`; preserves `videoId`,
+  /// `mediaFormatId`, quality, and audio track — NEVER silently falls back to
+  /// `formats.first` and NEVER zeroes `downloadedBytes` without explicit consent.
   Future<void> _refreshExpiredMediaAndRetry(DownloadItem item) async {
+    if (item.taskKind != TaskKind.media ||
+        item.sourcePageUrl == null ||
+        item.sourcePageUrl!.trim().isEmpty) {
+      item.status = DownloadItemStatus.paused;
+      item.recoveryState = 'needs_refresh';
+      item.error =
+          'Automatic media refresh only applies to media tasks. Use Refresh download address instead.';
+      notifyListeners();
+      _saveState();
+      return;
+    }
+    if (item.downloadedBytes > 0) {
+      // Never silently zero committed bytes or mix byte offsets across remuxed media streams!
+      item.status = DownloadItemStatus.paused;
+      item.recoveryState = 'media_restart_confirm';
+      item.error =
+          'Media stream URL expired (${DownloadItem.formatBytes(item.downloadedBytes)} saved). Confirm restart to re-fetch the same quality cleanly.';
+      notifyListeners();
+      _saveState();
+      return;
+    }
     try {
       final info = await MediaService.inspectUrl(item.sourcePageUrl!);
-      if (info.formats.isNotEmpty) {
-        final chosen = info.formats.first;
-        item.url = chosen.directUrl;
-        item.audioUrl = chosen.audioUrl;
-        item.userAgent = chosen.userAgent;
-        item.referer = chosen.referer;
-        item.downloadedBytes = 0;
-        final lower = item.url.toLowerCase();
-        final isHls = lower.contains('.m3u8') ||
-            lower.contains('.mpd') ||
-            lower.contains('hls_playlist') ||
-            lower.contains('manifest/hls');
-        if (!_ffi.isAvailable || isHls) {
-          _startDartDownload(item);
-          return;
-        }
-        final engineId = _ffi.startDownload(
-          url: item.url,
-          saveDir: item.saveDir,
-          filename: item.filename,
-          maxConnections: item.maxConnections,
-          speedLimitBps: item.speedLimitBps,
-          userAgent: item.userAgent,
-          referer: item.referer,
-          cookies: item.cookies,
-          expectedSha256: item.expectedSha256,
-        );
-        if (engineId > 0) {
-          item.engineId = engineId;
-          notifyListeners();
-          _saveState();
-          return;
-        }
+      final chosen = selectMatchingMediaFormat(item, info.formats);
+      if (chosen == null) {
+        item.status = DownloadItemStatus.paused;
+        item.recoveryState = 'media_format_unavailable';
+        item.error =
+            'Original media quality (${item.mediaQualityLabel ?? item.mediaFormatId ?? item.ytDlpFormat ?? "selected format"}) is unavailable. Please select a format again.';
+        notifyListeners();
+        _saveState();
+        return;
+      }
+      item.url = chosen.directUrl;
+      item.audioUrl = chosen.audioUrl;
+      item.userAgent = chosen.userAgent;
+      item.referer = chosen.referer;
+      item.mediaFormatId ??= chosen.formatSelector;
+      item.mediaQualityLabel ??= chosen.label;
+      final lower = item.url.toLowerCase();
+      final isHls = lower.contains('.m3u8') ||
+          lower.contains('.mpd') ||
+          lower.contains('hls_playlist') ||
+          lower.contains('manifest/hls');
+      if (!_ffi.isAvailable || isHls) {
+        _startDartDownload(item);
+        return;
+      }
+      item.generation += 1;
+      final engineId = _ffi.startDownload(
+        taskId: item.uiId,
+        taskUuid: item.taskUuid,
+        generation: item.generation,
+        checkpointRevision: item.checkpointRevision,
+        lockedFilename: item.lockedFilename ?? item.filename,
+        url: item.url,
+        saveDir: item.saveDir,
+        filename: item.lockedFilename ?? item.filename,
+        maxConnections: item.maxConnections,
+        speedLimitBps: item.speedLimitBps,
+        userAgent: item.userAgent,
+        referer: item.referer,
+        cookies: item.cookies,
+        expectedSha256: item.expectedSha256,
+      );
+      if (engineId > 0) {
+        item.engineId = engineId;
+        notifyListeners();
+        _saveState();
+        return;
       }
     } catch (e) {
       item.status = DownloadItemStatus.failed;
-      item.error = 'Refresh failed: $e';
+      item.error = 'Refresh failed: ${UrlSanitizer.redactUrlsInText(e.toString())}';
       notifyListeners();
       _saveState();
       return;
@@ -2799,6 +2881,32 @@ class DownloadController extends ChangeNotifier {
     item.error = 'Could not refresh expired media URL.';
     notifyListeners();
     _saveState();
+  }
+
+  /// Explicitly starts a fresh download in a NEW separate file while leaving
+  /// the existing task and its partial `.part` file untouched on disk (P1-C/P2-B).
+  Future<int> startFreshInSeparateFile(
+    DownloadItem original, {
+    String? newUrl,
+    String? userAgent,
+    String? referer,
+    String? cookies,
+  }) async {
+    return addDownloadDurable(
+      url: (newUrl != null && newUrl.trim().isNotEmpty)
+          ? newUrl.trim()
+          : original.url,
+      filename: original.filename,
+      saveDir: original.saveDir,
+      maxConnections: original.maxConnections,
+      speedLimitBps: original.speedLimitBps,
+      expectedSha256: original.expectedSha256,
+      sourcePageUrl: original.sourcePageUrl,
+      userAgent: userAgent ?? original.userAgent,
+      referer: referer ?? original.referer,
+      cookies: cookies ?? original.cookies,
+      startPaused: false,
+    );
   }
 
   void removeItem(DownloadItem item) {
@@ -3142,13 +3250,36 @@ class DownloadController extends ChangeNotifier {
               reasonObj is Map ? reasonObj['kind']?.toString() : null;
           item.interruptionReason = reasonKind;
           if (reasonKind == 'server_changed_file') {
-            item.segments = const [];
-            item.etag = null;
-            item.lastModified = null;
-            item.downloadedBytes = 0;
-            _ffi.deleteTask(item.uiId);
+            // P1-C/P2-B: Preserve existing partial bytes on disk — NEVER auto-clear
+            // segments or wipe progress without explicit user consent!
+            item.recoveryState = 'identity_changed';
             item.error =
-                'File changed on server (ETag/Range mismatch). Tap Retry to restart cleanly.';
+                'Remote file version changed (ETag/size mismatch). Saved progress preserved — choose another link or start fresh separately.';
+          } else if (reasonKind == 'local_partial_missing') {
+            item.recoveryState = 'partial_missing';
+            item.error =
+                'Saved partial file is missing or moved. Restore the partial file or start fresh in a separate file.';
+          } else if (reasonKind == 'local_partial_changed') {
+            item.recoveryState = 'partial_changed';
+            item.error =
+                'Saved partial file was modified externally. Existing file preserved — choose Start Fresh in a separate file.';
+          } else if (reasonKind == 'range_not_supported') {
+            item.recoveryState = 'range_not_supported';
+            item.error =
+                'Server does not support byte ranges to resume saved data. Existing partial preserved — refresh address or start fresh separately.';
+          } else if (reasonKind == 'insecure_downgrade') {
+            item.recoveryState = 'insecure_downgrade';
+            item.error =
+                'Blocked insecure HTTPS-to-HTTP redirect to protect credentials.';
+          } else if (reasonKind == 'auth_required') {
+            item.recoveryState = 'auth_required';
+            item.error =
+                'Authentication required (HTTP 401). Sign in via Refresh download address to continue.';
+          } else if (reasonKind == 'forbidden_or_expired') {
+            item.recoveryState = 'needs_refresh';
+            item.error = item.downloadedBytes > 0
+                ? 'Address may have expired · ${DownloadItem.formatBytes(item.downloadedBytes)} saved. Use Refresh download address.'
+                : 'Access denied or temporary link expired (HTTP 403/410).';
           } else if (reasonKind == 'disk_full') {
             item.error = 'Disk full — free up storage space and retry.';
           } else if (reasonKind == 'storage_permission_denied') {
@@ -3162,7 +3293,9 @@ class DownloadController extends ChangeNotifier {
             item.error =
                 'Checksum mismatch — corrupted file quarantined. Tap Retry to re-download from official source.';
           } else {
-            item.error = ev['error']?.toString() ?? 'Download failed';
+            item.error = UrlSanitizer.redactUrlsInText(
+              ev['error']?.toString() ?? 'Download failed',
+            );
           }
           changed = true;
           shouldSave = true;

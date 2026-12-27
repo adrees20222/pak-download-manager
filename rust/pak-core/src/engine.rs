@@ -454,6 +454,52 @@ async fn replace_file_with_retry(
     unreachable!()
 }
 
+/// Validates saved resume segments before touching any on-disk `.part` file.
+/// Enforces sorted, non-overlapping half-open intervals `[start, end)` with
+/// `start <= pos <= end` and `end <= total_size` (when known).
+/// Returns `(committed_bytes, max_written_pos)`.
+pub fn validate_saved_segments(
+    segs: &[Segment],
+    total_size: Option<u64>,
+) -> Result<(u64, u64), PakError> {
+    if segs.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut sorted: Vec<&Segment> = segs.iter().collect();
+    sorted.sort_by_key(|s| (s.start, s.end));
+    let mut prev_end = 0u64;
+    let mut committed = 0u64;
+    let mut max_pos = 0u64;
+    for (idx, s) in sorted.iter().enumerate() {
+        if s.pos < s.start || s.pos > s.end {
+            return Err(PakError::LocalPartialChanged(format!(
+                "Segment {} has out-of-bounds cursor ({} not in {}..={})",
+                s.id, s.pos, s.start, s.end
+            )));
+        }
+        if idx > 0 && s.start < prev_end {
+            return Err(PakError::LocalPartialChanged(format!(
+                "Segment {} overlaps prior interval ({} < {})",
+                s.id, s.start, prev_end
+            )));
+        }
+        if let Some(ts) = total_size {
+            if s.end > ts {
+                return Err(PakError::LocalPartialChanged(format!(
+                    "Segment {} end ({}) exceeds remote size ({})",
+                    s.id, s.end, ts
+                )));
+            }
+        }
+        committed = committed.saturating_add(s.pos.saturating_sub(s.start));
+        if s.pos > max_pos {
+            max_pos = s.pos;
+        }
+        prev_end = s.end;
+    }
+    Ok((committed, max_pos))
+}
+
 /// Runs a complete multi-segment download to `save_dir/filename` (or `cfg.target_file`), returning the final path.
 pub async fn download_file(
     mut cfg: DownloadConfig,
@@ -495,10 +541,17 @@ pub async fn download_file(
     let identity = DownloadIdentity::from_probe(&cfg.url, &probe);
 
     let using_external_fd = cfg.target_file.is_some();
-    let final_path = cfg.save_dir.join(&probe.filename);
-    let legacy_part_path = cfg.save_dir.join(format!("{}.pak.part", probe.filename));
+    // Lock destination filename to caller-specified locked filename when present.
+    let locked_name = cfg
+        .filename
+        .as_deref()
+        .map(sanitize_filename)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| probe.filename.clone());
+    let final_path = cfg.save_dir.join(&locked_name);
+    let legacy_part_path = cfg.save_dir.join(format!("{locked_name}.pak.part"));
     let scoped_part_path = match cfg.task_id {
-        Some(tid) if tid > 0 => cfg.save_dir.join(format!("{}.pak.{tid}.part", probe.filename)),
+        Some(tid) if tid > 0 => cfg.save_dir.join(format!("{locked_name}.pak.{tid}.part")),
         _ => legacy_part_path.clone(),
     };
     // Preserve seamless resume for pre-upgrade `.pak.part` files when saved_segments exist.
@@ -513,29 +566,68 @@ pub async fn download_file(
         scoped_part_path
     };
 
-    let reconciled_saved = match cfg.saved_segments.clone() {
-        Some(segs) if !segs.is_empty() && probe.resumable => {
-            if using_external_fd {
+    // P1-C: Strict resume reconciliation — NEVER silently truncate an existing
+    // `.part` file or ignore lost saved progress!
+    let reconciled_saved = if let Some(segs) = cfg.saved_segments.clone().filter(|s| !s.is_empty()) {
+        let (committed_bytes, max_pos) = validate_saved_segments(&segs, probe.total_size)?;
+        if committed_bytes > 0 {
+            if !probe.resumable {
+                return Err(PakError::RangeNotSupported);
+            }
+            if let Some(ref ext_file) = cfg.target_file {
+                let ext_len = ext_file.metadata().map(|m| m.len()).unwrap_or(0);
+                if ext_len < max_pos {
+                    return Err(PakError::LocalPartialMissing(format!(
+                        "Scoped target document has {ext_len} bytes, expected at least {max_pos}"
+                    )));
+                }
+                if let Some(ts) = probe.total_size {
+                    if ext_len > ts {
+                        return Err(PakError::LocalPartialChanged(format!(
+                            "Scoped target document ({ext_len} bytes) exceeds remote size ({ts})"
+                        )));
+                    }
+                }
                 Some(segs)
             } else {
-                let max_pos = segs.iter().map(|s| s.pos).max().unwrap_or(0);
-                let disk_ok = tokio::fs::metadata(&part_path)
-                    .await
-                    .map(|m| m.len() >= max_pos)
-                    .unwrap_or(false);
-                if disk_ok && max_pos > 0 {
-                    Some(segs)
-                } else {
-                    None
+                let meta = match tokio::fs::metadata(&part_path).await {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(PakError::LocalPartialMissing(
+                            part_path.to_string_lossy().into_owned(),
+                        ));
+                    }
+                    Err(e) => return Err(PakError::Io(e)),
+                };
+                if meta.len() < max_pos {
+                    return Err(PakError::LocalPartialChanged(format!(
+                        "Partial file length ({}) is smaller than checkpoint ({max_pos})",
+                        meta.len()
+                    )));
                 }
+                if let Some(ts) = probe.total_size {
+                    if meta.len() > ts {
+                        return Err(PakError::LocalPartialChanged(format!(
+                            "Partial file length ({}) exceeds remote size ({ts})",
+                            meta.len()
+                        )));
+                    }
+                }
+                Some(segs)
             }
+        } else {
+            None
         }
-        _ => None,
+    } else {
+        None
     };
 
     if let Some(ref ext_file) = cfg.target_file {
         if let Some(size) = probe.total_size {
-            ext_file.set_len(size)?;
+            let cur_len = ext_file.metadata().map(|m| m.len()).unwrap_or(0);
+            if reconciled_saved.is_none() || cur_len < size {
+                ext_file.set_len(size)?;
+            }
         }
     } else {
         tokio::fs::create_dir_all(&cfg.save_dir).await?;
@@ -546,7 +638,10 @@ pub async fn download_file(
             .open(&part_path)
             .await?;
         if let Some(size) = probe.total_size {
-            file.set_len(size).await?;
+            let cur_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+            if reconciled_saved.is_none() || cur_len < size {
+                file.set_len(size).await?;
+            }
         }
         file.sync_data().await?;
     }
@@ -744,11 +839,25 @@ pub async fn download_file(
     ctx.done_notify.notify_waiters();
     reporter.abort();
 
-    // Emit final flushed checkpoint snapshot after all workers have joined and flushed.
+    // P1-C Ordered Drain & Flush: ensure all written bytes are flushed to disk
+    // (`sync_data`) BEFORE emitting the final checkpoint snapshot or returning
+    // `Cancelled`/`Err` so SQLite checkpoint commit never outruns disk data.
     let (final_done, final_all_done, final_segs) = {
         let p = ctx.planner.lock().await;
         (p.total_downloaded(), p.all_done(), p.segments.clone())
     };
+    if final_done > 0 {
+        if let Some(ref ext_file) = ctx.cfg.target_file {
+            let ext_clone = Arc::clone(ext_file);
+            let _ = tokio::task::spawn_blocking(move || ext_clone.sync_data()).await;
+        } else if let Ok(f) = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .await
+        {
+            let _ = f.sync_data().await;
+        }
+    }
     let final_total = total_size.or(if final_all_done { Some(final_done) } else { None });
     if let Some(ref tx) = progress_tx {
         let _ = tx.send(ProgressSnapshot {
@@ -1405,18 +1514,132 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, PakError::FileChanged));
 
-        // 3. Missing .pak.part with stale saved_segments -> reconciles cleanly from byte 0 & matches SHA-256
+        // 3. Missing .pak.part with committed saved_segments -> MUST return typed
+        //    LocalPartialMissing rather than silently resetting from byte 0 (P1-C).
         let cfg_missing = DownloadConfig {
             url: url.clone(),
             save_dir: dir.clone(),
             filename: Some("test3.bin".to_string()),
             max_connections: 2,
-            expected_sha256: Some(expected_sha),
-            saved_segments: Some(saved_segs),
+            expected_sha256: Some(expected_sha.clone()),
+            saved_segments: Some(saved_segs.clone()),
             ..Default::default()
         };
-        let out3 = download_file(cfg_missing, Arc::new(AtomicBool::new(false)), None).await.unwrap();
+        let err_missing = download_file(cfg_missing, Arc::new(AtomicBool::new(false)), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_missing, PakError::LocalPartialMissing(_)));
+
+        // 4. Externally truncated .pak.part -> MUST return LocalPartialChanged AND
+        //    preserve the existing file bytes without silent truncation!
+        let trunc_part = dir.join("test4.bin.pak.part");
+        let sentinel_bytes = b"PRESERVE-EXISTING-PARTIAL-BYTES-DO-NOT-TRUNCATE";
+        std::fs::write(&trunc_part, sentinel_bytes).unwrap();
+        let cfg_trunc = DownloadConfig {
+            url: url.clone(),
+            save_dir: dir.clone(),
+            filename: Some("test4.bin".to_string()),
+            max_connections: 2,
+            saved_segments: Some(saved_segs.clone()),
+            ..Default::default()
+        };
+        let err_trunc = download_file(cfg_trunc, Arc::new(AtomicBool::new(false)), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_trunc, PakError::LocalPartialChanged(_)));
+        assert_eq!(
+            std::fs::read(&trunc_part).unwrap(),
+            sentinel_bytes,
+            "Existing partial bytes MUST NOT be silently truncated"
+        );
+
+        // 5. Explicit fresh start (saved_segments: None) succeeds cleanly & matches SHA-256
+        let cfg_fresh = DownloadConfig {
+            url: url.clone(),
+            save_dir: dir.clone(),
+            filename: Some("test3.bin".to_string()),
+            max_connections: 2,
+            expected_sha256: Some(expected_sha),
+            saved_segments: None,
+            ..Default::default()
+        };
+        let out3 = download_file(cfg_fresh, Arc::new(AtomicBool::new(false)), None).await.unwrap();
         assert_eq!(std::fs::read(&out3).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1c_no_silent_truncation_on_lost_range_or_invalid_segments() {
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 199) as u8).collect();
+        let data = Arc::new(payload.clone());
+
+        // Server that responds 200 OK (NO Accept-Ranges / NO 206)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let d = Arc::clone(&data);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        d.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&d[..d.len().min(64)]).await;
+                });
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/norange.bin", addr.port());
+        let dir = std::env::temp_dir().join(format!("pak_p1c_notrunc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part = dir.join("norange.bin.pak.part");
+        let sentinel = vec![0xABu8; 64 * 1024];
+        std::fs::write(&part, &sentinel).unwrap();
+
+        let err = download_file(
+            DownloadConfig {
+                url: url.clone(),
+                save_dir: dir.clone(),
+                filename: Some("norange.bin".to_string()),
+                saved_segments: Some(vec![Segment {
+                    id: 0,
+                    start: 0,
+                    pos: 32 * 1024,
+                    end: payload.len() as u64,
+                    busy: false,
+                    last_progress_ms: 0,
+                }]),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PakError::RangeNotSupported));
+        assert_eq!(
+            std::fs::read(&part).unwrap(),
+            sentinel,
+            "RangeNotSupported must NEVER truncate existing partial file"
+        );
+
+        // Overlapping segments must return LocalPartialChanged without truncating
+        let overlap_err = validate_saved_segments(
+            &[
+                Segment { id: 0, start: 0, pos: 100, end: 200, busy: false, last_progress_ms: 0 },
+                Segment { id: 1, start: 150, pos: 180, end: 300, busy: false, last_progress_ms: 0 },
+            ],
+            Some(400),
+        )
+        .unwrap_err();
+        assert!(matches!(overlap_err, PakError::LocalPartialChanged(_)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
