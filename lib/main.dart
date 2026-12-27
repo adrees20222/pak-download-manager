@@ -34,7 +34,7 @@ import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
 import 'package:pak_download_manager/widgets/popup_window_app.dart';
 import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
-import 'package:pak_download_manager/widgets/settings_dialog.dart';
+import 'package:pak_download_manager/widgets/settings_page.dart';
 import 'package:pak_download_manager/widgets/tool_window_app.dart';
 import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 import 'package:pak_download_manager/widgets/update_dialog.dart';
@@ -1501,7 +1501,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       },
                       onOpenSettings: () {
                         Navigator.of(context).pop();
-                        SettingsDialog.show(context, _controller);
+                        setState(() => _mobileTabIndex = 2);
                       },
                       onOpenAbout: () {
                         Navigator.of(context).pop();
@@ -1749,14 +1749,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ),
                   onOpenSniffer: () =>
                       MiniBrowserDialog.show(context, _controller),
-                  onOpenSettings: () =>
-                      SettingsDialog.show(context, _controller),
+                  onOpenSettings: () => setState(() => _mobileTabIndex = 2),
                   onOpenAbout: openAbout,
                 ),
               Expanded(
                 child: IndexedStack(
                   index: isWide
-                      ? (_mobileTabIndex == 1 ? 1 : 0)
+                      ? (_mobileTabIndex == 1
+                          ? 1
+                          : (_mobileTabIndex == 2 ? 2 : 0))
                       : _mobileTabIndex,
                   children: [
                     Column(
@@ -1884,9 +1885,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       },
                                     ),
                                     const SizedBox(height: 12),
-                                    Row(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
+                                    Wrap(
+                                      spacing: 10,
+                                      runSpacing: 10,
+                                      alignment: WrapAlignment.center,
                                       children: [
                                         FilledButton.icon(
                                           onPressed: () =>
@@ -1895,7 +1897,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                           icon: const Icon(Icons.add, size: 18),
                                           label: const Text('Add URL'),
                                         ),
-                                        const SizedBox(width: 10),
                                         FilledButton.tonalIcon(
                                           onPressed: () => setState(() {
                                             _showMobileDownloads = true;
@@ -2226,99 +2227,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         }
                       },
                     ),
-                    if (!isWide)
-                      ListView(
-                        padding: const EdgeInsets.all(12),
-                        children: [
-                          ListTile(
-                            leading: const Icon(Icons.tune_rounded),
-                            title: const Text('Download Settings'),
-                            subtitle: Text(_controller.defaultSaveDir),
-                            onTap: () => SettingsDialog.show(context, _controller),
-                          ),
-                          ListTile(
-                            leading: const Icon(Icons.dynamic_feed_rounded),
-                            title: const Text('Batch Wildcard Grabber'),
-                            onTap: () => BatchGrabberDialog.show(context, _controller),
-                          ),
-                          ListTile(
-                            leading: const Icon(Icons.schedule_rounded),
-                            title: const Text('Scheduler'),
-                            onTap: () => SchedulerDialog.show(context, _controller),
-                          ),
-                          ListTile(
-                            leading: _checkingUpdate
-                                ? const SizedBox(
-                                    width: 22,
-                                    height: 22,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 2),
-                                  )
-                                : const Icon(Icons.system_update_alt),
-                            title: const Text('Check for Updates'),
-                            subtitle: Text('Current version: v$_appVersion'),
-                            onTap:
-                                _checkingUpdate ? null : _checkUpdatesManually,
-                          ),
-                          ListTile(
-                            leading: const Icon(Icons.help_outline_rounded),
-                            title: const Text('Quick Start Guide'),
-                            onTap: _openWelcomeGuide,
-                          ),
-                          ListTile(
-                            leading: const Icon(Icons.info_outline_rounded),
-                            title: const Text('About Pak Download Manager'),
-                            onTap: openAbout,
-                          ),
-                          const SizedBox(height: 16),
-                          Opacity(
-                            opacity: 0.62,
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 16, vertical: 8),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'Developer Credit',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelMedium
-                                        ?.copyWith(fontWeight: FontWeight.w600),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    'Name: Muhammad Adrees',
-                                    style:
-                                        Theme.of(context).textTheme.bodySmall,
-                                  ),
-                                  Text(
-                                    'App Version: $_appVersion',
-                                    style:
-                                        Theme.of(context).textTheme.bodySmall,
-                                  ),
-                                  InkWell(
-                                    onTap: () => DeveloperAboutDialog.openUrl(
-                                      context,
-                                      'https://github.com/adrees20222/pak-download-manager',
-                                    ),
-                                    child: Text(
-                                      'GitHub: https://github.com/adrees20222/pak-download-manager',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(
-                                            decoration:
-                                                TextDecoration.underline,
-                                          ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
+                    SettingsPage(
+                      controller: _controller,
+                      active: _mobileTabIndex == 2,
+                      onOpenBatch: () =>
+                          BatchGrabberDialog.show(context, _controller),
+                      onOpenScheduler: () =>
+                          SchedulerDialog.show(context, _controller),
+                      onCheckUpdates: _checkingUpdate
+                          ? () {}
+                          : () => _checkUpdatesManually(),
+                      onOpenGuide: _openWelcomeGuide,
+                      onOpenAbout: openAbout,
+                    ),
                   ],
                 ),
               ),

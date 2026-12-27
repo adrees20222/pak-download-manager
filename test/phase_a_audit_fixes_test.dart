@@ -69,7 +69,7 @@ void main() {
     }
   });
 
-  test('fresh bookmark store is empty and legacy user bookmarks are preserved',
+  test('fresh store is empty and migration removes exact seeds only',
       () async {
     final tmp = await Directory.systemTemp.createTemp('pakdm_quick_access_');
     AppProfile.setOverridesForTest(supportDir: tmp.path, configDir: tmp.path);
@@ -78,8 +78,8 @@ void main() {
       await svc.init(forceReload: true);
       expect(svc.bookmarks, isEmpty);
 
-      // Preserve legacy entries because old records do not reliably mark
-      // whether an app-seeded bookmark was edited by the user.
+      // Remove the exact untouched seed, preserve an edited seed and custom
+      // user bookmark.
       final file = File('${tmp.path}${Platform.pathSeparator}browser_bookmarks.json');
       await file.writeAsString(jsonEncode({
         'show_bar': true,
@@ -88,6 +88,20 @@ void main() {
           {'id': 'tools', 'name': 'Research', 'sort_order': 2},
         ],
         'bookmarks': [
+          {
+            'id': 'bm_seed_0',
+            'title': 'YouTube',
+            'url': 'https://m.youtube.com',
+            'folder_id': 'media',
+            'sort_order': 0,
+          },
+          {
+            'id': 'bm_seed_1',
+            'title': 'My Instagram',
+            'url': 'https://www.instagram.com',
+            'folder_id': 'media',
+            'sort_order': 1,
+          },
           {
             'id': 'bm_seed_6',
             'title': 'GitHub',
@@ -106,8 +120,10 @@ void main() {
       }));
       final migratedSvc = BookmarksService();
       await migratedSvc.init(forceReload: true);
-      expect(migratedSvc.bookmarks.firstWhere((b) => b.id == 'bm_seed_6').url,
-          'https://github.com');
+      expect(migratedSvc.bookmarks.any((b) => b.id == 'bm_seed_0'), isFalse);
+      expect(migratedSvc.bookmarks.firstWhere((b) => b.id == 'bm_seed_1').title,
+          'My Instagram');
+      expect(migratedSvc.bookmarks.any((b) => b.id == 'bm_seed_6'), isFalse);
       expect(
         migratedSvc.bookmarks.firstWhere((b) => b.id == 'bm_custom_1').url,
         'https://example.org/docs',

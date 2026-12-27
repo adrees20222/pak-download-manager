@@ -172,8 +172,10 @@ class BookmarksService extends ChangeNotifier {
                 .whereType<Map>()
                 .map((e) =>
                     BrowserBookmark.fromJson(Map<String, dynamic>.from(e))));
+          final cleanedSeeds = _removeUntouchedLegacySeeds();
           _ensureDefaultFolder();
           _sortAll();
+          if (cleanedSeeds) await _persist();
           notifyListeners();
           return;
         }
@@ -184,6 +186,41 @@ class BookmarksService extends ChangeNotifier {
     _seedEmptyDefaults();
     await _persist();
     notifyListeners();
+  }
+
+  bool _removeUntouchedLegacySeeds() {
+    const seeds = <String, (String, String, String, int)>{
+      'bm_seed_0': ('YouTube', 'https://m.youtube.com', 'media', 0),
+      'bm_seed_1': ('Instagram', 'https://www.instagram.com', 'media', 1),
+      'bm_seed_2': ('TikTok', 'https://www.tiktok.com', 'media', 2),
+      'bm_seed_3': ('Facebook', 'https://m.facebook.com', 'media', 3),
+      'bm_seed_4': ('X', 'https://x.com', 'media', 4),
+      'bm_seed_5': ('Archive.org', 'https://archive.org', 'tools', 5),
+    };
+    var changed = false;
+    _bookmarks.removeWhere((bookmark) {
+      final seed = seeds[bookmark.id];
+      final isExactSeed = seed != null &&
+          bookmark.title == seed.$1 &&
+          bookmark.url == seed.$2 &&
+          bookmark.folderId == seed.$3 &&
+          bookmark.sortOrder == seed.$4 &&
+          bookmark.favicon == null;
+      // Seed 6 was migrated in older versions. Remove only its known untouched
+      // historical values, preserving renamed, moved, or otherwise edited rows.
+      final isKnownGitHubSeed = bookmark.id == 'bm_seed_6' &&
+          bookmark.folderId == 'tools' &&
+          bookmark.sortOrder == 6 &&
+          bookmark.favicon == null &&
+          ((bookmark.title == 'GitHub' &&
+                  bookmark.url == 'https://github.com') ||
+              (bookmark.title == 'PakDM GitHub' &&
+                  bookmark.url ==
+                      'https://github.com/adrees20222/pak-download-manager'));
+      if (isExactSeed || isKnownGitHubSeed) changed = true;
+      return isExactSeed || isKnownGitHubSeed;
+    });
+    return changed;
   }
 
   void _ensureDefaultFolder() {

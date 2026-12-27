@@ -16,7 +16,7 @@ class AppearanceService extends ChangeNotifier {
   Future<void> load() async {
     try {
       final dir = await AppProfile.supportDirectory();
-      final file = File(dir.path + Platform.pathSeparator + 'appearance.json');
+      final file = File('${dir.path}${Platform.pathSeparator}appearance.json');
       if (await file.exists()) {
         final value = jsonDecode(await file.readAsString());
         final raw = value is Map ? value['themeMode'] : null;
@@ -39,8 +39,8 @@ class AppearanceService extends ChangeNotifier {
     try {
       final dir = await AppProfile.supportDirectory();
       await dir.create(recursive: true);
-      final file = File(dir.path + Platform.pathSeparator + 'appearance.json');
-      final temp = File(file.path + '.tmp');
+      final file = File('${dir.path}${Platform.pathSeparator}appearance.json');
+      final temp = File('${file.path}.tmp');
       await temp.writeAsString(
         jsonEncode({
           'themeMode': switch (value) {
