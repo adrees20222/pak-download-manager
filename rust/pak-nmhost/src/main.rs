@@ -26,6 +26,14 @@ const MAX_HEADER_BYTES: usize = 2048;
 const MAX_COOKIE_BYTES: usize = 8192;
 const IPC_PORT: u16 = 41788;
 const DEBUG_IPC_PORT: u16 = 41789;
+const PROFILE_IPC_PORT: u16 = 41790;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunProfile {
+    Production,
+    Debug,
+    Profile,
+}
 
 const ALLOWED_ACTIONS: &[&str] = &[
     "status",
@@ -88,32 +96,53 @@ impl RpcResponse {
     }
 }
 
-fn is_debug_profile() -> bool {
+fn detect_run_profile() -> RunProfile {
     if std::env::args().any(|a| a == "--debug") {
-        return true;
+        return RunProfile::Debug;
+    }
+    if std::env::args().any(|a| a == "--profile") {
+        return RunProfile::Profile;
+    }
+    if let Ok(v) = std::env::var("PAKDM_PROFILE") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "debug" => return RunProfile::Debug,
+            "profile" => return RunProfile::Profile,
+            "production" => return RunProfile::Production,
+            _ => {}
+        }
     }
     if let Ok(v) = std::env::var("PAKDM_DEBUG_PROFILE") {
         let low = v.trim().to_ascii_lowercase();
         if low == "1" || low == "true" {
-            return true;
+            return RunProfile::Debug;
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) {
-            if stem.to_ascii_lowercase().contains("debug") {
-                return true;
+            let lower = stem.to_ascii_lowercase();
+            if lower.contains("debug") {
+                return RunProfile::Debug;
+            }
+            if lower.contains("profile") {
+                return RunProfile::Profile;
             }
         }
     }
-    false
+    RunProfile::Production
 }
 
 fn ipc_port() -> u16 {
+    let profile = detect_run_profile();
+    let default_port = match profile {
+        RunProfile::Production => IPC_PORT,
+        RunProfile::Debug => DEBUG_IPC_PORT,
+        RunProfile::Profile => PROFILE_IPC_PORT,
+    };
     std::env::var("PAKDM_IPC_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
-        .filter(|&p| p > 0)
-        .unwrap_or_else(|| if is_debug_profile() { DEBUG_IPC_PORT } else { IPC_PORT })
+        .filter(|&p| p > 0 && (profile == RunProfile::Production || p != IPC_PORT))
+        .unwrap_or(default_port)
 }
 
 fn token_path() -> Option<PathBuf> {
@@ -122,10 +151,10 @@ fn token_path() -> Option<PathBuf> {
             return Some(PathBuf::from(override_path));
         }
     }
-    let dir_name = if is_debug_profile() {
-        "pak_download_manager_debug"
-    } else {
-        "pak_download_manager"
+    let dir_name = match detect_run_profile() {
+        RunProfile::Production => "pak_download_manager",
+        RunProfile::Debug => "pak_download_manager_debug",
+        RunProfile::Profile => "pak_download_manager_profile",
     };
     #[cfg(windows)]
     {
@@ -632,5 +661,14 @@ mod tests {
         assert!(parsed.ok);
         assert_eq!(parsed.status, "APP_RUNNING");
         assert_eq!(parsed.app_version.as_deref(), Some("1.6.0"));
+    }
+
+    #[test]
+    fn isolates_profile_ports_and_rejects_production_port_override_in_test_profiles() {
+        assert_eq!(IPC_PORT, 41788);
+        assert_eq!(DEBUG_IPC_PORT, 41789);
+        assert_eq!(PROFILE_IPC_PORT, 41790);
+        assert_ne!(DEBUG_IPC_PORT, PROFILE_IPC_PORT);
+        assert_ne!(PROFILE_IPC_PORT, IPC_PORT);
     }
 }

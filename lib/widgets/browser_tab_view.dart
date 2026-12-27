@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/bookmarks_service.dart';
 import 'package:pak_download_manager/services/browser_sniffer_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
@@ -71,6 +72,8 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
   int _pendingPopupsDelta = 0;
   Timer? _counterFlushTimer;
   bool _webView2Missing = false;
+  static WebViewEnvironment? _isolatedWebViewEnv;
+  bool _webViewEnvReady = true;
 
   BrowserShieldMode get _shieldMode => _shieldService.globalMode;
 
@@ -278,6 +281,21 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     if (!kIsWeb &&
         Platform.isWindows &&
         !Platform.environment.containsKey('FLUTTER_TEST')) {
+      if (AppProfile.isIsolatedTestProfile && _isolatedWebViewEnv == null) {
+        _webViewEnvReady = false;
+        AppProfile.webViewUserDataDirectory().then((dir) async {
+          if (dir != null) {
+            try {
+              _isolatedWebViewEnv = await WebViewEnvironment.create(
+                settings: WebViewEnvironmentSettings(
+                  userDataFolder: dir.path,
+                ),
+              );
+            } catch (_) {}
+          }
+          if (mounted) setState(() => _webViewEnvReady = true);
+        });
+      }
       WebViewEnvironment.getAvailableVersion().then((ver) {
         if (mounted && (ver == null || ver.trim().isEmpty)) {
           setState(() => _webView2Missing = true);
@@ -1511,10 +1529,14 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
               if (t.url.isEmpty) {
                 return _buildBrowserHome();
               }
+              if (!_webViewEnvReady) {
+                return const Center(child: CircularProgressIndicator());
+              }
               return Stack(
                 key: ValueKey('tab_${t.id}'),
                 children: [
                   InAppWebView(
+                    webViewEnvironment: _isolatedWebViewEnv,
                     initialUrlRequest: URLRequest(url: WebUri(t.url)),
                     initialUserScripts: (!t.isOfflineBundle && _isShieldActiveFor(t.url))
                         ? UnmodifiableListView<UserScript>([

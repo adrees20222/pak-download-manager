@@ -61,14 +61,14 @@ class DownloadKeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
-        if (action == ACTION_PAUSE_ALL) {
+        if (action == actionPauseAll(this) || action == ACTION_PAUSE_ALL) {
             onPauseAllRequested?.invoke()
             currentActiveCount = 0
             releaseLocks()
             stopSelf()
             return START_NOT_STICKY
         }
-        if (action == ACTION_STOP) {
+        if (action == actionStop(this) || action == ACTION_STOP) {
             currentActiveCount = 0
             releaseLocks()
             stopSelf()
@@ -106,7 +106,7 @@ class DownloadKeepAliveService : Service() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
-            "PakDownloadManager::BackgroundDownloadLock"
+            "${packageName}::BackgroundDownloadLock"
         ).apply {
             setReferenceCounted(false)
             acquire(WAKE_LOCK_TIMEOUT_MS)
@@ -118,7 +118,7 @@ class DownloadKeepAliveService : Service() {
         } else {
             WifiManager.WIFI_MODE_FULL_HIGH_PERF
         }
-        wifiLock = wm?.createWifiLock(mode, "PakDownloadManager::WifiLock")?.apply {
+        wifiLock = wm?.createWifiLock(mode, "${packageName}::WifiLock")?.apply {
             setReferenceCounted(false)
             acquire()
         }
@@ -154,6 +154,9 @@ class DownloadKeepAliveService : Service() {
         private const val LOCK_RENEW_INTERVAL_MS = 45 * 60 * 1000L
         const val ACTION_STOP = "com.madreesdigipro.pakdm.ACTION_STOP_SERVICE"
         const val ACTION_PAUSE_ALL = "com.madreesdigipro.pakdm.ACTION_PAUSE_ALL"
+
+        fun actionStop(ctx: Context): String = "${ctx.packageName}.ACTION_STOP_SERVICE"
+        fun actionPauseAll(ctx: Context): String = "${ctx.packageName}.ACTION_PAUSE_ALL"
 
         @Volatile
         var isRunning: Boolean = false
@@ -198,7 +201,7 @@ class DownloadKeepAliveService : Service() {
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
             val pauseIntent = Intent(ctx, DownloadKeepAliveService::class.java).apply {
-                action = ACTION_PAUSE_ALL
+                action = actionPauseAll(ctx)
             }
             val pausePi = PendingIntent.getService(
                 ctx,

@@ -105,6 +105,6 @@ void main() {
     expect(js, contains('MAX_NODES_PER_FRAME'));
     expect(js, contains('document.hidden'));
     expect(js.contains("document.querySelectorAll('div,a,iframe')"), isFalse);
-    expect(AppProfile.debugLabel, contains('v1.6.3-debug'));
+    expect(AppProfile.debugLabel, contains(AppProfile.buildMilestone));
   });
 }

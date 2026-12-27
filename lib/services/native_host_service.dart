@@ -37,15 +37,19 @@ class NativeHostService {
       return null;
     }
     final isDbg = AppProfile.isDebugProfile;
+    final isProf = AppProfile.isProfileBuild;
     const binName = 'pak-nmhost.exe';
     const dbgName = 'pak-nmhost-debug.exe';
+    const profName = 'pak-nmhost-profile.exe';
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final candidates = [
       if (isDbg) '$exeDir${Platform.pathSeparator}$dbgName',
+      if (isProf) '$exeDir${Platform.pathSeparator}$profName',
       '$exeDir${Platform.pathSeparator}$binName',
       if (isDbg)
         '${Directory.current.path}${Platform.pathSeparator}rust${Platform.pathSeparator}target${Platform.pathSeparator}debug${Platform.pathSeparator}$binName',
-      '${Directory.current.path}${Platform.pathSeparator}rust${Platform.pathSeparator}target${Platform.pathSeparator}release${Platform.pathSeparator}$binName',
+      if (!isDbg)
+        '${Directory.current.path}${Platform.pathSeparator}rust${Platform.pathSeparator}target${Platform.pathSeparator}release${Platform.pathSeparator}$binName',
     ];
     for (final p in candidates) {
       if (File(p).existsSync()) return File(p).absolute.path;
@@ -104,19 +108,21 @@ class NativeHostService {
     }
 
     final dir = await configDir();
-    // In debug profile, copy the binary under a `-debug` filename inside the
-    // isolated debug config directory so `pak-nmhost` automatically switches
-    // to debug port 41789 + debug token without touching production `com.pakdm.host`.
+    // In debug/profile modes, copy the binary under a profile-tagged filename
+    // inside the isolated config directory so `pak-nmhost` switches to the
+    // dedicated port (41789 / 41790) & token without touching production `com.pakdm.host`.
     var effectiveHostExe = hostExe;
-    if (AppProfile.isDebugProfile &&
-        !hostExe.toLowerCase().contains('debug')) {
-      final dbgCopy = File(
-        '${dir.path}${Platform.pathSeparator}${Platform.isWindows ? 'pak-nmhost-debug.exe' : 'pak-nmhost-debug'}',
-      );
-      try {
-        await File(hostExe).copy(dbgCopy.path);
-        effectiveHostExe = dbgCopy.path;
-      } catch (_) {}
+    if (AppProfile.isIsolatedTestProfile) {
+      final tag = AppProfile.profileTag;
+      if (!hostExe.toLowerCase().contains(tag)) {
+        final taggedCopy = File(
+          '${dir.path}${Platform.pathSeparator}${Platform.isWindows ? 'pak-nmhost-$tag.exe' : 'pak-nmhost-$tag'}',
+        );
+        try {
+          await File(hostExe).copy(taggedCopy.path);
+          effectiveHostExe = taggedCopy.path;
+        } catch (_) {}
+      }
     }
 
     final idsFile =
@@ -124,13 +130,15 @@ class NativeHostService {
     await idsFile.writeAsString(jsonEncode(ids.toList()), flush: true);
 
     final activeHost = hostName;
+    final tagSuffix = AppProfile.isIsolatedTestProfile
+        ? ' [${AppProfile.profileTag.toUpperCase()}]'
+        : '';
     final firefoxManifestPath =
         '${dir.path}${Platform.pathSeparator}$activeHost.firefox.json';
     final firefoxJson = const JsonEncoder.withIndent('  ').convert({
       'name': activeHost,
-      'description': AppProfile.isDebugProfile
-          ? 'Pak Download Manager Native Messaging Host [DEBUG] (Firefox)'
-          : 'Pak Download Manager Native Messaging Host (Firefox)',
+      'description':
+          'Pak Download Manager Native Messaging Host$tagSuffix (Firefox)',
       'path': effectiveHostExe,
       'type': 'stdio',
       'allowed_extensions': [firefoxAddonId],
@@ -146,9 +154,8 @@ class NativeHostService {
           '${dir.path}${Platform.pathSeparator}$activeHost.chromium.json';
       final chromiumJson = const JsonEncoder.withIndent('  ').convert({
         'name': activeHost,
-        'description': AppProfile.isDebugProfile
-            ? 'Pak Download Manager Native Messaging Host [DEBUG] (Chromium)'
-            : 'Pak Download Manager Native Messaging Host (Chromium)',
+        'description':
+            'Pak Download Manager Native Messaging Host$tagSuffix (Chromium)',
         'path': effectiveHostExe,
         'type': 'stdio',
         'allowed_origins': ids.map((id) => 'chrome-extension://$id/').toList(),

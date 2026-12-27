@@ -3,49 +3,112 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
-/// Central runtime profile isolation so debug builds never collide with or
-/// mutate an installed production Pak Download Manager instance.
+/// Strict 3-way runtime profile separation so neither Debug nor local Profile
+/// benchmarking builds can ever collide with or mutate Production user data.
+enum AppRunProfile {
+  production,
+  debug,
+  profile,
+}
+
+/// Central runtime profile isolation across Windows and Android.
 class AppProfile {
-  static const buildCommit = String.fromEnvironment('PAKDM_GIT_SHA', defaultValue: 'local');
-  static const buildMilestone = String.fromEnvironment('PAKDM_DEBUG_MILESTONE', defaultValue: 'v1.6.3-debug');
-  static String get debugLabel => isDebugProfile ? ' [$buildMilestone @ $buildCommit]' : '';
-  static bool? _debugOverrideForTest;
+  static const buildCommit =
+      String.fromEnvironment('PAKDM_GIT_SHA', defaultValue: 'local');
+  static const buildMilestone =
+      String.fromEnvironment('PAKDM_DEBUG_MILESTONE', defaultValue: 'v1.6.4-dev');
+
+  static const int productionIpcPort = 41788;
+  static const int debugIpcPort = 41789;
+  static const int profileIpcPort = 41790;
+
+  static AppRunProfile? _profileOverrideForTest;
   static String? _supportDirOverrideForTest;
   static String? _configDirOverrideForTest;
 
-  /// True when running in Flutter debug mode or when `PAKDM_DEBUG_PROFILE=1`
-  /// is set in the environment.
-  static bool get isDebugProfile {
-    if (_debugOverrideForTest != null) return _debugOverrideForTest!;
-    if (kDebugMode) return true;
-    final env = Platform.environment['PAKDM_DEBUG_PROFILE']?.trim().toLowerCase();
-    return env == '1' || env == 'true';
+  static AppRunProfile get activeProfile {
+    if (_profileOverrideForTest != null) return _profileOverrideForTest!;
+    final explicit = Platform.environment['PAKDM_PROFILE']?.trim().toLowerCase();
+    if (explicit == 'debug') return AppRunProfile.debug;
+    if (explicit == 'profile') return AppRunProfile.profile;
+    if (explicit == 'production' && kReleaseMode) {
+      return AppRunProfile.production;
+    }
+    final dbgEnv =
+        Platform.environment['PAKDM_DEBUG_PROFILE']?.trim().toLowerCase();
+    if (dbgEnv == '1' || dbgEnv == 'true') return AppRunProfile.debug;
+    if (kDebugMode) return AppRunProfile.debug;
+    if (kProfileMode) return AppRunProfile.profile;
+    return AppRunProfile.production;
   }
 
-  /// Dedicated loopback IPC port (`41789` in debug, `41788` in production).
+  static bool get isDebugProfile => activeProfile == AppRunProfile.debug;
+  static bool get isProfileBuild => activeProfile == AppRunProfile.profile;
+  static bool get isIsolatedTestProfile =>
+      activeProfile != AppRunProfile.production;
+
+  /// Live OTA updater checks are disabled in debug and local profile builds so
+  /// test binaries never fetch or launch production installers.
+  static bool get allowLiveOtaUpdates => !isIsolatedTestProfile;
+
+  static String get profileTag => switch (activeProfile) {
+        AppRunProfile.debug => 'debug',
+        AppRunProfile.profile => 'profile',
+        AppRunProfile.production => 'production',
+      };
+
+  static String get debugLabel => switch (activeProfile) {
+        AppRunProfile.debug => ' [$buildMilestone @ $buildCommit]',
+        AppRunProfile.profile => ' [PROFILE @ $buildCommit]',
+        AppRunProfile.production => '',
+      };
+
+  /// Dedicated loopback IPC port:
+  /// - `41788` Production (reserved — test profiles refuse to bind it)
+  /// - `41789` Debug
+  /// - `41790` Local Profile
   static int get ipcPort {
     final envPort = int.tryParse(Platform.environment['PAKDM_IPC_PORT'] ?? '');
-    if (envPort != null && envPort > 0 && envPort <= 65535) return envPort;
-    return isDebugProfile ? 41789 : 41788;
+    if (envPort != null && envPort > 0 && envPort <= 65535) {
+      if (isIsolatedTestProfile && envPort == productionIpcPort) {
+        throw StateError(
+          'Refusing to bind production IPC port $productionIpcPort in $profileTag profile.',
+        );
+      }
+      return envPort;
+    }
+    return switch (activeProfile) {
+      AppRunProfile.debug => debugIpcPort,
+      AppRunProfile.profile => profileIpcPort,
+      AppRunProfile.production => productionIpcPort,
+    };
   }
 
-  /// Dedicated Native Messaging host name (`com.pakdm.host.debug` in debug).
-  static String get nativeHostName =>
-      isDebugProfile ? 'com.pakdm.host.debug' : 'com.pakdm.host';
+  /// Dedicated Native Messaging host name (`com.pakdm.host.{debug|profile}`).
+  static String get nativeHostName => switch (activeProfile) {
+        AppRunProfile.debug => 'com.pakdm.host.debug',
+        AppRunProfile.profile => 'com.pakdm.host.profile',
+        AppRunProfile.production => 'com.pakdm.host',
+      };
 
   /// Subdirectory inside `%APPDATA%` / `~/.local/share` for IPC token & native
   /// messaging host manifests.
-  static String get configSubdirName =>
-      isDebugProfile ? 'pak_download_manager_debug' : 'pak_download_manager';
+  static String get configSubdirName => switch (activeProfile) {
+        AppRunProfile.debug => 'pak_download_manager_debug',
+        AppRunProfile.profile => 'pak_download_manager_profile',
+        AppRunProfile.production => 'pak_download_manager',
+      };
 
-  /// Default Downloads subfolder (`PakDM_Debug` in debug, `PakDM` in production).
-  static String get defaultDownloadFolderName =>
-      isDebugProfile ? 'PakDM_Debug' : 'PakDM';
+  /// Default Downloads subfolder (`PakDM_Debug`, `PakDM_Profile`, `PakDM`).
+  static String get defaultDownloadFolderName => switch (activeProfile) {
+        AppRunProfile.debug => 'PakDM_Debug',
+        AppRunProfile.profile => 'PakDM_Profile',
+        AppRunProfile.production => 'PakDM',
+      };
 
   /// Returns an isolated support directory for `downloads_ui.json`, SQLite DB,
-  /// and legacy vault files. On Windows/desktop debug builds this uses a
-  /// dedicated `debug_profile` subdirectory; on Android the `.debug`
-  /// `applicationIdSuffix` already provides OS-level app-private isolation.
+  /// and secrets. On Android, `.debug` and `.profile` `applicationIdSuffix`
+  /// already provide OS-level app-private isolation.
   static Future<Directory> supportDirectory() async {
     final envOverride = Platform.environment['PAKDM_DATA_DIR']?.trim();
     if (_supportDirOverrideForTest != null &&
@@ -60,14 +123,27 @@ class AppProfile {
       return d;
     }
     final base = await getApplicationSupportDirectory();
-    if (!Platform.isAndroid && isDebugProfile) {
-      final isolated =
-          Directory('${base.path}${Platform.pathSeparator}debug_profile');
+    if (!Platform.isAndroid && isIsolatedTestProfile) {
+      final sub =
+          isProfileBuild ? 'profile_bench' : 'debug_profile';
+      final isolated = Directory('${base.path}${Platform.pathSeparator}$sub');
       await isolated.create(recursive: true);
       return isolated;
     }
     await base.create(recursive: true);
     return base;
+  }
+
+  /// Isolated WebView2 user-data directory for Windows debug/profile builds so
+  /// cookies, cache, and sessions never collide with production WebView2 data.
+  static Future<Directory?> webViewUserDataDirectory() async {
+    if (!Platform.isWindows || !isIsolatedTestProfile) return null;
+    final sup = await supportDirectory();
+    final dir = Directory(
+      '${sup.path}${Platform.pathSeparator}webview2_$profileTag',
+    );
+    await dir.create(recursive: true);
+    return dir;
   }
 
   /// Returns the directory holding `ipc_token` and native messaging manifests.
@@ -90,20 +166,51 @@ class AppProfile {
     return dir;
   }
 
+  /// Verifies at startup that isolated profiles never resolve to production
+  /// ports, host names, or directories (throws [StateError] on any overlap).
+  static Future<void> assertIsolationBoundaries() async {
+    if (!isIsolatedTestProfile) return;
+    if (ipcPort == productionIpcPort) {
+      throw StateError('Isolated profile resolved to production IPC port.');
+    }
+    if (nativeHostName == 'com.pakdm.host') {
+      throw StateError('Isolated profile resolved to production Native Host.');
+    }
+    if (configSubdirName == 'pak_download_manager') {
+      throw StateError('Isolated profile resolved to production config subdir.');
+    }
+    if (defaultDownloadFolderName == 'PakDM') {
+      throw StateError('Isolated profile resolved to production Downloads dir.');
+    }
+    final sup = await supportDirectory();
+    final cfg = await configDirectory();
+    final sentinel = File('${sup.path}${Platform.pathSeparator}.profile_sentinel');
+    await sentinel.writeAsString('$profileTag\n', flush: true);
+    if (cfg.path.toLowerCase().endsWith('${Platform.pathSeparator}pak_download_manager')) {
+      throw StateError('Isolated config directory collided with production: ${cfg.path}');
+    }
+  }
+
   @visibleForTesting
   static void setOverridesForTest({
     bool? isDebug,
+    AppRunProfile? profile,
     String? supportDir,
     String? configDir,
   }) {
-    _debugOverrideForTest = isDebug;
+    if (profile != null) {
+      _profileOverrideForTest = profile;
+    } else if (isDebug != null) {
+      _profileOverrideForTest =
+          isDebug ? AppRunProfile.debug : AppRunProfile.production;
+    }
     _supportDirOverrideForTest = supportDir;
     _configDirOverrideForTest = configDir;
   }
 
   @visibleForTesting
   static void clearOverridesForTest() {
-    _debugOverrideForTest = null;
+    _profileOverrideForTest = null;
     _supportDirOverrideForTest = null;
     _configDirOverrideForTest = null;
   }

@@ -37,6 +37,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   const wchar_t* kMutexName = L"Local\\PakDM_SingleInstance_Mutex_Debug";
   const wchar_t* kMainTitle = L"PakDM [DEBUG] - Pak Download Manager";
   const wchar_t* kPopupTitle = L"PakDM [DEBUG] - Capture";
+#elif defined(_PAKDM_PROFILE)
+  const wchar_t* kMutexName = L"Local\\PakDM_SingleInstance_Mutex_Profile";
+  const wchar_t* kMainTitle = L"PakDM [PROFILE] - Pak Download Manager";
+  const wchar_t* kPopupTitle = L"PakDM [PROFILE] - Capture";
 #else
   const wchar_t* kMutexName = L"Local\\PakDM_SingleInstance_Mutex";
   const wchar_t* kMainTitle = L"PakDM - Pak Download Manager";

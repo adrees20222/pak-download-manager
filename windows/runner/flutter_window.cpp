@@ -231,7 +231,13 @@ bool FlutterWindow::OnCreate() {
     nid.uCallbackMessage = kTrayIconMsg;
     nid.hIcon =
         LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
+#ifdef _DEBUG
+    wcscpy_s(nid.szTip, L"PakDM [DEBUG] - Pak Download Manager");
+#elif defined(_PAKDM_PROFILE)
+    wcscpy_s(nid.szTip, L"PakDM [PROFILE] - Pak Download Manager");
+#else
     wcscpy_s(nid.szTip, L"PakDM - Pak Download Manager");
+#endif
     Shell_NotifyIconW(NIM_ADD, &nid);
   }
 

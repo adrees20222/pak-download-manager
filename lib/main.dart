@@ -201,6 +201,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           .toList(),
       onWindowAction: _handleRemoteWindowAction,
     );
+    if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+      unawaited(AppProfile.assertIsolationBoundaries());
+    }
     _ipc.start();
     if (Platform.isWindows && !Platform.environment.containsKey('FLUTTER_TEST')) {
       unawaited(NativeHostService.syncManifestsAndRegistry());
@@ -213,7 +216,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
     _initAndroidShareListener();
     _initClipboardWatcher();
-    _checkUpdatesSilently();
+    if (AppProfile.allowLiveOtaUpdates) {
+      _checkUpdatesSilently();
+    }
   }
 
   Future<void> _initControllerAndWelcome() async {
@@ -942,6 +947,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _checkUpdatesSilently() async {
+    if (!AppProfile.allowLiveOtaUpdates) return;
     try {
       final update = await UpdateService.checkForUpdate();
       if (update != null && mounted) {
@@ -951,6 +957,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _checkUpdatesManually() async {
+    if (!AppProfile.allowLiveOtaUpdates) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Live OTA updates are disabled in isolated ${AppProfile.profileTag} mode.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
     setState(() => _checkingUpdate = true);
     try {
       final update = await UpdateService.checkForUpdate();
