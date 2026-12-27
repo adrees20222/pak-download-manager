@@ -68,6 +68,72 @@ class UpdateService {
     return 'x64';
   }
 
+  /// Classifies the installed Android distribution track from its `versionCode`
+  /// (`v1.6.3` shipped `v7a=1040`, `arm64=2040`, `x86_64=4040`, `universal=40`)
+  /// so OTA updates stay strictly on a monotonically compatible track and NEVER
+  /// fall back from a split ABI APK to a lower-versionCode universal APK.
+  static String detectInstalledAndroidTrack(int versionCode) {
+    if (versionCode >= 4000) return 'x86_64';
+    if (versionCode >= 2000) return 'arm64-v8a';
+    if (versionCode >= 1000) return 'armeabi-v7a';
+    return 'universal';
+  }
+
+  /// Validates that an Android candidate APK is upgrade-compatible with the
+  /// installed [installedVersionCode] and [deviceAbi] without requiring
+  /// uninstall or triggering `INSTALL_FAILED_VERSION_DOWNGRADE`.
+  static ({bool ok, String? reason}) validateAndroidUpgradeCandidate({
+    required int installedVersionCode,
+    required String deviceAbi,
+    required String candidateAssetName,
+    int? candidateVersionCode,
+  }) {
+    final lower = candidateAssetName.toLowerCase();
+    if (!lower.endsWith('.apk')) {
+      return (ok: false, reason: 'Candidate asset is not an Android APK.');
+    }
+    final installedTrack = detectInstalledAndroidTrack(installedVersionCode);
+    final isUniversalAsset = lower.contains('universal') ||
+        (!lower.contains('arm64-v8a') &&
+            !lower.contains('armeabi-v7a') &&
+            !lower.contains('x86_64'));
+
+    if (installedTrack != 'universal') {
+      if (isUniversalAsset) {
+        if (candidateVersionCode == null ||
+            candidateVersionCode <= installedVersionCode) {
+          return (
+            ok: false,
+            reason:
+                'Blocked split ($installedTrack, code $installedVersionCode) -> universal downgrade fallback.',
+          );
+        }
+      } else if (!lower.contains(installedTrack.toLowerCase())) {
+        return (
+          ok: false,
+          reason:
+              'Blocked mismatched Android ABI track ($candidateAssetName for installed $installedTrack).',
+        );
+      }
+    } else if (!isUniversalAsset && !lower.contains(deviceAbi.toLowerCase())) {
+      return (
+        ok: false,
+        reason:
+            'Candidate split APK ($candidateAssetName) does not match device ABI ($deviceAbi).',
+      );
+    }
+
+    if (candidateVersionCode != null &&
+        candidateVersionCode <= installedVersionCode) {
+      return (
+        ok: false,
+        reason:
+            'Candidate Android versionCode ($candidateVersionCode) is not newer than installed ($installedVersionCode).',
+      );
+    }
+    return (ok: true, reason: null);
+  }
+
   static String currentPlatformName() {
     if (Platform.isWindows) return 'windows';
     if (Platform.isAndroid) return 'android';
@@ -355,6 +421,8 @@ class UpdateService {
     required void Function(int received, int total) onProgress,
     http.Client? client,
     String? currentVersionOverride,
+    int? currentBuildNumberOverride,
+    String? deviceAbiOverride,
     Directory? tempDirOverride,
     String? manifestUrlOverride,
     String? signatureUrlOverride,
@@ -462,6 +530,28 @@ class UpdateService {
         throw const FormatException(
           'Signed manifest missing valid size or SHA-256 digest.',
         );
+      }
+
+      // P4-D: Enforce Android versionCode & ABI track compatibility before download.
+      if (safeName.toLowerCase().endsWith('.apk')) {
+        final installedCode = currentBuildNumberOverride ??
+            int.tryParse((await PackageInfo.fromPlatform()).buildNumber) ??
+            0;
+        if (installedCode > 0) {
+          final abi = deviceAbiOverride ?? await detectTargetArch();
+          final candCode = (assetEntry['version_code'] as num?)?.toInt();
+          final trackCheck = validateAndroidUpgradeCandidate(
+            installedVersionCode: installedCode,
+            deviceAbi: abi,
+            candidateAssetName: safeName,
+            candidateVersionCode: candCode,
+          );
+          if (!trackCheck.ok) {
+            throw StateError(
+              trackCheck.reason ?? 'Incompatible Android update track.',
+            );
+          }
+        }
       }
 
       // 2. Stream download to temporary `.part` file.
