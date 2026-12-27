@@ -59,41 +59,76 @@ class DownloadKeepAliveService : Service() {
         )
     }
 
+    private fun stopForegroundCleanly(startId: Int? = null) {
+        synchronized(lifecycleLock) {
+            isRunning = false
+            startPending = false
+            stopPending = false
+        }
+        currentActiveCount = 0
+        releaseLocks()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Exception) {}
+        if (startId != null) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action
-        if (action == actionPauseAll(this) || action == ACTION_PAUSE_ALL) {
-            onPauseAllRequested?.invoke()
-            currentActiveCount = 0
-            releaseLocks()
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (action == actionStop(this) || action == ACTION_STOP) {
-            currentActiveCount = 0
-            releaseLocks()
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        val activeCount = intent?.getIntExtra("activeCount", 1) ?: 1
-        currentActiveCount = activeCount
-        if (activeCount <= 0) {
-            releaseLocks()
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        isRunning = true
         ensureChannels(this)
+        val activeCount = intent?.getIntExtra("activeCount", 1) ?: 1
         val title = intent?.getStringExtra("title")
         val progress = intent?.getIntExtra("progress", -1) ?: -1
         val detail = intent?.getStringExtra("detail")
 
+        // Always satisfy the Android 12-17 startForegroundService() contract first
+        // before deciding whether to stop cleanly on a fast-failing transfer.
         startForeground(
             NOTIFICATION_ID,
-            buildProgressNotification(this, activeCount, title, progress, detail)
+            buildProgressNotification(
+                this,
+                if (activeCount > 0) activeCount else 1,
+                title,
+                progress,
+                detail
+            )
         )
 
+        val action = intent?.action
+        if (action == actionPauseAll(this) || action == ACTION_PAUSE_ALL) {
+            onPauseAllRequested?.invoke()
+            stopForegroundCleanly(startId)
+            return START_NOT_STICKY
+        }
+        if (action == actionStop(this) || action == ACTION_STOP) {
+            stopForegroundCleanly(startId)
+            return START_NOT_STICKY
+        }
+
+        val shouldAbort: Boolean
+        synchronized(lifecycleLock) {
+            if (stopPending || activeCount <= 0) {
+                shouldAbort = true
+            } else {
+                isRunning = true
+                startPending = false
+                shouldAbort = false
+            }
+        }
+        if (shouldAbort) {
+            stopForegroundCleanly(startId)
+            return START_NOT_STICKY
+        }
+
+        currentActiveCount = activeCount
         if (!locksAcquired) {
             acquireLocks()
         }
@@ -140,7 +175,11 @@ class DownloadKeepAliveService : Service() {
     }
 
     override fun onDestroy() {
-        isRunning = false
+        synchronized(lifecycleLock) {
+            isRunning = false
+            startPending = false
+            stopPending = false
+        }
         currentActiveCount = 0
         releaseLocks()
         super.onDestroy()
@@ -162,7 +201,79 @@ class DownloadKeepAliveService : Service() {
         var isRunning: Boolean = false
 
         @Volatile
+        private var startPending: Boolean = false
+
+        @Volatile
+        private var stopPending: Boolean = false
+
+        private val lifecycleLock = Any()
+
+        @Volatile
         var onPauseAllRequested: (() -> Unit)? = null
+
+        fun requestStart(
+            ctx: Context,
+            activeCount: Int,
+            title: String? = null,
+            progress: Int = -1,
+            detail: String? = null
+        ) {
+            if (activeCount <= 0) {
+                requestStop(ctx)
+                return
+            }
+            val shouldStart: Boolean
+            synchronized(lifecycleLock) {
+                stopPending = false
+                if (isRunning) {
+                    shouldStart = false
+                } else {
+                    startPending = true
+                    shouldStart = true
+                }
+            }
+            if (shouldStart) {
+                val svc = Intent(ctx, DownloadKeepAliveService::class.java).apply {
+                    putExtra("activeCount", activeCount)
+                    if (title != null) putExtra("title", title)
+                    if (progress >= 0) putExtra("progress", progress)
+                    if (detail != null) putExtra("detail", detail)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ctx.startForegroundService(svc)
+                } else {
+                    ctx.startService(svc)
+                }
+            } else {
+                val nm = ctx.getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(
+                    NOTIFICATION_ID,
+                    buildProgressNotification(ctx, activeCount, title, progress, detail)
+                )
+            }
+        }
+
+        fun requestStop(ctx: Context) {
+            val shouldStopNow: Boolean
+            synchronized(lifecycleLock) {
+                if (isRunning) {
+                    stopPending = false
+                    startPending = false
+                    shouldStopNow = true
+                } else if (startPending) {
+                    // Defer stopping until onStartCommand() runs startForeground()
+                    // so Android 12-17 never throws ForegroundServiceDidNotStartInTimeException.
+                    stopPending = true
+                    shouldStopNow = false
+                } else {
+                    stopPending = false
+                    shouldStopNow = false
+                }
+            }
+            if (shouldStopNow) {
+                ctx.stopService(Intent(ctx, DownloadKeepAliveService::class.java))
+            }
+        }
 
         fun buildProgressNotification(
             ctx: Context,
@@ -232,30 +343,10 @@ class DownloadKeepAliveService : Service() {
             detail: String
         ) {
             if (activeCount <= 0) {
-                if (isRunning) {
-                    ctx.stopService(Intent(ctx, DownloadKeepAliveService::class.java))
-                }
+                requestStop(ctx)
                 return
             }
-            if (!isRunning) {
-                val svc = Intent(ctx, DownloadKeepAliveService::class.java).apply {
-                    putExtra("activeCount", activeCount)
-                    putExtra("title", title)
-                    putExtra("progress", progress)
-                    putExtra("detail", detail)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    ctx.startForegroundService(svc)
-                } else {
-                    ctx.startService(svc)
-                }
-            } else {
-                val nm = ctx.getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(
-                    NOTIFICATION_ID,
-                    buildProgressNotification(ctx, activeCount, title, progress, detail)
-                )
-            }
+            requestStart(ctx, activeCount, title, progress, detail)
         }
 
         fun ensureChannels(ctx: Context) {

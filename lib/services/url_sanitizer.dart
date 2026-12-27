@@ -143,6 +143,9 @@ class UrlSanitizer {
   static String redactForDisplay(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return '';
+    if (trimmed.endsWith(' [params redacted]') || trimmed == '[redacted url]') {
+      return trimmed;
+    }
     if (trimmed.toLowerCase().startsWith('magnet:')) {
       final dn = RegExp(r'[?&]dn=([^&]+)').firstMatch(trimmed)?.group(1);
       if (dn != null && dn.isNotEmpty) {

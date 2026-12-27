@@ -161,6 +161,9 @@ void main() {
     expect(redacted.contains('deadbeef'), isFalse);
     expect(redacted.contains('Zz9kLmN8'), isFalse);
     expect(redacted, contains('storage.r2.example/bucket/file.mkv'));
+    // Idempotency: re-redacting a previously redacted display URL must not percent-encode the suffix
+    expect(UrlSanitizer.redactForDisplay(redacted), redacted);
+    expect(UrlSanitizer.redactForDisplay(redacted), isNot(contains('%20%5B')));
 
     final exp = UrlSanitizer.extractExpiryHint(signed);
     expect(exp, DateTime.utc(2026, 12, 27, 6, 0, 0));
