@@ -14,22 +14,27 @@ class AppearanceService extends ChangeNotifier {
   ThemeMode get themeMode => _themeMode;
 
   Future<void> load() async {
+    final previous = _themeMode;
+    ThemeMode loaded = ThemeMode.system;
     try {
       final dir = await AppProfile.supportDirectory();
       final file = File('${dir.path}${Platform.pathSeparator}appearance.json');
       if (await file.exists()) {
         final value = jsonDecode(await file.readAsString());
         final raw = value is Map ? value['themeMode'] : null;
-        _themeMode = switch (raw) {
+        loaded = switch (raw) {
           'light' => ThemeMode.light,
           'dark' => ThemeMode.dark,
           _ => ThemeMode.system,
         };
       }
     } catch (_) {
-      _themeMode = ThemeMode.system;
+      loaded = ThemeMode.system;
     }
-    notifyListeners();
+    _themeMode = loaded;
+    if (_themeMode != previous) {
+      notifyListeners();
+    }
   }
 
   Future<void> setThemeMode(ThemeMode value) async {

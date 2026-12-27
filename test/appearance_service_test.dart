@@ -35,5 +35,15 @@ void main() {
     await restored.setThemeMode(ThemeMode.system);
     await restored.load();
     expect(restored.themeMode, ThemeMode.system);
+
+    var notifications = 0;
+    void onChange() => notifications++;
+    restored.addListener(onChange);
+    try {
+      await restored.load();
+      expect(notifications, 0);
+    } finally {
+      restored.removeListener(onChange);
+    }
   });
 }

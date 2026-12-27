@@ -2227,19 +2227,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         }
                       },
                     ),
-                    SettingsPage(
-                      controller: _controller,
-                      active: _mobileTabIndex == 2,
-                      onOpenBatch: () =>
-                          BatchGrabberDialog.show(context, _controller),
-                      onOpenScheduler: () =>
-                          SchedulerDialog.show(context, _controller),
-                      onCheckUpdates: _checkingUpdate
-                          ? () {}
-                          : () => _checkUpdatesManually(),
-                      onOpenGuide: _openWelcomeGuide,
-                      onOpenAbout: openAbout,
-                    ),
+                    if (_mobileTabIndex == 2)
+                      SettingsPage(
+                        controller: _controller,
+                        active: true,
+                        onOpenBatch: () =>
+                            BatchGrabberDialog.show(context, _controller),
+                        onOpenScheduler: () =>
+                            SchedulerDialog.show(context, _controller),
+                        onCheckUpdates: _checkingUpdate
+                            ? () {}
+                            : () => _checkUpdatesManually(),
+                        onOpenGuide: _openWelcomeGuide,
+                        onOpenAbout: openAbout,
+                      )
+                    else
+                      const SizedBox.shrink(),
                   ],
                 ),
               ),
