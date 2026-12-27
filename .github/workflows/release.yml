@@ -96,11 +96,11 @@ jobs:
           key: windows
       - name: Build Rust FFI & Native Host
         run: |
-          cd rust
-          cargo build --locked --release -p pak-ffi -p pak-nmhost
+          python scripts/build_native_verify.py --profile release
       - name: Build Windows Release App
         run: |
           flutter build windows --release
+          python scripts/build_native_verify.py --profile release --verify-staged build/windows/x64/runner/Release
           Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath pakdm-windows-x64.zip
       - uses: actions/upload-artifact@v5
         with:

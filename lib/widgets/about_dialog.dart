@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../services/app_profile.dart';
 import '../services/ipc_server.dart';
+import '../services/pak_engine_ffi.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 class DeveloperAboutDialog extends StatefulWidget {
@@ -93,6 +94,7 @@ class DeveloperAboutDialog extends StatefulWidget {
 
 class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
   String _version = '1.6.3';
+  String? _engineSha;
 
   @override
   void initState() {
@@ -100,6 +102,11 @@ class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
     PackageInfo.fromPlatform().then((info) {
       if (mounted && info.version.isNotEmpty) {
         setState(() => _version = '${info.version}+${info.buildNumber}');
+      }
+    }).catchError((_) {});
+    PakEngineFfi.shared.loadedModuleSha256().then((sha) {
+      if (mounted && sha != null) {
+        setState(() => _engineSha = sha);
       }
     }).catchError((_) {});
   }
@@ -161,20 +168,34 @@ class _DeveloperAboutDialogState extends State<DeveloperAboutDialog> {
                   Chip(
                     avatar: Icon(
                       widget.nativeEngineLoaded
-                          ? Icons.bolt_rounded
+                          ? (PakEngineFfi.shared.hasAllExpectedExports
+                              ? Icons.bolt_rounded
+                              : Icons.warning_amber_rounded)
                           : Icons.sync_alt_rounded,
                       size: 16,
                       color: widget.nativeEngineLoaded
-                          ? cs.primary
+                          ? (PakEngineFfi.shared.hasAllExpectedExports
+                              ? cs.primary
+                              : cs.error)
                           : cs.onSurfaceVariant,
                     ),
                     label: Text(
                       widget.nativeEngineLoaded
-                          ? 'Native Engine (pak_ffi): Active'
+                          ? (PakEngineFfi.shared.hasAllExpectedExports
+                              ? 'Native Engine (pak_ffi): Active'
+                              : 'Native Engine: Missing ${PakEngineFfi.shared.missingExports.length} exports')
                           : 'Engine: Pure-Dart Fallback',
                       style: const TextStyle(fontSize: 12),
                     ),
                   ),
+                  if (_engineSha != null)
+                    Chip(
+                      avatar: const Icon(Icons.fingerprint_rounded, size: 16),
+                      label: Text(
+                        'Engine SHA: ${_engineSha!.substring(0, 12)} (${AppProfile.profileTag})',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    ),
                   if (Platform.isWindows)
                     Chip(
                       avatar: const Icon(Icons.extension_outlined, size: 16),

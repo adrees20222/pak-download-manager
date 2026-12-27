@@ -1,0 +1,26 @@
+{
+  "contract_version": 1,
+  "required_exports": [
+    "pak_start_download",
+    "pak_cancel_download",
+    "pak_set_global_speed_limit",
+    "pak_poll_events",
+    "pak_free_string",
+    "pak_start_torrent",
+    "pak_inspect_torrent",
+    "pak_cancel_torrent_inspect",
+    "pak_inspect_torrent_status",
+    "pak_init_db",
+    "pak_delete_task",
+    "pak_list_tasks",
+    "pak_get_diagnostics",
+    "pak_verify_file",
+    "pak_safe_extract_zip",
+    "pak_adblock_should_block",
+    "pak_adblock_check_kind",
+    "pak_adblock_init_cache",
+    "pak_adblock_reload_rules",
+    "pak_adblock_cosmetic_css",
+    "pak_verify_ed25519"
+  ]
+}

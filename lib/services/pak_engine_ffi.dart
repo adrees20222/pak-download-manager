@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 
@@ -99,7 +100,36 @@ class PakEngineFfi {
   _AdblockCosmeticCssDart? _adblockCosmeticCss;
   _VerifyEd25519Dart? _verifyEd25519;
 
+  String? _loadedPath;
+  String? _cachedSha256;
+  final List<String> _missingExports = [];
+
   bool get isAvailable => _lib != null;
+  String? get loadedModulePath => _loadedPath;
+  List<String> get missingExports => List.unmodifiable(_missingExports);
+  bool get hasAllExpectedExports => isAvailable && _missingExports.isEmpty;
+
+  /// Lazily computes the SHA-256 digest of the actually loaded Windows DLL
+  /// for local diagnostics without blocking startup.
+  Future<String?> loadedModuleSha256() async {
+    if (_cachedSha256 != null) return _cachedSha256;
+    final p = _loadedPath;
+    if (p == null || !Platform.isWindows) return null;
+    final f = File(p);
+    if (!await f.exists()) return null;
+    final digest = await sha256.bind(f.openRead()).first;
+    _cachedSha256 = digest.toString().toUpperCase();
+    return _cachedSha256;
+  }
+
+  T? _tryBind<T>(String symbol, T Function() binder) {
+    try {
+      return binder();
+    } catch (_) {
+      _missingExports.add(symbol);
+      return null;
+    }
+  }
 
   PakEngineFfi() {
     _tryLoad();
@@ -123,34 +153,41 @@ class PakEngineFfi {
 
     for (final path in candidates) {
       try {
+        _missingExports.clear();
         final lib = DynamicLibrary.open(path);
         _start = lib.lookupFunction<_StartNative, _StartDart>('pak_start_download');
         _cancel =
             lib.lookupFunction<_CancelNative, _CancelDart>('pak_cancel_download');
-        try {
-          _setGlobalSpeed = lib.lookupFunction<_SetGlobalSpeedNative,
-              _SetGlobalSpeedDart>('pak_set_global_speed_limit');
-        } catch (_) {}
+        _setGlobalSpeed = _tryBind(
+          'pak_set_global_speed_limit',
+          () => lib.lookupFunction<_SetGlobalSpeedNative, _SetGlobalSpeedDart>(
+              'pak_set_global_speed_limit'),
+        );
         _poll = lib.lookupFunction<_PollNative, _PollDart>('pak_poll_events');
         _free = lib.lookupFunction<_FreeNative, _FreeDart>('pak_free_string');
         _torrentStart = lib.lookupFunction<_TorrentStartNative, _TorrentStartDart>(
             'pak_start_torrent');
-        try {
-          _torrentInspect =
-              lib.lookupFunction<_TorrentInspectNative, _TorrentInspectDart>(
-                  'pak_inspect_torrent');
-          _torrentInspectCancel = lib.lookupFunction<
-              _TorrentInspectCancelNative,
-              _TorrentInspectCancelDart>('pak_cancel_torrent_inspect');
-          _torrentInspectStatus = lib.lookupFunction<
-              _TorrentInspectStatusNative,
-              _TorrentInspectStatusDart>('pak_inspect_torrent_status');
-        } catch (_) {}
+        _torrentInspect = _tryBind(
+          'pak_inspect_torrent',
+          () => lib.lookupFunction<_TorrentInspectNative, _TorrentInspectDart>(
+              'pak_inspect_torrent'),
+        );
+        _torrentInspectCancel = _tryBind(
+          'pak_cancel_torrent_inspect',
+          () => lib.lookupFunction<_TorrentInspectCancelNative,
+              _TorrentInspectCancelDart>('pak_cancel_torrent_inspect'),
+        );
+        _torrentInspectStatus = _tryBind(
+          'pak_inspect_torrent_status',
+          () => lib.lookupFunction<_TorrentInspectStatusNative,
+              _TorrentInspectStatusDart>('pak_inspect_torrent_status'),
+        );
         _initDb = lib.lookupFunction<_InitDbNative, _InitDbDart>('pak_init_db');
-        try {
-          _deleteTask = lib.lookupFunction<_DeleteTaskNative, _DeleteTaskDart>(
-              'pak_delete_task');
-        } catch (_) {}
+        _deleteTask = _tryBind(
+          'pak_delete_task',
+          () => lib.lookupFunction<_DeleteTaskNative, _DeleteTaskDart>(
+              'pak_delete_task'),
+        );
         _listTasks =
             lib.lookupFunction<_ListTasksNative, _ListTasksDart>('pak_list_tasks');
         _getDiag =
@@ -160,23 +197,38 @@ class PakEngineFfi {
         _safeExtractZip =
             lib.lookupFunction<_SafeExtractZipNative, _SafeExtractZipDart>(
                 'pak_safe_extract_zip');
-        try {
-          _adblockShouldBlock = lib.lookupFunction<_AdblockShouldBlockNative,
-              _AdblockShouldBlockDart>('pak_adblock_should_block');
-          _adblockCosmeticCss = lib.lookupFunction<_AdblockCosmeticCssNative,
-              _AdblockCosmeticCssDart>('pak_adblock_cosmetic_css');
-          _adblockCheckKind = lib.lookupFunction<_AdblockCheckKindNative,
-              _AdblockCheckKindDart>('pak_adblock_check_kind');
-          _adblockInitCache = lib.lookupFunction<_AdblockCacheOpNative,
-              _AdblockCacheOpDart>('pak_adblock_init_cache');
-          _adblockReloadRules = lib.lookupFunction<_AdblockCacheOpNative,
-              _AdblockCacheOpDart>('pak_adblock_reload_rules');
-        } catch (_) {}
-        try {
-          _verifyEd25519 = lib.lookupFunction<_VerifyEd25519Native,
-              _VerifyEd25519Dart>('pak_verify_ed25519');
-        } catch (_) {}
+        _adblockShouldBlock = _tryBind(
+          'pak_adblock_should_block',
+          () => lib.lookupFunction<_AdblockShouldBlockNative,
+              _AdblockShouldBlockDart>('pak_adblock_should_block'),
+        );
+        _adblockCosmeticCss = _tryBind(
+          'pak_adblock_cosmetic_css',
+          () => lib.lookupFunction<_AdblockCosmeticCssNative,
+              _AdblockCosmeticCssDart>('pak_adblock_cosmetic_css'),
+        );
+        _adblockCheckKind = _tryBind(
+          'pak_adblock_check_kind',
+          () => lib.lookupFunction<_AdblockCheckKindNative,
+              _AdblockCheckKindDart>('pak_adblock_check_kind'),
+        );
+        _adblockInitCache = _tryBind(
+          'pak_adblock_init_cache',
+          () => lib.lookupFunction<_AdblockCacheOpNative, _AdblockCacheOpDart>(
+              'pak_adblock_init_cache'),
+        );
+        _adblockReloadRules = _tryBind(
+          'pak_adblock_reload_rules',
+          () => lib.lookupFunction<_AdblockCacheOpNative, _AdblockCacheOpDart>(
+              'pak_adblock_reload_rules'),
+        );
+        _verifyEd25519 = _tryBind(
+          'pak_verify_ed25519',
+          () => lib.lookupFunction<_VerifyEd25519Native, _VerifyEd25519Dart>(
+              'pak_verify_ed25519'),
+        );
         _lib = lib;
+        _loadedPath = path;
         return;
       } catch (_) {
         // Try next candidate path.
