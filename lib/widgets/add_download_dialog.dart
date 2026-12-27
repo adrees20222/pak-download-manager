@@ -11,23 +11,31 @@ import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 class AddDownloadDialog extends StatefulWidget {
   final DownloadController controller;
   final ValueChanged<int>? onOpenMainWindow;
+  final String? initialUrl;
+  final String? initialFilename;
 
   const AddDownloadDialog({
     super.key,
     required this.controller,
     this.onOpenMainWindow,
+    this.initialUrl,
+    this.initialFilename,
   });
 
   static Future<void> show(
     BuildContext context,
     DownloadController controller, {
     ValueChanged<int>? onOpenMainWindow,
+    String? initialUrl,
+    String? initialFilename,
   }) {
     return showDialog<void>(
       context: context,
       builder: (_) => AddDownloadDialog(
         controller: controller,
         onOpenMainWindow: onOpenMainWindow,
+        initialUrl: initialUrl,
+        initialFilename: initialFilename,
       ),
     );
   }
@@ -62,7 +70,15 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
     _limitKbps = widget.controller.globalSpeedLimitKbps;
     _usePixeldrainFastMirror = widget.controller.pixeldrainFastMirror;
     _urlCtrl.addListener(_onUrlChanged);
-    _prefillFromClipboard();
+    if (widget.initialFilename != null &&
+        widget.initialFilename!.trim().isNotEmpty) {
+      _nameCtrl.text = widget.initialFilename!.trim();
+    }
+    if (widget.initialUrl != null && widget.initialUrl!.trim().isNotEmpty) {
+      _urlCtrl.text = widget.initialUrl!.trim();
+    } else {
+      _prefillFromClipboard();
+    }
   }
 
   void _clearAutoFilledMetadata() {

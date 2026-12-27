@@ -16,6 +16,8 @@ import 'package:pak_download_manager/services/ipc_server.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/native_host_service.dart';
 import 'package:pak_download_manager/services/update_service.dart';
+import 'package:pak_download_manager/services/url_router.dart';
+import 'package:pak_download_manager/services/url_sanitizer.dart';
 import 'package:pak_download_manager/services/wifi_handoff_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/add_download_dialog.dart';
@@ -32,6 +34,7 @@ import 'package:pak_download_manager/widgets/popup_window_app.dart';
 import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 import 'package:pak_download_manager/widgets/settings_dialog.dart';
 import 'package:pak_download_manager/widgets/tool_window_app.dart';
+import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 import 'package:pak_download_manager/widgets/update_dialog.dart';
 import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
 
@@ -647,13 +650,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _lastClipboardUrl = raw;
       if (!mounted) return;
 
-      if (MediaService.isMediaSiteUrl(raw)) {
+      final localDecision = UrlRouter.classifyLocal(raw);
+      if (localDecision.kind == UrlRouteKind.socialMedia) {
         MediaDownloadDialog.show(
           context,
           controller: _controller,
           initialUrl: raw,
         );
-      } else {
+      } else if (localDecision.kind == UrlRouteKind.magnetOrTorrent) {
+        TorrentPickerDialog.show(
+          context,
+          controller: _controller,
+          source: raw,
+          onOpenMainWindow: _openMainWindowForTask,
+        );
+      } else if (localDecision.kind != UrlRouteKind.invalidInput) {
+        final safeDisplay = UrlSanitizer.redactForDisplay(raw);
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
           ..showSnackBar(
@@ -662,19 +674,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               showCloseIcon: true,
               duration: const Duration(seconds: 6),
               content: Text(
-                'Link detected: $raw',
+                'Link detected: $safeDisplay',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
               action: SnackBarAction(
                 label: 'Download',
                 onPressed: () {
-                  unawaited(() async {
-                    final id = await _controller.addDownloadDurable(url: raw);
-                    if (id > 0 && mounted) {
-                      _scheduleProgressDialog(id);
-                    }
-                  }());
+                  unawaited(_routeUserInput(raw));
                 },
               ),
             ),
@@ -701,6 +708,98 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
+  Future<void> _routeUserInput(
+    String rawInput, {
+    bool fromShare = false,
+    VoidCallback? onFlowFinished,
+  }) async {
+    final trimmed = rawInput.trim();
+    if (trimmed.isEmpty || !mounted) {
+      onFlowFinished?.call();
+      return;
+    }
+
+    final decision = await UrlRouter.resolveOnSubmit(trimmed);
+    if (!mounted) {
+      onFlowFinished?.call();
+      return;
+    }
+
+    switch (decision.kind) {
+      case UrlRouteKind.magnetOrTorrent:
+        await TorrentPickerDialog.show(
+          context,
+          controller: _controller,
+          source: decision.normalizedInput,
+          onOpenMainWindow: _openMainWindowForTask,
+        );
+        onFlowFinished?.call();
+      case UrlRouteKind.pixeldrain:
+      case UrlRouteKind.directFile:
+        await AddDownloadDialog.show(
+          context,
+          _controller,
+          onOpenMainWindow: _openMainWindowForTask,
+          initialUrl: decision.normalizedInput,
+          initialFilename: decision.suggestedFilename,
+        );
+        onFlowFinished?.call();
+      case UrlRouteKind.socialMedia:
+      case UrlRouteKind.adaptiveStream:
+        await MediaDownloadDialog.show(
+          context,
+          controller: _controller,
+          initialUrl: decision.resolvedUrl ?? decision.normalizedInput,
+          fromShare: fromShare,
+          onOpenMainWindow: _openMainWindowForTask,
+          onFlowFinished: onFlowFinished,
+        );
+      case UrlRouteKind.webPage:
+      case UrlRouteKind.webSearch:
+        setState(() {
+          _browserUrl = decision.resolvedUrl ?? decision.normalizedInput;
+          _mobileTabIndex = 1;
+          _showMobileDownloads = false;
+        });
+        onFlowFinished?.call();
+      case UrlRouteKind.ambiguousUrl:
+        final msg = decision.errorMessage ??
+            'Could not determine file type automatically.';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(msg),
+            action: SnackBarAction(
+              label: decision.httpStatus == 405 ? 'Open Browser' : 'Add URL',
+              onPressed: () {
+                if (!mounted) return;
+                if (decision.httpStatus == 405) {
+                  setState(() {
+                    _browserUrl = decision.normalizedInput;
+                    _mobileTabIndex = 1;
+                  });
+                } else {
+                  AddDownloadDialog.show(
+                    context,
+                    _controller,
+                    onOpenMainWindow: _openMainWindowForTask,
+                    initialUrl: decision.normalizedInput,
+                  );
+                }
+              },
+            ),
+          ),
+        );
+        onFlowFinished?.call();
+      case UrlRouteKind.invalidInput:
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(decision.errorMessage ?? 'Invalid input.'),
+          ),
+        );
+        onFlowFinished?.call();
+    }
+  }
+
   void _handleSharedUrl(String text) {
     final match = RegExp(r'(?:https?://\S+|magnet:\?[^\s]+)').firstMatch(text);
     final url = match?.group(0);
@@ -708,18 +807,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     setState(() => _shareOverlayMode = true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      MediaDownloadDialog.show(
-        context,
-        controller: _controller,
-        initialUrl: url,
+      unawaited(_routeUserInput(
+        url,
         fromShare: true,
-        onOpenMainWindow: _openMainWindowForTask,
         onFlowFinished: () {
           if (mounted) {
             setState(() => _shareOverlayMode = false);
           }
         },
-      );
+      ));
     });
   }
 
@@ -1531,20 +1627,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       onSubmitted: (v) {
                                         final t = v.trim();
                                         if (t.isEmpty) return;
-                                        if (t.startsWith('http://') ||
-                                            t.startsWith('https://') ||
-                                            t.startsWith('magnet:')) {
-                                          MediaDownloadDialog.show(
-                                            context,
-                                            controller: _controller,
-                                            initialUrl: t,
-                                          );
-                                        } else {
-                                          setState(() {
-                                            _browserUrl = t;
-                                            _mobileTabIndex = 1;
-                                          });
-                                        }
+                                        unawaited(_routeUserInput(t));
                                       },
                                     ),
                                     const SizedBox(height: 12),
