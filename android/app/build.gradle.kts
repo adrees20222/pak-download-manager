@@ -46,31 +46,15 @@ android {
         }
     }
 
-    sourceSets {
-        getByName("main").jniLibs.setSrcDirs(emptyList<String>())
-        getByName("release").jniLibs.srcDir("src/main/jniLibs")
-        getByName("profile").jniLibs.srcDir("../../build/profile-jni")
-        getByName("debug").jniLibs.srcDir("../../build/debug-jni")
-    }
-
     buildTypes {
-        debug {
+        getByName("debug") {
             // Side-by-side debug package so wireless ADB debugging never
             // overwrites or mutates installed production user data.
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
             manifestPlaceholders["appName"] = "PakDM Debug"
         }
-        profile {
-            // Side-by-side local profile package for isolated performance
-            // benchmarking — never collides with production or debug data.
-            initWith(getByName("release"))
-            applicationIdSuffix = ".profile"
-            versionNameSuffix = "-profile"
-            manifestPlaceholders["appName"] = "PakDM Profile"
-            signingConfig = signingConfigs.getByName("debug")
-        }
-        release {
+        getByName("release") {
             isMinifyEnabled = false
             isShrinkResources = false
             signingConfig = if (keystorePropertiesFile.exists()) {
@@ -81,6 +65,22 @@ android {
                 null
             }
         }
+        maybeCreate("profile").apply {
+            // Side-by-side local profile package for isolated performance
+            // benchmarking — never collides with production or debug data.
+            initWith(getByName("release"))
+            applicationIdSuffix = ".profile"
+            versionNameSuffix = "-profile"
+            manifestPlaceholders["appName"] = "PakDM Profile"
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    sourceSets {
+        getByName("main").jniLibs.setSrcDirs(emptyList<String>())
+        getByName("release").jniLibs.srcDir("src/main/jniLibs")
+        getByName("profile").jniLibs.srcDir("../../build/profile-jni")
+        getByName("debug").jniLibs.srcDir("../../build/debug-jni")
     }
 }
 
