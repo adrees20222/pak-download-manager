@@ -21,9 +21,12 @@ pub mod verifier;
 pub use archive_guard::{safe_extract_zip, ArchiveGuardLimits};
 pub use db::{DomainProfile, EngineDb};
 pub use diagnostics::{redact_header, redact_url, DiagnosticEvent};
-pub use engine::{download_file, probe_url, DownloadConfig, ProbeInfo, ProgressSnapshot};
+pub use engine::{
+    download_file, probe_candidate, probe_url, verify_existing_partial_against_candidate,
+    DownloadConfig, HeldCandidateStream, ProbeInfo, ProgressSnapshot,
+};
 pub use error::{InterruptionReason, PakError};
-pub use identity::DownloadIdentity;
+pub use identity::{CandidateProbeResult, DownloadIdentity, ReplacementDecision};
 pub use limiter::SpeedLimiter;
 pub use multi_source::validate_verified_mirrors;
 pub use persistence::{load_state, save_state_atomic, AppStateFile, DownloadRecord, DownloadStatus};

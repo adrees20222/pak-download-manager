@@ -74,6 +74,9 @@ typedef _VerifyEd25519Native = Bool Function(
 typedef _VerifyEd25519Dart = bool Function(
     Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
 
+typedef _ProbeCandidateNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _ProbeCandidateDart = Pointer<Utf8> Function(Pointer<Utf8>);
+
 /// Thin Dart FFI wrapper around `pak_ffi` (`rust/pak-ffi`).
 class PakEngineFfi {
   static final PakEngineFfi shared = PakEngineFfi();
@@ -99,12 +102,14 @@ class PakEngineFfi {
   _AdblockCacheOpDart? _adblockReloadRules;
   _AdblockCosmeticCssDart? _adblockCosmeticCss;
   _VerifyEd25519Dart? _verifyEd25519;
+  _ProbeCandidateDart? _probeCandidate;
 
   String? _loadedPath;
   String? _cachedSha256;
   final List<String> _missingExports = [];
 
   bool get isAvailable => _lib != null;
+  bool get hasCandidateProbeSupport => _probeCandidate != null;
   String? get loadedModulePath => _loadedPath;
   List<String> get missingExports => List.unmodifiable(_missingExports);
   bool get hasAllExpectedExports => isAvailable && _missingExports.isEmpty;
@@ -227,6 +232,11 @@ class PakEngineFfi {
           () => lib.lookupFunction<_VerifyEd25519Native, _VerifyEd25519Dart>(
               'pak_verify_ed25519'),
         );
+        _probeCandidate = _tryBind(
+          'pak_probe_candidate',
+          () => lib.lookupFunction<_ProbeCandidateNative, _ProbeCandidateDart>(
+              'pak_probe_candidate'),
+        );
         _lib = lib;
         _loadedPath = path;
         return;
@@ -255,6 +265,7 @@ class PakEngineFfi {
     int? outputFd,
     List<Map<String, dynamic>>? savedSegments,
     Map<String, dynamic>? expectedIdentity,
+    int? heldStreamId,
   }) {
     if (_start == null) return 0;
     final payload = jsonEncode({
@@ -278,6 +289,8 @@ class PakEngineFfi {
       if (outputFd != null && outputFd >= 0) 'output_fd': outputFd,
       'saved_segments': ?savedSegments,
       'expected_identity': ?expectedIdentity,
+      if (heldStreamId != null && heldStreamId > 0)
+        'held_stream_id': heldStreamId,
     });
     final ptr = payload.toNativeUtf8();
     try {
@@ -586,6 +599,28 @@ class PakEngineFfi {
       malloc.free(pkPtr);
       malloc.free(msgPtr);
       malloc.free(sigPtr);
+    }
+  }
+
+  /// Strict RFC 9110 candidate verifier, single-use stream holder, and
+  /// consented existing-partial verifier (`pak_probe_candidate`).
+  Map<String, dynamic> probeCandidate(Map<String, dynamic> request) {
+    if (_probeCandidate == null || _free == null) {
+      return const {
+        'ok': false,
+        'error': 'Candidate verifier export unavailable in loaded native module.',
+      };
+    }
+    final ptr = jsonEncode(request).toNativeUtf8();
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _probeCandidate!(ptr);
+      return jsonDecode(outPtr.toDartString()) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      malloc.free(ptr);
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
     }
   }
 }

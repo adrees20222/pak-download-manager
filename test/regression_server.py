@@ -34,8 +34,10 @@ BLOCK_64K = (b"PAKDM_TEST_BLOCK_" * 4096)[: 65536]  # Exact 64 KiB deterministic
 PAYLOAD_256K = BLOCK_64K * 4
 PAYLOAD_1MB = BLOCK_64K * 16
 PAYLOAD_5MB = PAYLOAD_1MB * 5
+SIZE_10MB = 10 * 1024 * 1024
 SIZE_50MB = 50 * 1024 * 1024
 SIZE_4_1GB = (4 * 1024 * 1024 * 1024) + (100 * 1024 * 1024)  # > 4 GiB (64-bit)
+SIZE_8GB = 8 * 1024 * 1024 * 1024
 
 ETAG_V1 = '"pakdm-v1-abc123"'
 ETAG_V2 = '"pakdm-v2-xyz999"'
@@ -44,7 +46,10 @@ STATE = {
     "etag_hits": 0,
     "drop_hits": 0,
     "ratelimit_hits": 0,
+    "retry_503_hits": 0,
     "unknown_clean_hits": 0,
+    "consumed_single_use": set(),
+    "refresh_bytes_served": 0,
 }
 
 
@@ -61,6 +66,7 @@ def sha256_repeated(total_bytes: int) -> str:
 SHA_256K = hashlib.sha256(PAYLOAD_256K).hexdigest()
 SHA_1MB = hashlib.sha256(PAYLOAD_1MB).hexdigest()
 SHA_5MB = hashlib.sha256(PAYLOAD_5MB).hexdigest()
+SHA_10MB = sha256_repeated(SIZE_10MB)
 SHA_50MB = sha256_repeated(SIZE_50MB)
 SHA_ZERO = hashlib.sha256(b"").hexdigest()
 
@@ -230,11 +236,15 @@ class RegressionHandler(http.server.BaseHTTPRequestHandler):
                     "unknown_clean_256k": SHA_256K,
                     "1mb": SHA_1MB,
                     "5mb": SHA_5MB,
+                    "10mb": SHA_10MB,
                     "50mb": SHA_50MB,
                     "zero": SHA_ZERO,
+                    "size_10mb": SIZE_10MB,
                     "size_50mb": SIZE_50MB,
                     "size_4_1gb": SIZE_4_1GB,
+                    "size_8gb": SIZE_8GB,
                     "unknown_clean_hits": STATE["unknown_clean_hits"],
+                    "refresh_bytes_served": STATE["refresh_bytes_served"],
                 }
             ).encode("utf-8")
             self.send_response(200)
@@ -254,6 +264,75 @@ class RegressionHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/stream/4gb.bin":
             self._stream_repeating_range(SIZE_4_1GB, ETAG_V1)
+            return
+
+        if path in ("/refresh/10mb.bin", "/refresh/50mb.bin", "/refresh/8gb.bin"):
+            sig = qs.get("X-Amz-Signature", [""])[0]
+            if sig == "EXPIRED":
+                body = b"Request has expired"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            sz = (
+                SIZE_10MB
+                if path.endswith("10mb.bin")
+                else (SIZE_50MB if path.endswith("50mb.bin") else SIZE_8GB)
+            )
+            self._stream_repeating_range(sz, ETAG_V1)
+            return
+
+        if path.startswith("/refresh/single-use/"):
+            tok = path.rsplit("/", 1)[-1]
+            if tok in STATE["consumed_single_use"]:
+                body = b"Single-use token already consumed"
+                self.send_response(410)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            STATE["consumed_single_use"].add(tok)
+            self._stream_repeating_range(SIZE_10MB, ETAG_V1)
+            return
+
+        if path == "/refresh/mutated/10mb.bin":
+            # Same size and same strong ETag as /refresh/10mb.bin, different byte content!
+            mut_block = bytearray(BLOCK_64K)
+            mut_block[1024] ^= 0xFF
+            mut_data = bytes(mut_block) * (SIZE_10MB // len(BLOCK_64K))
+            self._send_range_response(mut_data, ETAG_V1)
+            return
+
+        if path == "/refresh/html-login":
+            body = b"<!doctype html><html><body><h1>Sign in to download</h1></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path == "/refresh/status/503":
+            STATE["retry_503_hits"] += 1
+            if STATE["retry_503_hits"] == 1:
+                self.send_response(503)
+                self.send_header("Retry-After", "1")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_range_response(PAYLOAD_1MB[:65536], ETAG_V1)
+            return
+
+        if path.startswith("/refresh/status/"):
+            code = int(path.rsplit("/", 1)[-1])
+            self.send_response(code)
+            if code == 416:
+                self.send_header("Content-Range", f"bytes */{SIZE_10MB}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
 
         if path == "/slow/2mb.bin":

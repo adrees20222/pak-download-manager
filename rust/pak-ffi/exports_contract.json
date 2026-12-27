@@ -21,6 +21,7 @@
     "pak_adblock_init_cache",
     "pak_adblock_reload_rules",
     "pak_adblock_cosmetic_css",
-    "pak_verify_ed25519"
+    "pak_verify_ed25519",
+    "pak_probe_candidate"
   ]
 }

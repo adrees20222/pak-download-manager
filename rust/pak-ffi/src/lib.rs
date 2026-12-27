@@ -4,13 +4,14 @@
 #![allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 
 use pak_core::{
-    adblock_engine, download_file, safe_extract_zip,
+    adblock_engine, download_file, probe_candidate, safe_extract_zip,
     torrent::{
         download_torrent_with_options, inspect_torrent_with_options, TorrentInspectOptions,
         TorrentInspectStatus,
     },
-    verify_file_digests, ArchiveGuardLimits, DownloadConfig, DownloadIdentity, DownloadRecord,
-    DownloadStatus, EngineDb, InterruptionReason, ProgressSnapshot, Segment,
+    verify_existing_partial_against_candidate, verify_file_digests, ArchiveGuardLimits,
+    DownloadConfig, DownloadIdentity, DownloadRecord, DownloadStatus, EngineDb,
+    HeldCandidateStream, InterruptionReason, ProgressSnapshot, ReplacementDecision, Segment,
     SpeedLimiter, TorrentProgress,
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,7 @@ struct StartRequest {
     output_fd: Option<i32>,
     saved_segments: Option<Vec<Segment>>,
     expected_identity: Option<DownloadIdentity>,
+    held_stream_id: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -60,7 +62,7 @@ enum FfiEvent {
         active_connections: usize,
         segments: Vec<Segment>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        identity: Option<DownloadIdentity>,
+        identity: Option<Box<DownloadIdentity>>,
     },
     #[serde(rename = "completed")]
     Completed {
@@ -88,12 +90,17 @@ enum FfiEvent {
 type JobControl = (Arc<AtomicBool>, Arc<Notify>);
 
 type InspectControl = (Arc<AtomicBool>, Arc<Mutex<TorrentInspectStatus>>);
+type HeldStreamEntry = (
+    std::time::Instant,
+    Arc<tokio::sync::Mutex<Option<HeldCandidateStream>>>,
+);
 
 struct EngineHost {
     rt: Runtime,
     next_id: AtomicU64,
     jobs: Mutex<HashMap<u64, JobControl>>,
     inspects: Mutex<HashMap<u64, InspectControl>>,
+    held_streams: Mutex<HashMap<u64, HeldStreamEntry>>,
     events: Mutex<VecDeque<FfiEvent>>,
     db: Mutex<Option<EngineDb>>,
     global_limiter: Arc<SpeedLimiter>,
@@ -110,10 +117,21 @@ fn host() -> &'static EngineHost {
         next_id: AtomicU64::new(1),
         jobs: Mutex::new(HashMap::new()),
         inspects: Mutex::new(HashMap::new()),
+        held_streams: Mutex::new(HashMap::new()),
         events: Mutex::new(VecDeque::new()),
         db: Mutex::new(None),
         global_limiter: Arc::new(SpeedLimiter::new(0)),
     })
+}
+
+fn take_held_stream(
+    held_id: Option<u64>,
+) -> Option<Arc<tokio::sync::Mutex<Option<HeldCandidateStream>>>> {
+    let hid = held_id.filter(|&v| v > 0)?;
+    let mut guard = host().held_streams.lock().ok()?;
+    let now = std::time::Instant::now();
+    guard.retain(|_, (created, _)| now.duration_since(*created) < std::time::Duration::from_secs(30));
+    guard.remove(&hid).map(|(_, s)| s)
 }
 
 /// Updates the process-wide aggregate bandwidth limit shared across all active
@@ -263,6 +281,7 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
         global_limiter: Some(host().global_limiter.clone()),
         cancel_notify: Some(cancel_notify),
         task_id: req.task_id,
+        held_stream: take_held_stream(req.held_stream_id),
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ProgressSnapshot>();
@@ -353,7 +372,7 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
                     speed_bps: snap.speed_bps,
                     active_connections: snap.active_connections,
                     segments: snap.segments,
-                    identity: snap.identity,
+                    identity: snap.identity.map(Box::new),
                 });
             }
         });
@@ -913,6 +932,161 @@ pub extern "C" fn pak_verify_ed25519(
     let msg = unsafe { CStr::from_ptr(msg_ptr) }.to_bytes();
     let sig = unsafe { CStr::from_ptr(sig_ptr) }.to_string_lossy();
     pak_core::rules::verify_ed25519_raw(&pk, msg, &sig)
+}
+
+#[derive(Deserialize)]
+struct ProbeCandidateRequest {
+    #[serde(default)]
+    mode: String, // "probe" (default), "verify_existing", "drop_held"
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    save_dir: String,
+    filename: Option<String>,
+    user_agent: Option<String>,
+    referer: Option<String>,
+    cookies: Option<String>,
+    proxy_url: Option<String>,
+    expected_identity: Option<DownloadIdentity>,
+    #[serde(default)]
+    saved_bytes: u64,
+    saved_segments: Option<Vec<Segment>>,
+    part_path: Option<String>,
+    pinned_validator: Option<String>,
+    single_use_start: Option<u64>,
+    single_use_end: Option<u64>,
+    held_stream_id: Option<u64>,
+}
+
+/// Strict RFC 9110 replacement candidate verifier, single-use stream holder,
+/// and consented existing-partial byte-for-byte verifier (P2-B).
+/// Caller must free returned JSON string with `pak_free_string`.
+#[no_mangle]
+pub extern "C" fn pak_probe_candidate(json_ptr: *const c_char) -> *mut c_char {
+    let json = if json_ptr.is_null() {
+        "{\"ok\":false,\"error\":\"Null payload\"}".to_string()
+    } else {
+        let raw = unsafe { CStr::from_ptr(json_ptr) }.to_string_lossy();
+        match serde_json::from_str::<ProbeCandidateRequest>(&raw) {
+            Ok(req) => match req.mode.as_str() {
+                "drop_held" => {
+                    let dropped = take_held_stream(req.held_stream_id).is_some();
+                    serde_json::json!({ "ok": true, "dropped": dropped }).to_string()
+                }
+                "verify_existing" => {
+                    let part_path = PathBuf::from(req.part_path.unwrap_or_default());
+                    let segs = req.saved_segments.unwrap_or_default();
+                    let pinned = req.pinned_validator.unwrap_or_default();
+                    let defaults = DownloadConfig::default();
+                    let cfg = DownloadConfig {
+                        url: req.url,
+                        save_dir: PathBuf::from(req.save_dir),
+                        filename: req.filename,
+                        user_agent: req
+                            .user_agent
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(defaults.user_agent),
+                        referer: req.referer.filter(|s| !s.is_empty()),
+                        cookies: req.cookies.filter(|s| !s.is_empty()),
+                        proxy_url: req.proxy_url.filter(|s| !s.is_empty()),
+                        ..Default::default()
+                    };
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    match host().rt.block_on(verify_existing_partial_against_candidate(
+                        &cfg, &part_path, &segs, &pinned, cancel,
+                    )) {
+                        Ok((matched, verified_bytes, detail)) => serde_json::json!({
+                            "ok": true,
+                            "verified_match": matched,
+                            "verified_bytes": verified_bytes,
+                            "detail": detail,
+                        })
+                        .to_string(),
+                        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+                    }
+                }
+                _ => {
+                    let defaults = DownloadConfig::default();
+                    let cfg = DownloadConfig {
+                        url: req.url,
+                        save_dir: PathBuf::from(req.save_dir),
+                        filename: req.filename,
+                        user_agent: req
+                            .user_agent
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(defaults.user_agent),
+                        referer: req.referer.filter(|s| !s.is_empty()),
+                        cookies: req.cookies.filter(|s| !s.is_empty()),
+                        proxy_url: req.proxy_url.filter(|s| !s.is_empty()),
+                        ..Default::default()
+                    };
+                    let single_range = match (req.single_use_start, req.single_use_end) {
+                        (Some(s), Some(e)) if e > s => Some((s, e)),
+                        _ => None,
+                    };
+                    let if_range = req
+                        .expected_identity
+                        .as_ref()
+                        .and_then(|id| id.strong_etag());
+                    match host().rt.block_on(probe_candidate(&cfg, single_range, if_range)) {
+                        Ok((mut cand, held)) => {
+                            let mut decision = if let Some(ref expected) = req.expected_identity {
+                                expected.validate_replacement(&cand, req.saved_bytes)
+                            } else {
+                                ReplacementDecision::InsufficientProof {
+                                    code: "missing_original_identity".into(),
+                                    reason: "Original download identity is unavailable.".into(),
+                                    can_verify_existing: cand.etag.as_deref().is_some_and(|e| !e.starts_with("W/")) && cand.resumable,
+                                    pinned_validator: cand.etag.clone().filter(|e| !e.starts_with("W/")),
+                                    candidate_host: String::new(),
+                                    estimated_verify_bytes: req.saved_bytes,
+                                }
+                            };
+                            if let (
+                                ReplacementDecision::SafeAutoResume { held_stream_id, .. },
+                                Some(stream),
+                            ) = (&mut decision, held)
+                            {
+                                let hid = host().next_id.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(mut guard) = host().held_streams.lock() {
+                                    let now = std::time::Instant::now();
+                                    guard.retain(|_, (c, _)| {
+                                        now.duration_since(*c) < std::time::Duration::from_secs(30)
+                                    });
+                                    guard.insert(
+                                        hid,
+                                        (now, Arc::new(tokio::sync::Mutex::new(Some(stream)))),
+                                    );
+                                    cand.held_stream_id = Some(hid);
+                                    *held_stream_id = Some(hid);
+                                }
+                            }
+                            serde_json::json!({
+                                "ok": true,
+                                "candidate": cand,
+                                "decision": decision,
+                            })
+                            .to_string()
+                        }
+                        Err(pak_core::PakError::InsecureDowngrade) => serde_json::json!({
+                            "ok": true,
+                            "decision": {
+                                "decision": "hard_reject",
+                                "code": "insecure_downgrade",
+                                "reason": "Blocked insecure HTTPS-to-HTTP redirect for credentialed or signed candidate URL."
+                            }
+                        })
+                        .to_string(),
+                        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+                    }
+                }
+            },
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
 }
 
 #[cfg(test)]

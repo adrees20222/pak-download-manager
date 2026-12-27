@@ -533,6 +533,8 @@ impl EngineDb {
                             Some(last_modified)
                         },
                         accept_ranges: rec.resumable,
+                        locked_filename: rec.locked_filename.clone(),
+                        ..Default::default()
                     };
                     Ok((rec, identity))
                 },
@@ -888,6 +890,7 @@ mod tests {
             is_weak_etag: false,
             last_modified: None,
             accept_ranges: true,
+            ..Default::default()
         };
         db.upsert_task_durable(&rec1, Some(&id_info), true).unwrap();
 

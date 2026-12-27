@@ -11,7 +11,8 @@ pub enum InterruptionReason {
     RateLimited { retry_after_secs: u64 },
     ServerTransient { status: u16 },
     AuthRequired,
-    ForbiddenOrExpired { status: u16 },
+    ForbiddenOrExpired { status: u16, detail: String },
+    RangeNotSatisfiable { server_total: Option<u64> },
     NotFound,
     ServerChangedFile,
     LocalPartialMissing,
@@ -87,9 +88,20 @@ impl PakError {
             PakError::RateLimited { retry_after_secs } => InterruptionReason::RateLimited {
                 retry_after_secs: *retry_after_secs,
             },
-            PakError::Http { status, .. } => match *status {
+            PakError::Http { status, message } => match *status {
                 401 => InterruptionReason::AuthRequired,
-                403 | 410 => InterruptionReason::ForbiddenOrExpired { status: *status },
+                403 | 410 => InterruptionReason::ForbiddenOrExpired {
+                    status: *status,
+                    detail: message.clone(),
+                },
+                416 => {
+                    let parsed_total = message
+                        .rsplit_once("total=")
+                        .and_then(|(_, s)| s.trim().parse::<u64>().ok());
+                    InterruptionReason::RangeNotSatisfiable {
+                        server_total: parsed_total,
+                    }
+                }
                 404 => InterruptionReason::NotFound,
                 429 => InterruptionReason::RateLimited {
                     retry_after_secs: 5,

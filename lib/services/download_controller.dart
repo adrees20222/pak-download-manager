@@ -1588,8 +1588,253 @@ class DownloadController extends ChangeNotifier {
     unawaited(_startOfflineBundle(item));
   }
 
+  /// Finds the first missing byte gap `[pos, end)` for single-use candidate
+  /// stream reuse (REF-03).
+  static ({int start, int end})? firstMissingGap(DownloadItem item) {
+    if (item.segments.isEmpty) return null;
+    final sorted = List<SegmentInfo>.from(item.segments)
+      ..sort((a, b) => a.start.compareTo(b.start));
+    for (final s in sorted) {
+      if (s.pos < s.end) {
+        return (start: s.pos, end: s.end);
+      }
+    }
+    return null;
+  }
+
+  /// Resolves the on-disk partial path for an HTTP download (task-scoped
+  /// `.pak.<id>.part` or legacy `.pak.part`).
+  String resolvePartialPathFor(DownloadItem item) {
+    final name = item.lockedFilename ?? item.filename;
+    final scoped = '${item.saveDir}${Platform.pathSeparator}$name.pak.${item.uiId}.part';
+    if (File(scoped).existsSync()) return scoped;
+    final legacy = '${item.saveDir}${Platform.pathSeparator}$name.pak.part';
+    if (File(legacy).existsSync()) return legacy;
+    return scoped;
+  }
+
+  Map<String, dynamic> _buildExpectedIdentityPayload(DownloadItem item) {
+    final snap = item.originalIdentity;
+    if (snap != null) {
+      return {
+        'canonical_url': item.url,
+        'final_url': snap.canonicalObjectId.isNotEmpty
+            ? snap.canonicalObjectId
+            : item.url,
+        'original_origin': snap.originalOrigin,
+        'final_origin': snap.finalOrigin,
+        'canonical_object_id': snap.canonicalObjectId,
+        'normalized_path': snap.normalizedPath,
+        'representation_params': snap.representationParams,
+        'content_encoding': snap.contentEncoding,
+        'total_size': snap.expectedTotalSize ?? item.totalBytes,
+        'etag': snap.etag ?? item.etag,
+        'is_weak_etag': snap.isWeakEtag,
+        'last_modified': snap.lastModified ?? item.lastModified,
+        'last_modified_strong': snap.lastModifiedStrong,
+        'accept_ranges': snap.acceptRanges,
+        'locked_filename': snap.lockedFilename.isNotEmpty
+            ? snap.lockedFilename
+            : (item.lockedFilename ?? item.filename),
+        'trusted_digest': snap.trustedDigest ?? item.expectedSha256,
+        'trusted_digest_source': snap.trustedDigestSource,
+      };
+    }
+    final rebuilt = ResourceIdentitySnapshot.fromUrlAndHeaders(
+      originalUrl: item.url,
+      totalSize: item.totalBytes,
+      etag: item.etag,
+      isWeakEtag: item.isWeakEtag,
+      lastModified: item.lastModified,
+      acceptRanges: item.segments.isNotEmpty,
+      lockedFilename: item.lockedFilename ?? item.filename,
+      trustedDigest: item.expectedSha256,
+    );
+    return {
+      'canonical_url': item.url,
+      'final_url': item.url,
+      'original_origin': rebuilt.originalOrigin,
+      'final_origin': rebuilt.finalOrigin,
+      'canonical_object_id': rebuilt.canonicalObjectId,
+      'normalized_path': rebuilt.normalizedPath,
+      'representation_params': rebuilt.representationParams,
+      'content_encoding': rebuilt.contentEncoding,
+      'total_size': rebuilt.expectedTotalSize,
+      'etag': rebuilt.etag,
+      'is_weak_etag': rebuilt.isWeakEtag,
+      'last_modified': rebuilt.lastModified,
+      'accept_ranges': rebuilt.acceptRanges,
+      'locked_filename': rebuilt.lockedFilename,
+      'trusted_digest': rebuilt.trustedDigest,
+    };
+  }
+
+  bool get hasAddressRefreshEngineSupport =>
+      enableAddressRefresh && _ffi.hasCandidateProbeSupport;
+
+  /// Probes a replacement URL strictly per RFC 9110 off the UI isolate without
+  /// touching the saved task or its `.part` file.
+  Future<Map<String, dynamic>> probeRefreshCandidate({
+    required DownloadItem item,
+    required String candidateUrl,
+    String? userAgent,
+    String? referer,
+    String? cookies,
+    bool suspectedSingleUse = false,
+  }) async {
+    if (!enableAddressRefresh) {
+      return const {
+        'ok': false,
+        'error': 'Refresh Download Address is disabled.',
+      };
+    }
+    if (!_ffi.hasCandidateProbeSupport) {
+      return const {
+        'ok': false,
+        'error': 'Native candidate verifier is unavailable in this build.',
+      };
+    }
+    final gap = suspectedSingleUse ? firstMissingGap(item) : null;
+    final req = <String, dynamic>{
+      'mode': 'probe',
+      'url': candidateUrl,
+      'save_dir': item.saveDir,
+      'filename': item.lockedFilename ?? item.filename,
+      if (userAgent != null && userAgent.isNotEmpty) 'user_agent': userAgent,
+      if (referer != null && referer.isNotEmpty) 'referer': referer,
+      if (cookies != null && cookies.isNotEmpty) 'cookies': cookies,
+      'expected_identity': _buildExpectedIdentityPayload(item),
+      'saved_bytes': item.downloadedBytes,
+      if (gap != null) 'single_use_start': gap.start,
+      if (gap != null) 'single_use_end': gap.end,
+    };
+    return Isolate.run(() {
+      final ffi = PakEngineFfi();
+      return ffi.probeCandidate(req);
+    });
+  }
+
+  /// Drops a held single-use stream cleanly if the user cancels or session expires.
+  void dropHeldCandidateStream(int? heldStreamId) {
+    if (heldStreamId == null || heldStreamId <= 0) return;
+    _ffi.probeCandidate({
+      'mode': 'drop_held',
+      'held_stream_id': heldStreamId,
+    });
+  }
+
+  /// Optional consented "Verify Existing Download" (P2-B §9.3): compares every
+  /// committed byte interval in the local `.part` file against a pinned
+  /// candidate URL off the UI isolate without modifying saved bytes.
+  Future<Map<String, dynamic>> verifyExistingAgainstCandidate({
+    required DownloadItem item,
+    required String candidateUrl,
+    required String pinnedValidator,
+    String? userAgent,
+    String? referer,
+    String? cookies,
+  }) async {
+    final partPath = resolvePartialPathFor(item);
+    final req = <String, dynamic>{
+      'mode': 'verify_existing',
+      'url': candidateUrl,
+      'save_dir': item.saveDir,
+      'filename': item.lockedFilename ?? item.filename,
+      if (userAgent != null && userAgent.isNotEmpty) 'user_agent': userAgent,
+      if (referer != null && referer.isNotEmpty) 'referer': referer,
+      if (cookies != null && cookies.isNotEmpty) 'cookies': cookies,
+      'part_path': partPath,
+      'pinned_validator': pinnedValidator,
+      'saved_segments': item.segments.map((s) => s.toJson()).toList(),
+    };
+    return Isolate.run(() {
+      final ffi = PakEngineFfi();
+      return ffi.probeCandidate(req);
+    });
+  }
+
+  /// Atomically commits a verified replacement address under `(taskUuid, generation,
+  /// checkpointRevision)` guard, protects any signed URL via OS vault, and
+  /// resumes ONLY missing gaps through the normal scheduler (P2-B §9.5).
+  Future<bool> commitVerifiedRefreshAddress({
+    required String sessionToken,
+    required DownloadItem item,
+    required String newUrl,
+    String? userAgent,
+    String? referer,
+    String? cookies,
+    String? newValidator,
+    int? heldStreamId,
+  }) async {
+    final coord = AddressRefreshCoordinator.shared;
+    if (!coord.isSessionValid(sessionToken, currentItem: item)) {
+      dropHeldCandidateStream(heldStreamId);
+      return false;
+    }
+
+    // Preserve immutable originalIdentity BEFORE updating item.url!
+    item.lockedFilename ??= item.filename;
+    item.originalIdentity ??= ResourceIdentitySnapshot.fromUrlAndHeaders(
+      originalUrl: item.url,
+      totalSize: item.totalBytes,
+      etag: item.etag,
+      isWeakEtag: item.isWeakEtag,
+      lastModified: item.lastModified,
+      acceptRanges: item.segments.isNotEmpty,
+      lockedFilename: item.lockedFilename ?? item.filename,
+      trustedDigest: item.expectedSha256,
+    );
+
+    item.url = newUrl;
+    if (userAgent != null && userAgent.isNotEmpty) item.userAgent = userAgent;
+    item.referer = referer;
+    item.cookies = cookies;
+    if (newValidator != null && newValidator.isNotEmpty) {
+      item.etag = newValidator;
+      item.isWeakEtag = newValidator.startsWith('W/');
+    }
+    item.recoveryState = null;
+    item.error = null;
+    item.interruptionReason = null;
+    item.checkpointRevision += 1;
+
+    if (UrlSanitizer.isLikelySignedOrSensitive(newUrl)) {
+      item.protectedUrlRef =
+          await SecretVaultService.shared.putSecret(item.taskUuid, newUrl);
+    } else if (item.protectedUrlRef != null) {
+      await SecretVaultService.shared.deleteSecret(item.protectedUrlRef);
+      item.protectedUrlRef = null;
+    }
+
+    final persisted = await flushStateNow();
+    if (!persisted) {
+      dropHeldCandidateStream(heldStreamId);
+      return false;
+    }
+
+    coord.markResumed(sessionToken);
+    if (!queueOnlyMode && activeCount < maxParallelDownloads) {
+      item.status = DownloadItemStatus.running;
+      _dispatchTask(
+        item,
+        explicitFilename: true,
+        heldStreamId: heldStreamId,
+      );
+    } else {
+      dropHeldCandidateStream(heldStreamId);
+      item.status = DownloadItemStatus.queued;
+      notifyListeners();
+      _saveState();
+    }
+    return true;
+  }
+
   /// Unified task lifecycle dispatcher used by both `addDownload` and `resumeOrRetry`.
-  void _dispatchTask(DownloadItem item, {bool explicitFilename = true}) {
+  void _dispatchTask(
+    DownloadItem item, {
+    bool explicitFilename = true,
+    int? heldStreamId,
+  }) {
     if (item.taskKind == TaskKind.bundle) {
       unawaited(_startOfflineBundle(item));
       return;
@@ -1728,6 +1973,7 @@ class DownloadController extends ChangeNotifier {
       expectedSha256: item.expectedSha256,
       savedSegments: savedSegs,
       expectedIdentity: expectedId,
+      heldStreamId: heldStreamId,
     );
 
     if (engineId == 0) {

@@ -1,5 +1,5 @@
 use crate::error::PakError;
-use crate::identity::DownloadIdentity;
+use crate::identity::{extract_resource_locator, CandidateProbeResult, DownloadIdentity};
 use crate::limiter::SpeedLimiter;
 use crate::planner::{Segment, SegmentPlanner, DEFAULT_MIN_SPLIT_BYTES};
 use crate::security::{
@@ -8,8 +8,8 @@ use crate::security::{
 };
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
+    HeaderMap, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
 };
 use reqwest::Client;
 use std::path::PathBuf;
@@ -19,6 +19,16 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, Notify};
 use url::Url;
+
+/// Live open HTTP response held after single-use candidate verification so
+/// `download_file` reuses that exact stream for the first missing gap without
+/// issuing a redundant probe or burning the single-use token (REF-03).
+pub struct HeldCandidateStream {
+    pub probe: ProbeInfo,
+    pub range_start: u64,
+    pub range_end: u64,
+    pub response: reqwest::Response,
+}
 
 #[derive(Clone)]
 pub struct DownloadConfig {
@@ -42,6 +52,8 @@ pub struct DownloadConfig {
     pub cancel_notify: Option<Arc<Notify>>,
     /// Optional stable task identifier used to scope `.pak.<task_id>.part` staging files.
     pub task_id: Option<u64>,
+    /// Optional live single-use candidate stream handed straight into worker 0.
+    pub held_stream: Option<Arc<Mutex<Option<HeldCandidateStream>>>>,
 }
 
 impl std::fmt::Debug for DownloadConfig {
@@ -75,6 +87,7 @@ impl Default for DownloadConfig {
             global_limiter: None,
             cancel_notify: None,
             task_id: None,
+            held_stream: None,
         }
     }
 }
@@ -132,6 +145,7 @@ pub fn build_http_client_with_proxy(
 
 fn common_headers(cfg: &DownloadConfig) -> HeaderMap {
     let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     if let Ok(ua) = HeaderValue::from_str(&cfg.user_agent) {
         headers.insert(USER_AGENT, ua);
     }
@@ -281,14 +295,38 @@ pub async fn probe_url(client: &Client, cfg: &DownloadConfig) -> Result<ProbeInf
 
     let (resp, crossed_origin) = send_download_get(client, &cfg.url, url.clone(), headers).await?;
     let status = resp.status();
-    if status.as_u16() == 429 {
+    if status.as_u16() == 429 || (status.as_u16() == 503 && resp.headers().contains_key(RETRY_AFTER)) {
         let retry_after_secs = resp
             .headers()
             .get(RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(5);
+            .unwrap_or(5)
+            .clamp(1, 120);
         return Err(PakError::RateLimited { retry_after_secs });
+    }
+    if status.as_u16() == 416 {
+        let srv_tot = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_total_from_content_range);
+        let msg = match srv_tot {
+            Some(t) => format!("Range Not Satisfiable total={t}"),
+            None => "Range Not Satisfiable".to_string(),
+        };
+        return Err(PakError::Http { status: 416, message: msg });
+    }
+    if status.as_u16() == 403 {
+        let snippet = read_capped_text_snippet(resp, 2048).await;
+        return Err(PakError::Http {
+            status: 403,
+            message: if snippet.is_empty() {
+                "Forbidden".to_string()
+            } else {
+                snippet
+            },
+        });
     }
     if !status.is_success() {
         return Err(PakError::Http {
@@ -374,6 +412,318 @@ pub async fn probe_url(client: &Client, cfg: &DownloadConfig) -> Result<ProbeInf
     })
 }
 
+async fn read_capped_text_snippet(resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::with_capacity(max_bytes.min(2048));
+    while let Some(Ok(chunk)) = stream.next().await {
+        let take = (max_bytes.saturating_sub(buf.len())).min(chunk.len());
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf)
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+/// Probes a candidate replacement URL for Refresh Download Address (P2-B).
+///
+/// - When `single_use_range` is `Some((start, end))` (`start < end`), requests
+///   that exact first missing byte gap conditionally with `Accept-Encoding: identity`
+///   and holds the live `reqwest::Response` stream WITHOUT writing to disk so
+///   single-use signed links are never burned on a throwaway 1-byte probe (REF-03)!
+/// - Otherwise issues a bounded `Range: bytes=0-0` probe and drops the body.
+pub async fn probe_candidate(
+    cfg: &DownloadConfig,
+    single_use_range: Option<(u64, u64)>,
+    if_range_validator: Option<&str>,
+) -> Result<(CandidateProbeResult, Option<HeldCandidateStream>), PakError> {
+    let client = build_http_client_with_proxy(20, cfg.proxy_url.as_deref())?;
+    let url = validate_download_url(&cfg.url)?;
+    let mut headers = common_headers(cfg);
+
+    let (req_start, req_end, is_single_use) = match single_use_range {
+        Some((s, e)) if e > s => (s, e - 1, true),
+        _ => (0u64, 0u64, false),
+    };
+    let range_hdr = format!("bytes={req_start}-{req_end}");
+    if let Ok(hv) = HeaderValue::from_str(&range_hdr) {
+        headers.insert(RANGE, hv);
+    }
+    if is_single_use {
+        if let Some(val) = if_range_validator.map(str::trim).filter(|v| !v.is_empty()) {
+            if let Ok(hv) = HeaderValue::from_str(val) {
+                headers.insert(IF_RANGE, hv);
+            }
+        }
+    }
+
+    let (resp, crossed_origin) = send_download_get(&client, &cfg.url, url, headers).await?;
+    let status_code = resp.status().as_u16();
+    let final_url = resp.url().clone();
+    let hdrs = resp.headers().clone();
+
+    let (final_origin, normalized_path, representation_params) =
+        extract_resource_locator(final_url.as_str());
+    let etag = hdrs
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_weak_etag = etag.as_deref().is_some_and(|e| e.starts_with("W/"));
+    let last_modified = hdrs
+        .get(LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let content_type = hdrs
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let content_encoding = hdrs
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut total_size: Option<u64> = None;
+    let mut resumable = false;
+    let mut content_range_valid = false;
+    let mut content_range_total: Option<u64> = None;
+
+    if status_code == 206 {
+        if let Some(cr) = hdrs.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+            if let Some((cr_start, cr_end, cr_tot)) = parse_content_range_bounds(cr) {
+                content_range_total = cr_tot;
+                total_size = cr_tot;
+                let bounds_ok = cr_start == req_start
+                    && cr_end >= cr_start
+                    && cr_end <= req_end
+                    && cr_tot.is_none_or(|t| cr_end < t);
+                content_range_valid = bounds_ok;
+                resumable = bounds_ok;
+            }
+        }
+    } else if status_code == 200 {
+        total_size = hdrs
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let accepts = hdrs
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+        resumable = accepts && total_size.is_some() && req_start == 0;
+    } else if status_code == 416 {
+        content_range_total = hdrs
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_total_from_content_range);
+    }
+
+    let error_body_hint = if status_code == 403 || status_code == 410 || status_code == 401 {
+        Some(read_capped_text_snippet(resp, 2048).await)
+    } else if is_single_use && status_code == 206 && content_range_valid {
+        let filename = cfg
+            .filename
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(sanitize_filename)
+            .unwrap_or_else(|| "download.bin".to_string());
+        let probe_info = ProbeInfo {
+            final_url: final_url.clone(),
+            filename,
+            total_size,
+            resumable,
+            etag: etag.clone().unwrap_or_default(),
+            last_modified: last_modified.clone().unwrap_or_default(),
+            crossed_origin,
+            content_type: content_type.clone(),
+            content_encoding: content_encoding.clone().unwrap_or_default(),
+        };
+        let held = HeldCandidateStream {
+            probe: probe_info,
+            range_start: req_start,
+            range_end: req_end + 1,
+            response: resp,
+        };
+        let result = CandidateProbeResult {
+            status_code,
+            original_url: cfg.url.clone(),
+            final_url: final_url.to_string(),
+            final_origin,
+            normalized_path,
+            representation_params,
+            total_size,
+            resumable,
+            etag,
+            is_weak_etag,
+            last_modified,
+            content_type,
+            content_encoding,
+            content_range_valid,
+            content_range_total,
+            error_body_hint: None,
+            is_single_use: true,
+            held_stream_id: None,
+        };
+        return Ok((result, Some(held)));
+    } else {
+        drop(resp);
+        None
+    };
+
+    Ok((
+        CandidateProbeResult {
+            status_code,
+            original_url: cfg.url.clone(),
+            final_url: final_url.to_string(),
+            final_origin,
+            normalized_path,
+            representation_params,
+            total_size,
+            resumable,
+            etag,
+            is_weak_etag,
+            last_modified,
+            content_type,
+            content_encoding,
+            content_range_valid,
+            content_range_total,
+            error_body_hint,
+            is_single_use,
+            held_stream_id: None,
+        },
+        None,
+    ))
+}
+
+/// Optional consented "Verify Existing Download" (P2-B §9.3):
+/// Streams every committed byte interval `[seg.start, seg.pos)` from a pinned
+/// candidate URL (`If-Range: <pinned_validator>`) and compares byte-for-byte
+/// against the local `.part` file in 64 KiB chunks. Never modifies `.part` and
+/// supports immediate cancellation on every chunk.
+pub async fn verify_existing_partial_against_candidate(
+    cfg: &DownloadConfig,
+    part_path: &std::path::Path,
+    saved_segments: &[Segment],
+    pinned_validator: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<(bool, u64, String), PakError> {
+    if pinned_validator.trim().is_empty() || pinned_validator.trim().starts_with("W/") {
+        return Ok((
+            false,
+            0,
+            "Candidate does not provide a strong ETag validator for pinned verification.".into(),
+        ));
+    }
+    let client = build_http_client_with_proxy(30, cfg.proxy_url.as_deref())?;
+    let url = validate_download_url(&cfg.url)?;
+    let mut local_file = tokio::fs::File::open(part_path).await?;
+    let mut verified_bytes: u64 = 0;
+
+    let mut intervals: Vec<(u64, u64)> = saved_segments
+        .iter()
+        .filter(|s| s.pos > s.start)
+        .map(|s| (s.start, s.pos))
+        .collect();
+    intervals.sort_by_key(|(s, _)| *s);
+
+    use tokio::io::AsyncReadExt;
+    let mut local_buf = vec![0u8; 64 * 1024];
+
+    for (start, end_excl) in intervals {
+        if cancel.load(Ordering::Acquire) {
+            return Err(PakError::Cancelled);
+        }
+        let mut headers = common_headers(cfg);
+        let range_val = format!("bytes={start}-{}", end_excl - 1);
+        if let Ok(hv) = HeaderValue::from_str(&range_val) {
+            headers.insert(RANGE, hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(pinned_validator.trim()) {
+            headers.insert(IF_RANGE, hv);
+        }
+
+        let (resp, _) = send_download_get(&client, &cfg.url, url.clone(), headers).await?;
+        if resp.status().as_u16() != 206 {
+            return Ok((
+                false,
+                verified_bytes,
+                format!(
+                    "Candidate changed or stopped honoring pinned range during verification (HTTP {}).",
+                    resp.status().as_u16()
+                ),
+            ));
+        }
+        if let Some(resp_etag) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
+            if resp_etag.trim() != pinned_validator.trim() {
+                return Ok((
+                    false,
+                    verified_bytes,
+                    "Candidate version (ETag) changed during verification.".into(),
+                ));
+            }
+        }
+        local_file.seek(std::io::SeekFrom::Start(start)).await?;
+        let mut stream = resp.bytes_stream();
+        let mut expected_remaining = end_excl - start;
+        while let Some(chunk_res) = stream.next().await {
+            if cancel.load(Ordering::Acquire) {
+                return Err(PakError::Cancelled);
+            }
+            let chunk = chunk_res?;
+            if chunk.is_empty() {
+                continue;
+            }
+            if (chunk.len() as u64) > expected_remaining {
+                return Ok((
+                    false,
+                    verified_bytes,
+                    "Candidate returned more bytes than requested range.".into(),
+                ));
+            }
+            let mut offset = 0usize;
+            while offset < chunk.len() {
+                let want = (chunk.len() - offset).min(local_buf.len());
+                local_file.read_exact(&mut local_buf[..want]).await?;
+                if local_buf[..want] != chunk[offset..offset + want] {
+                    return Ok((
+                        false,
+                        verified_bytes,
+                        format!(
+                            "Byte mismatch detected at offset {} — candidate file differs from saved partial.",
+                            start + (end_excl - start - expected_remaining) + offset as u64
+                        ),
+                    ));
+                }
+                offset += want;
+            }
+            expected_remaining -= chunk.len() as u64;
+            verified_bytes += chunk.len() as u64;
+        }
+        if expected_remaining != 0 {
+            return Ok((
+                false,
+                verified_bytes,
+                "Candidate ended stream early during verification.".into(),
+            ));
+        }
+    }
+
+    Ok((
+        true,
+        verified_bytes,
+        format!("Verified all {verified_bytes} saved bytes match the candidate byte-for-byte."),
+    ))
+}
+
 struct WorkerCtx {
     client: Client,
     cfg: DownloadConfig,
@@ -381,6 +731,8 @@ struct WorkerCtx {
     part_path: PathBuf,
     validator: String,
     resumable: bool,
+    expected_total_size: Option<u64>,
+    expected_encoding: String,
     planner: Mutex<SegmentPlanner>,
     limiter: SpeedLimiter,
     cancel: Arc<AtomicBool>,
@@ -507,25 +859,60 @@ pub async fn download_file(
     progress_tx: Option<mpsc::UnboundedSender<ProgressSnapshot>>,
 ) -> Result<PathBuf, PakError> {
     let client = build_http_client_with_proxy(30, cfg.proxy_url.as_deref())?;
-    let mut probe_attempt = 0u8;
-    let probe = loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(PakError::Cancelled);
-        }
-        let result = tokio::select! {
-            _ = cancelled(&cancel, cfg.cancel_notify.as_deref()) => return Err(PakError::Cancelled),
-            result = probe_url(&client, &cfg) => result,
-        };
-        match result {
-            Ok(p) => break p,
-            Err(e) if e.is_retryable() && probe_attempt < 3 => {
-                probe_attempt += 1;
-                tokio::select! {
+    let mut used_held_stream = false;
+    let probe = if let Some(ref held_lock) = cfg.held_stream {
+        let maybe_probe = held_lock
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.probe.clone());
+        if let Some(p) = maybe_probe {
+            used_held_stream = true;
+            p
+        } else {
+            let mut probe_attempt = 0u8;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(PakError::Cancelled);
+                }
+                let result = tokio::select! {
                     _ = cancelled(&cancel, cfg.cancel_notify.as_deref()) => return Err(PakError::Cancelled),
-                    _ = tokio::time::sleep(e.retry_delay(probe_attempt)) => {}
+                    result = probe_url(&client, &cfg) => result,
+                };
+                match result {
+                    Ok(p) => break p,
+                    Err(e) if e.is_retryable() && probe_attempt < 3 => {
+                        probe_attempt += 1;
+                        tokio::select! {
+                            _ = cancelled(&cancel, cfg.cancel_notify.as_deref()) => return Err(PakError::Cancelled),
+                            _ = tokio::time::sleep(e.retry_delay(probe_attempt)) => {}
+                        }
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-            Err(e) => return Err(e),
+        }
+    } else {
+        let mut probe_attempt = 0u8;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(PakError::Cancelled);
+            }
+            let result = tokio::select! {
+                _ = cancelled(&cancel, cfg.cancel_notify.as_deref()) => return Err(PakError::Cancelled),
+                result = probe_url(&client, &cfg) => result,
+            };
+            match result {
+                Ok(p) => break p,
+                Err(e) if e.is_retryable() && probe_attempt < 3 => {
+                    probe_attempt += 1;
+                    tokio::select! {
+                        _ = cancelled(&cancel, cfg.cancel_notify.as_deref()) => return Err(PakError::Cancelled),
+                        _ = tokio::time::sleep(e.retry_delay(probe_attempt)) => {}
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
     };
 
@@ -681,7 +1068,10 @@ pub async fn download_file(
 
     let validator = identity.strong_validator().unwrap_or("").to_string();
 
-    let target_conns = if probe.resumable && probe.total_size.is_some() {
+    // Single-use held streams must NEVER spawn speculative parallel connections!
+    let target_conns = if used_held_stream {
+        1
+    } else if probe.resumable && probe.total_size.is_some() {
         cfg.max_connections.clamp(1, 32)
     } else {
         1
@@ -715,6 +1105,8 @@ pub async fn download_file(
         part_path: part_path.clone(),
         validator,
         resumable: probe.resumable,
+        expected_total_size: probe.total_size,
+        expected_encoding: probe.content_encoding.trim().to_ascii_lowercase(),
         planner: Mutex::new(planner),
         limiter: SpeedLimiter::new(0),
         cancel: cancel.clone(),
@@ -1136,43 +1528,109 @@ async fn fetch_segment_once(
     start_pos: u64,
     end_pos: u64,
 ) -> Result<(), PakError> {
-    let mut headers = common_headers(&ctx.cfg);
-    if ctx.resumable && end_pos != u64::MAX {
-        let range_val = format!("bytes={start_pos}-{}", end_pos - 1);
-        if let Ok(hv) = HeaderValue::from_str(&range_val) {
-            headers.insert(RANGE, hv);
+    // Reuse a live held single-use response stream when its exact byte range
+    // matches this segment gap — zero redundant HTTP requests (REF-03)!
+    let held_resp = if let Some(ref held_lock) = ctx.cfg.held_stream {
+        let mut guard = held_lock.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|h| h.range_start == start_pos && h.range_end == end_pos)
+        {
+            guard.take().map(|h| h.response)
+        } else {
+            None
         }
-        if !ctx.validator.is_empty() {
-            if let Ok(hv) = HeaderValue::from_str(&ctx.validator) {
-                headers.insert(IF_RANGE, hv);
+    } else {
+        None
+    };
+
+    let resp = if let Some(r) = held_resp {
+        r
+    } else {
+        let mut headers = common_headers(&ctx.cfg);
+        if ctx.resumable && end_pos != u64::MAX {
+            let range_val = format!("bytes={start_pos}-{}", end_pos - 1);
+            if let Ok(hv) = HeaderValue::from_str(&range_val) {
+                headers.insert(RANGE, hv);
+            }
+            if !ctx.validator.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(&ctx.validator) {
+                    headers.insert(IF_RANGE, hv);
+                }
             }
         }
-    }
 
-    let (resp, _) = tokio::select! {
-        _ = cancelled(&ctx.cancel, Some(&ctx.done_notify)) => return Err(PakError::Cancelled),
-        resp = send_download_get(&ctx.client, &ctx.cfg.url, ctx.url.clone(), headers) => resp?,
+        let (r, _) = tokio::select! {
+            _ = cancelled(&ctx.cancel, Some(&ctx.done_notify)) => return Err(PakError::Cancelled),
+            resp = send_download_get(&ctx.client, &ctx.cfg.url, ctx.url.clone(), headers) => resp?,
+        };
+        r
     };
     let status = resp.status();
-    if status.as_u16() == 429 {
+    if status.as_u16() == 429 || (status.as_u16() == 503 && resp.headers().contains_key(RETRY_AFTER)) {
         let retry_after_secs = resp
             .headers()
             .get(RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(5);
+            .unwrap_or(5)
+            .clamp(1, 120);
         return Err(PakError::RateLimited { retry_after_secs });
+    }
+    if status.as_u16() == 416 {
+        let srv_tot = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_total_from_content_range);
+        let msg = match srv_tot {
+            Some(t) => format!("Range Not Satisfiable total={t}"),
+            None => "Range Not Satisfiable".to_string(),
+        };
+        return Err(PakError::Http { status: 416, message: msg });
+    }
+    if status.as_u16() == 403 {
+        let snippet = read_capped_text_snippet(resp, 2048).await;
+        return Err(PakError::Http {
+            status: 403,
+            message: if snippet.is_empty() {
+                "Forbidden".to_string()
+            } else {
+                snippet
+            },
+        });
     }
     if ctx.resumable && start_pos > 0 && status.as_u16() == 200 {
         return Err(PakError::FileChanged);
     }
     if ctx.resumable && end_pos != u64::MAX && status.as_u16() == 206 {
         if let Some(cr) = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
-            if let Some((cr_start, cr_end, _)) = parse_content_range_bounds(cr) {
+            if let Some((cr_start, cr_end, cr_tot)) = parse_content_range_bounds(cr) {
                 if cr_start != start_pos || cr_end < cr_start {
                     return Err(PakError::FileChanged);
                 }
+                if let (Some(exp_tot), Some(got_tot)) = (ctx.expected_total_size, cr_tot) {
+                    if exp_tot != got_tot {
+                        return Err(PakError::FileChanged);
+                    }
+                }
             }
+        }
+        let resp_enc = resp
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let resp_enc_norm = if resp_enc == "identity" { "" } else { resp_enc.as_str() };
+        let exp_enc_norm = if ctx.expected_encoding == "identity" {
+            ""
+        } else {
+            ctx.expected_encoding.as_str()
+        };
+        if resp_enc_norm != exp_enc_norm {
+            return Err(PakError::FileChanged);
         }
     }
     if !status.is_success() {
@@ -1481,6 +1939,7 @@ mod tests {
             is_weak_etag: false,
             last_modified: None,
             accept_ranges: true,
+            ..Default::default()
         };
 
         // 1. Resume from 1 MiB checkpoint with matching ETag -> must succeed & match SHA-256
@@ -2176,5 +2635,277 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(loop_err, PakError::InvalidUrl(_)));
+    }
+
+    #[tokio::test]
+    async fn ref01_ref03_single_use_and_multigap_refresh_plus_verify_existing() {
+        use crate::identity::ReplacementDecision;
+
+        let total_size = 512 * 1024usize;
+        let payload: Vec<u8> = (0..total_size).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+
+        // 1. Server serving expired OLD token (403), fresh multi-gap NEW token (206),
+        //    and single-use ONE_SHOT token (403 on 2nd request!).
+        let data = Arc::new(payload.clone());
+        let new_bytes_served = Arc::new(AtomicUsize::new(0));
+        let single_use_hits = Arc::new(AtomicUsize::new(0));
+        let mutated_payload = {
+            let mut m = payload.clone();
+            m[12345] ^= 0xFF; // 1-byte mutation at identical size!
+            Arc::new(m)
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let d_srv = Arc::clone(&data);
+        let m_srv = Arc::clone(&mutated_payload);
+        let nb_srv = Arc::clone(&new_bytes_served);
+        let su_srv = Arc::clone(&single_use_hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let d = Arc::clone(&d_srv);
+                let m = Arc::clone(&m_srv);
+                let nb = Arc::clone(&nb_srv);
+                let su = Arc::clone(&su_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.contains("X-Amz-Signature=EXPIRED") {
+                        let body = "Request has expired";
+                        let hdr = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        return;
+                    }
+                    let is_single_use = first_line.contains("X-Amz-Signature=ONESHOT");
+                    if is_single_use {
+                        let hit = su.fetch_add(1, Ordering::SeqCst);
+                        if hit >= 1 {
+                            let body = "One-time token already consumed";
+                            let hdr = format!(
+                                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            return;
+                        }
+                    }
+                    let is_mutated = first_line.contains("/mutated/");
+                    let body_src = if is_mutated { &m } else { &d };
+                    let total = body_src.len();
+                    let mut range_hdr = None;
+                    for line in req.lines() {
+                        if line.to_ascii_lowercase().starts_with("range:") {
+                            range_hdr = Some(line[6..].trim().to_string());
+                        }
+                    }
+                    if let Some(r) =
+                        range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string))
+                    {
+                        let parts: Vec<&str> = r.split('-').collect();
+                        let s: usize = parts[0].parse().unwrap_or(0);
+                        let e: usize = parts
+                            .get(1)
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(total - 1)
+                            .min(total - 1);
+                        let slice = &body_src[s..=e];
+                        if first_line.contains("X-Amz-Signature=FRESH") {
+                            nb.fetch_add(slice.len(), Ordering::Relaxed);
+                        }
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nETag: \"obj-etag-v1\"\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            s,
+                            e,
+                            total
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("pak_p2b_ref_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build non-contiguous 4-segment partial (5/8 committed, 3/8 missing across 4 gaps)
+        let part_path = dir.join("big.bin.pak.part");
+        let mut raw_partial = vec![0u8; total_size];
+        let seg_len = total_size / 4; // 128 KiB each
+        let committed_per_seg = (seg_len * 5) / 8; // 80 KiB committed, 48 KiB gap each
+        let mut segs = Vec::new();
+        for i in 0..4usize {
+            let start = i * seg_len;
+            let pos = start + committed_per_seg;
+            let end = (i + 1) * seg_len;
+            raw_partial[start..pos].copy_from_slice(&payload[start..pos]);
+            segs.push(Segment {
+                id: i,
+                start: start as u64,
+                pos: pos as u64,
+                end: end as u64,
+                busy: false,
+                last_progress_ms: 0,
+            });
+        }
+        std::fs::write(&part_path, &raw_partial).unwrap();
+        let saved_bytes = (committed_per_seg * 4) as u64;
+        let missing_bytes = total_size - (committed_per_seg * 4);
+
+        let orig_url = format!("http://{addr}/bucket/big.bin?X-Amz-Signature=EXPIRED&X-Amz-Expires=21600");
+        let (orig_origin, orig_path, _) = extract_resource_locator(&orig_url);
+        let orig_identity = DownloadIdentity {
+            canonical_url: orig_url.clone(),
+            final_url: orig_url,
+            original_origin: orig_origin.clone(),
+            final_origin: orig_origin,
+            canonical_object_id: format!("http://{addr}{orig_path}"),
+            normalized_path: orig_path,
+            total_size: Some(total_size as u64),
+            etag: Some("\"obj-etag-v1\"".into()),
+            is_weak_etag: false,
+            accept_ranges: true,
+            locked_filename: "big.bin".into(),
+            ..Default::default()
+        };
+
+        // Test Consented Verify Existing:
+        // (a) Same-size 1-byte mutated mirror on different path MUST be REJECTED!
+        let mut_cfg = DownloadConfig {
+            url: format!("http://{addr}/mutated/big.bin"),
+            ..Default::default()
+        };
+        let (mut_cand, _) = probe_candidate(&mut_cfg, None, None).await.unwrap();
+        assert!(matches!(
+            orig_identity.validate_replacement(&mut_cand, saved_bytes),
+            ReplacementDecision::InsufficientProof {
+                can_verify_existing: true,
+                ..
+            }
+        ));
+        let (ok_mut, _, _) = verify_existing_partial_against_candidate(
+            &mut_cfg,
+            &part_path,
+            &segs,
+            "\"obj-etag-v1\"",
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(!ok_mut, "1-byte mutated same-size mirror MUST fail verify_existing!");
+
+        // (b) Identical content mirror on different path PASSES verify_existing!
+        let good_mirror_cfg = DownloadConfig {
+            url: format!("http://{addr}/mirror2/big.bin"),
+            ..Default::default()
+        };
+        let (ok_good, vbytes, _) = verify_existing_partial_against_candidate(
+            &good_mirror_cfg,
+            &part_path,
+            &segs,
+            "\"obj-etag-v1\"",
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(ok_good);
+        assert_eq!(vbytes, saved_bytes);
+
+        // REF-01: Fresh signed URL on same storage object auto-resumes & fetches ONLY missing gaps!
+        let fresh_url = format!("http://{addr}/bucket/big.bin?X-Amz-Signature=FRESH&X-Amz-Expires=21600");
+        let fresh_cfg = DownloadConfig {
+            url: fresh_url.clone(),
+            save_dir: dir.clone(),
+            filename: Some("big.bin".into()),
+            max_connections: 4,
+            expected_sha256: Some(expected_sha.clone()),
+            expected_identity: Some(orig_identity.clone()),
+            saved_segments: Some(segs.clone()),
+            ..Default::default()
+        };
+        let (fresh_cand, _) = probe_candidate(&fresh_cfg, None, None).await.unwrap();
+        assert!(matches!(
+            orig_identity.validate_replacement(&fresh_cand, saved_bytes),
+            ReplacementDecision::SafeAutoResume { .. }
+        ));
+        let out_path = download_file(fresh_cfg, Arc::new(AtomicBool::new(false)), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&out_path).unwrap(), payload);
+        // Served bytes = 1 (candidate probe) + 1 (engine probe) + missing_bytes (NEVER re-downloading saved 5/8!)
+        let served = new_bytes_served.load(Ordering::Relaxed);
+        assert!(
+            served <= missing_bytes + 16,
+            "REF-01 must only transfer missing gaps ({missing_bytes}), got {served}"
+        );
+
+        // REF-03: Single-use token with single trailing gap reused directly -> EXACTLY 1 GET!
+        let su_part = dir.join("oneshot.bin.pak.part");
+        let mut su_raw = vec![0u8; total_size];
+        let cut = (total_size * 5) / 8;
+        su_raw[..cut].copy_from_slice(&payload[..cut]);
+        std::fs::write(&su_part, &su_raw).unwrap();
+        let su_segs = vec![Segment {
+            id: 0,
+            start: 0,
+            pos: cut as u64,
+            end: total_size as u64,
+            busy: false,
+            last_progress_ms: 0,
+        }];
+        let su_url = format!("http://{addr}/bucket/big.bin?X-Amz-Signature=ONESHOT&X-Amz-Expires=21600");
+        let su_probe_cfg = DownloadConfig {
+            url: su_url.clone(),
+            save_dir: dir.clone(),
+            filename: Some("oneshot.bin".into()),
+            ..Default::default()
+        };
+        let (su_cand, held) = probe_candidate(
+            &su_probe_cfg,
+            Some((cut as u64, total_size as u64)),
+            Some("\"obj-etag-v1\""),
+        )
+        .await
+        .unwrap();
+        assert!(held.is_some(), "Single-use probe must hold live response stream");
+        assert!(matches!(
+            orig_identity.validate_replacement(&su_cand, cut as u64),
+            ReplacementDecision::SafeAutoResume { is_single_use: true, .. }
+        ));
+        let su_dl_cfg = DownloadConfig {
+            url: su_url,
+            save_dir: dir.clone(),
+            filename: Some("oneshot.bin".into()),
+            max_connections: 8,
+            expected_sha256: Some(expected_sha),
+            expected_identity: Some(orig_identity),
+            saved_segments: Some(su_segs),
+            held_stream: Some(Arc::new(Mutex::new(held))),
+            ..Default::default()
+        };
+        let su_out = download_file(su_dl_cfg, Arc::new(AtomicBool::new(false)), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&su_out).unwrap(), payload);
+        assert_eq!(
+            single_use_hits.load(Ordering::SeqCst),
+            1,
+            "REF-03 single-use URL must be requested EXACTLY ONCE!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
