@@ -3,7 +3,8 @@ use crate::identity::DownloadIdentity;
 use crate::limiter::SpeedLimiter;
 use crate::planner::{Segment, SegmentPlanner, DEFAULT_MIN_SPLIT_BYTES};
 use crate::security::{
-    filename_from_content_disposition, sanitize_filename, validate_download_url, verify_sha256,
+    filename_from_content_disposition, normalized_origin_key, sanitize_filename,
+    url_carries_signed_or_secret_params, validate_download_url, verify_sha256,
 };
 use futures_util::StreamExt;
 use reqwest::header::{
@@ -86,6 +87,9 @@ pub struct ProbeInfo {
     pub resumable: bool,
     pub etag: String,
     pub last_modified: String,
+    pub crossed_origin: bool,
+    pub content_type: String,
+    pub content_encoding: String,
 }
 
 #[derive(Clone, Debug)]
@@ -184,34 +188,87 @@ fn parse_total_from_content_range(val: &str) -> Option<u64> {
     total.trim().parse::<u64>().ok()
 }
 
+fn strip_sensitive_headers(headers: &mut HeaderMap) {
+    headers.remove(COOKIE);
+    headers.remove(REFERER);
+    headers.remove(reqwest::header::AUTHORIZATION);
+    headers.remove(reqwest::header::PROXY_AUTHORIZATION);
+    headers.remove("x-auth-token");
+    headers.remove("x-api-key");
+}
+
+fn has_sensitive_headers(headers: &HeaderMap) -> bool {
+    headers.contains_key(COOKIE)
+        || headers.contains_key(reqwest::header::AUTHORIZATION)
+        || headers.contains_key(reqwest::header::PROXY_AUTHORIZATION)
+        || headers.contains_key("x-auth-token")
+        || headers.contains_key("x-api-key")
+}
+
 /// Retain range validators across redirects, but never replay page credentials
-/// to a different origin (including workers starting on a resolved CDN URL).
+/// to a different normalized origin (including workers starting on a resolved
+/// CDN URL or A -> B -> A bounces), detect redirect loops, and reject
+/// HTTPS -> HTTP downgrades for credentialed or signed requests before sending.
 async fn send_download_get(
     client: &Client,
     source: &str,
     mut url: Url,
     mut headers: HeaderMap,
-) -> Result<reqwest::Response, PakError> {
-    let origin = validate_download_url(source)?.origin();
+) -> Result<(reqwest::Response, bool), PakError> {
+    let src_url = validate_download_url(source)?;
+    let origin = normalized_origin_key(&src_url)
+        .ok_or_else(|| PakError::InvalidUrl("Unresolvable source origin".into()))?;
+    let mut sensitive_tainted =
+        has_sensitive_headers(&headers) || url_carries_signed_or_secret_params(&src_url);
+
+    // Enforce downgrade block even when a worker starts directly on a resolved URL.
+    if src_url.scheme() == "https"
+        && url.scheme() == "http"
+        && (sensitive_tainted || url_carries_signed_or_secret_params(&url))
+    {
+        return Err(PakError::InsecureDowngrade);
+    }
+
+    let mut visited = std::collections::HashSet::with_capacity(12);
+    visited.insert(url.as_str().to_string());
+    let mut stripped_once = false;
+
     for hop in 0..=10 {
-        if url.origin() != origin {
-            headers.remove(COOKIE);
-            headers.remove(REFERER);
-            headers.remove(reqwest::header::AUTHORIZATION);
+        let cur_origin = normalized_origin_key(&url);
+        if stripped_once || cur_origin.as_ref() != Some(&origin) {
+            strip_sensitive_headers(&mut headers);
+            stripped_once = true;
         }
         let response = client.get(url.clone()).headers(headers.clone()).send().await?;
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            return Ok(response);
+            return Ok((response, stripped_once));
         }
         let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
-            return Ok(response);
+            return Ok((response, stripped_once));
         };
         if hop == 10 {
             break;
         }
-        let next = location.to_str().ok().and_then(|s| url.join(s).ok())
+        let next_raw = location
+            .to_str()
+            .ok()
+            .and_then(|s| url.join(s).ok())
             .ok_or_else(|| PakError::InvalidUrl("Invalid download redirect".into()))?;
-        url = validate_download_url(next.as_str())?;
+        let next = validate_download_url(next_raw.as_str())?;
+        if url_carries_signed_or_secret_params(&next) {
+            sensitive_tainted = true;
+        }
+        if url.scheme() == "https" && next.scheme() == "http" && sensitive_tainted {
+            return Err(PakError::InsecureDowngrade);
+        }
+        if normalized_origin_key(&next) != cur_origin || normalized_origin_key(&next).as_ref() != Some(&origin) {
+            strip_sensitive_headers(&mut headers);
+            stripped_once = true;
+        }
+        if !visited.insert(next.as_str().to_string()) {
+            return Err(PakError::InvalidUrl("Redirect loop detected".into()));
+        }
+        url = next;
     }
     Err(PakError::InvalidUrl("Too many download redirects".into()))
 }
@@ -222,7 +279,7 @@ pub async fn probe_url(client: &Client, cfg: &DownloadConfig) -> Result<ProbeInf
     let mut headers = common_headers(cfg);
     headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
 
-    let resp = send_download_get(client, &cfg.url, url.clone(), headers).await?;
+    let (resp, crossed_origin) = send_download_get(client, &cfg.url, url.clone(), headers).await?;
     let status = resp.status();
     if status.as_u16() == 429 {
         let retry_after_secs = resp
@@ -293,6 +350,17 @@ pub async fn probe_url(client: &Client, cfg: &DownloadConfig) -> Result<ProbeInf
         (accepts && total.is_some(), total)
     };
 
+    let content_type = resp_headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let content_encoding = resp_headers
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
     Ok(ProbeInfo {
         final_url,
         filename,
@@ -300,6 +368,9 @@ pub async fn probe_url(client: &Client, cfg: &DownloadConfig) -> Result<ProbeInf
         resumable,
         etag,
         last_modified,
+        crossed_origin,
+        content_type,
+        content_encoding,
     })
 }
 
@@ -385,7 +456,7 @@ async fn replace_file_with_retry(
 
 /// Runs a complete multi-segment download to `save_dir/filename` (or `cfg.target_file`), returning the final path.
 pub async fn download_file(
-    cfg: DownloadConfig,
+    mut cfg: DownloadConfig,
     cancel: Arc<AtomicBool>,
     progress_tx: Option<mpsc::UnboundedSender<ProgressSnapshot>>,
 ) -> Result<PathBuf, PakError> {
@@ -414,6 +485,12 @@ pub async fn download_file(
 
     if let Some(ref expected_id) = cfg.expected_identity {
         expected_id.validate_resume(&probe)?;
+    }
+    // Permanently drop source credentials if the probe crossed any origin boundary
+    // (including A -> B -> A bounces) so segment workers can never restore them.
+    if probe.crossed_origin {
+        cfg.cookies = None;
+        cfg.referer = None;
     }
     let identity = DownloadIdentity::from_probe(&cfg.url, &probe);
 
@@ -963,7 +1040,7 @@ async fn fetch_segment_once(
         }
     }
 
-    let resp = tokio::select! {
+    let (resp, _) = tokio::select! {
         _ = cancelled(&ctx.cancel, Some(&ctx.done_notify)) => return Err(PakError::Cancelled),
         resp = send_download_get(&ctx.client, &ctx.cfg.url, ctx.url.clone(), headers) => resp?,
     };
@@ -1830,5 +1907,51 @@ mod tests {
             .contains("verified.bin"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_download_get_blocks_credentialed_https_downgrade_and_loops() {
+        let client = build_http_client(10).unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(COOKIE, HeaderValue::from_static("session=dummy"));
+
+        // Credentialed HTTPS source -> HTTP target must fail BEFORE contacting target
+        let err = send_download_get(
+            &client,
+            "https://origin-a.example/download?X-Amz-Signature=dummy",
+            Url::parse("http://origin-b.example/file.bin").unwrap(),
+            hdrs,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PakError::InsecureDowngrade));
+
+        // Redirect loop must terminate cleanly with InvalidUrl
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    let next = if req.contains("GET /a ") { "/b" } else { "/a" };
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let loop_url = format!("http://{addr}/a");
+        let loop_err = send_download_get(
+            &client,
+            &loop_url,
+            Url::parse(&loop_url).unwrap(),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(loop_err, PakError::InvalidUrl(_)));
     }
 }

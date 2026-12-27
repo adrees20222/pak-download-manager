@@ -9,14 +9,60 @@ const WINDOWS_RESERVED: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Validates that a URL is well-formed and uses an allowed download scheme (`http` or `https`).
+/// Validates that a URL is well-formed, uses `http` or `https`, and carries no embedded userinfo.
 pub fn validate_download_url(raw: &str) -> Result<Url, PakError> {
     let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed).map_err(|e| PakError::InvalidUrl(e.to_string()))?;
+    let parsed = Url::parse(trimmed).map_err(|_| PakError::InvalidUrl("Malformed download URL".into()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(PakError::InvalidUrl("Embedded URL credentials are not permitted".into()));
+    }
     match parsed.scheme() {
         "http" | "https" => Ok(parsed),
         other => Err(PakError::UnsupportedScheme(other.to_string())),
     }
+}
+
+/// Canonical `(scheme, normalized_host, effective_port)` origin tuple for strict cross-origin checks.
+pub fn normalized_origin_key(url: &Url) -> Option<(String, String, u16)> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some((scheme, host, port))
+}
+
+/// Heuristic detecting signed or token-bearing URLs whose query/path must never downgrade to cleartext HTTP.
+pub fn url_carries_signed_or_secret_params(url: &Url) -> bool {
+    const SECRET_KEYS: &[&str] = &[
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "signature",
+        "sig",
+        "token",
+        "auth",
+        "key",
+        "access_token",
+        "api_key",
+        "apikey",
+        "session",
+        "se",
+        "sp",
+        "sv",
+        "sr",
+        "hmac",
+        "hash",
+    ];
+    for (k, v) in url.query_pairs() {
+        let kl = k.to_ascii_lowercase();
+        if SECRET_KEYS.iter().any(|s| kl == *s || kl.ends_with(&format!("_{s}"))) {
+            return true;
+        }
+        if v.len() >= 32 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Sanitizes an untrusted filename (from URL, `Content-Disposition`, or archive entry)
@@ -121,7 +167,14 @@ mod tests {
     fn validates_schemes() {
         assert!(validate_download_url("https://example.com/file.zip").is_ok());
         assert!(validate_download_url("http://example.com/file.zip").is_ok());
+        assert!(validate_download_url("https://user:pass@example.com/file.zip").is_err());
         assert!(validate_download_url("file:///C:/secret.txt").is_err());
         assert!(validate_download_url("javascript:alert(1)").is_err());
+        let u1 = Url::parse("https://Example.COM.:443/a").unwrap();
+        let u2 = Url::parse("https://example.com/b").unwrap();
+        assert_eq!(normalized_origin_key(&u1), normalized_origin_key(&u2));
+        assert!(url_carries_signed_or_secret_params(
+            &Url::parse("https://cdn.example/f.bin?X-Amz-Signature=abc").unwrap()
+        ));
     }
 }

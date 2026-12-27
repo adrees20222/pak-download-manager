@@ -17,6 +17,7 @@ pub enum InterruptionReason {
     DiskFull,
     StoragePermissionDenied,
     ChecksumMismatch,
+    InsecureDowngrade,
     Cancelled,
     Unknown,
 }
@@ -54,6 +55,9 @@ pub enum PakError {
     #[error("Checksum mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
 
+    #[error("Blocked insecure HTTPS-to-HTTP redirect for credentialed or signed request")]
+    InsecureDowngrade,
+
     #[error("Download cancelled")]
     Cancelled,
 }
@@ -64,6 +68,7 @@ impl PakError {
             PakError::Cancelled => InterruptionReason::Cancelled,
             PakError::FileChanged => InterruptionReason::ServerChangedFile,
             PakError::ChecksumMismatch { .. } => InterruptionReason::ChecksumMismatch,
+            PakError::InsecureDowngrade => InterruptionReason::InsecureDowngrade,
             PakError::RateLimited { retry_after_secs } => InterruptionReason::RateLimited {
                 retry_after_secs: *retry_after_secs,
             },

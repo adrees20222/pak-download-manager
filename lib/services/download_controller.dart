@@ -14,6 +14,7 @@ import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/offline_bundle_runner.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 import 'package:pak_download_manager/services/pixeldrain_service.dart';
+import 'package:pak_download_manager/services/safe_redirect_http.dart';
 import 'package:path_provider/path_provider.dart';
 
 enum StatusFilter {
@@ -1823,11 +1824,12 @@ class DownloadController extends ChangeNotifier {
     try {
       int? total;
       try {
-        final probeReq = http.Request('GET', Uri.parse(url))
-          ..headers.addAll(baseHeaders)
-          ..headers['Range'] = 'bytes=0-0';
-        final probeRes =
-            await client.send(probeReq).timeout(const Duration(seconds: 10));
+        final probeRes = await SafeRedirectHttpClient.sendGet(
+          client,
+          Uri.parse(url),
+          headers: {...baseHeaders, 'Range': 'bytes=0-0'},
+          timeout: const Duration(seconds: 10),
+        );
         await probeRes.stream.drain<void>();
         if (probeRes.statusCode == 206) {
           final cr = probeRes.headers['content-range'] ?? '';
@@ -1846,11 +1848,12 @@ class DownloadController extends ChangeNotifier {
         var offset = 0;
         while (offset < total) {
           final end = (offset + chunkSize - 1).clamp(offset, total - 1);
-          final req = http.Request('GET', Uri.parse(url))
-            ..headers.addAll(baseHeaders)
-            ..headers['Range'] = 'bytes=$offset-$end';
-          final res =
-              await client.send(req).timeout(const Duration(seconds: 20));
+          final res = await SafeRedirectHttpClient.sendGet(
+            client,
+            Uri.parse(url),
+            headers: {...baseHeaders, 'Range': 'bytes=$offset-$end'},
+            timeout: const Duration(seconds: 20),
+          );
           if (res.statusCode != 206 && res.statusCode != 200) {
             throw HttpException('Audio HTTP ${res.statusCode}');
           }
@@ -1861,16 +1864,21 @@ class DownloadController extends ChangeNotifier {
           offset = end + 1;
         }
       } else {
-        final req = http.Request('GET', Uri.parse(url))
-          ..headers.addAll(baseHeaders)
-          ..headers['Range'] = 'bytes=0-';
-        var res = await client.send(req).timeout(const Duration(seconds: 20));
+        var res = await SafeRedirectHttpClient.sendGet(
+          client,
+          Uri.parse(url),
+          headers: {...baseHeaders, 'Range': 'bytes=0-'},
+          timeout: const Duration(seconds: 20),
+        );
         if (res.statusCode == 416 ||
             (res.statusCode >= 400 && !url.contains('googlevideo.com'))) {
           await res.stream.drain<void>();
-          final plain = http.Request('GET', Uri.parse(url))
-            ..headers.addAll(baseHeaders);
-          res = await client.send(plain).timeout(const Duration(seconds: 20));
+          res = await SafeRedirectHttpClient.sendGet(
+            client,
+            Uri.parse(url),
+            headers: baseHeaders,
+            timeout: const Duration(seconds: 20),
+          );
         }
         if (res.statusCode < 200 || res.statusCode >= 300) {
           throw HttpException('Audio HTTP ${res.statusCode}');
@@ -1901,29 +1909,35 @@ class DownloadController extends ChangeNotifier {
     bool reportProgress = true,
   }) async {
     final baseUri = Uri.parse(playlistUrl);
-    final plResp = await http
-        .get(baseUri, headers: baseHeaders)
-        .timeout(const Duration(seconds: 15));
-    if (plResp.statusCode != 200) {
-      throw HttpException('HLS playlist HTTP ${plResp.statusCode}');
-    }
-
-    final segUrls = <Uri>[];
-    for (final raw in utf8.decode(plResp.bodyBytes, allowMalformed: true)
-        .split(RegExp(r'\r?\n'))) {
-      final line = raw.trim();
-      if (line.isEmpty || line.startsWith('#')) continue;
-      segUrls.add(baseUri.resolve(line));
-    }
-    if (segUrls.isEmpty) {
-      throw Exception('HLS playlist contained no media segments.');
-    }
-
-    final sink = outFile.openWrite();
-    var written = 0;
-    var lastBytes = item.downloadedBytes;
-    var lastTick = DateTime.now();
+    final hlsClient = http.Client();
+    IOSink? sink;
     try {
+      final plResp = await SafeRedirectHttpClient.getBytes(
+        hlsClient,
+        baseUri,
+        headers: baseHeaders,
+        timeout: const Duration(seconds: 15),
+      );
+      if (plResp.statusCode != 200) {
+        throw HttpException('HLS playlist HTTP ${plResp.statusCode}');
+      }
+
+      final segUrls = <Uri>[];
+      for (final raw in utf8.decode(plResp.bodyBytes, allowMalformed: true)
+          .split(RegExp(r'\r?\n'))) {
+        final line = raw.trim();
+        if (line.isEmpty || line.startsWith('#')) continue;
+        segUrls.add(baseUri.resolve(line));
+      }
+      if (segUrls.isEmpty) {
+        throw Exception('HLS playlist contained no media segments.');
+      }
+
+      sink = outFile.openWrite();
+      var written = 0;
+      var lastBytes = item.downloadedBytes;
+      var lastTick = DateTime.now();
+      final baseOrigin = SafeRedirectHttpClient.normalizedOrigin(baseUri);
       const batchSize = 4;
       if (reportProgress) {
         item.activeConnections = segUrls.length >= batchSize ? batchSize : 1;
@@ -1933,9 +1947,20 @@ class DownloadController extends ChangeNotifier {
         final end = (i + batchSize).clamp(0, segUrls.length);
         final slice = segUrls.sublist(i, end);
         final results = await Future.wait(slice.map((segUri) async {
-          final r = await http
-              .get(segUri, headers: baseHeaders)
-              .timeout(const Duration(seconds: 25));
+          final segHeaders =
+              SafeRedirectHttpClient.normalizedOrigin(segUri) == baseOrigin
+                  ? baseHeaders
+                  : <String, String>{
+                      if ((baseHeaders['User-Agent'] ?? '').isNotEmpty)
+                        'User-Agent': baseHeaders['User-Agent']!,
+                    };
+          final r = await SafeRedirectHttpClient.getBytes(
+            hlsClient,
+            segUri,
+            headers: segHeaders,
+            timeout: const Duration(seconds: 25),
+            maxBytes: 64 * 1024 * 1024,
+          );
           if (r.statusCode < 200 || r.statusCode >= 300) {
             throw HttpException('HLS segment HTTP ${r.statusCode}');
           }
@@ -1977,10 +2002,11 @@ class DownloadController extends ChangeNotifier {
       }
       await sink.flush();
       await sink.close();
+      sink = null;
       return written;
-    } catch (_) {
-      await sink.close();
-      rethrow;
+    } finally {
+      await sink?.close();
+      hlsClient.close();
     }
   }
 
@@ -2225,11 +2251,12 @@ class DownloadController extends ChangeNotifier {
       int? probedTotal;
       bool supportsRange = false;
       try {
-        final probeReq = http.Request('GET', Uri.parse(directUrl))
-          ..headers.addAll(baseHeaders)
-          ..headers['Range'] = 'bytes=0-0';
-        final probeRes =
-            await client.send(probeReq).timeout(const Duration(seconds: 10));
+        final probeRes = await SafeRedirectHttpClient.sendGet(
+          client,
+          Uri.parse(directUrl),
+          headers: {...baseHeaders, 'Range': 'bytes=0-0'},
+          timeout: const Duration(seconds: 10),
+        );
         await probeRes.stream.drain<void>();
         if (probeRes.statusCode == 206) {
           final cr = probeRes.headers['content-range'] ?? '';
@@ -2305,10 +2332,12 @@ class DownloadController extends ChangeNotifier {
           if (start > end) return;
           final wClient = http.Client();
           try {
-            final req = http.Request('GET', Uri.parse(directUrl))
-              ..headers.addAll(baseHeaders)
-              ..headers['Range'] = 'bytes=$start-$end';
-            final res = await wClient.send(req);
+            final res = await SafeRedirectHttpClient.sendGet(
+              wClient,
+              Uri.parse(directUrl),
+              headers: {...baseHeaders, 'Range': 'bytes=$start-$end'},
+              timeout: const Duration(seconds: 25),
+            );
             if (res.statusCode != 206 && res.statusCode != 200) {
               throw HttpException('HTTP ${res.statusCode}');
             }
@@ -2342,14 +2371,18 @@ class DownloadController extends ChangeNotifier {
       } else {
         // Always include Range header when supported or targeting googlevideo.com
         // (YouTube VISIONOS CDN returns HTTP 403 on plain GETs without Range!).
-        final req = http.Request('GET', Uri.parse(directUrl))
-          ..headers.addAll(baseHeaders);
+        final reqHeaders = Map<String, String>.from(baseHeaders);
         if (supportsRange && probedTotal != null) {
-          req.headers['Range'] = 'bytes=0-${probedTotal - 1}';
+          reqHeaders['Range'] = 'bytes=0-${probedTotal - 1}';
         } else if (directUrl.contains('googlevideo.com')) {
-          req.headers['Range'] = 'bytes=0-';
+          reqHeaders['Range'] = 'bytes=0-';
         }
-        final streamed = await client.send(req);
+        final streamed = await SafeRedirectHttpClient.sendGet(
+          client,
+          Uri.parse(directUrl),
+          headers: reqHeaders,
+          timeout: const Duration(seconds: 25),
+        );
         if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
           throw HttpException('HTTP ${streamed.statusCode}');
         }
