@@ -94,7 +94,7 @@ Choose the installer for your device from the **[Latest Release (v1.6.4)](https:
 ### 🛡️ Verification, Security & Pro Power Tools
 - **BLAKE3 & SHA-256 File Verifier + Zip-Bomb Guard:** Verify downloaded file checksums in-app and inspect/extract `.zip` archives safely with path-traversal and decompression-ratio protection.
 - **BitTorrent & Magnet Client** (Rust `librqbit` engine) + **Batch Wildcard Grabber** (`[01-20]`, `{a,b,c}`).
-- **Wi-Fi Handoff (QR Share) & Scheduler** (FFmpeg stays bundled internally for automatic HD video+audio merging and MP3/M4A audio extraction).
+- **Scheduler & External Tools** (on-demand `yt-dlp` / `FFmpeg` detection & SHA-256 verified setup on desktop, plus native `MediaMuxer` on Android for automatic HD video+audio merging).
 
 ---
 
@@ -117,7 +117,6 @@ Most users have to install **3 to 4 separate apps** — a paid desktop accelerat
 | **1st-Click Magnet Capture in Browser** | ✅ Click-Hijack Bypass | ❌ | ⚠️ | ❌ |
 | **Official Browser Companion (Firefox AMO + Chrome Store + Full Edition)** | ✅ Auto-Connect + Sleep/Wake Recovery | ✅ Capture + Video Panel | ✅ Capture Only | ❌ |
 | **BLAKE3 / SHA-256 Verifier & Zip-Bomb Guard** | ✅ Built-in | ❌ | ❌ | ❌ |
-| **Wi-Fi Handoff (QR Share)** | ✅ Built-in | ❌ | ❌ | ❌ |
 | **100% Offline & Serverless (Zero Telemetry)** | ✅ Zero Tracking | ✅ | ✅ | ❌ Analytics & Ads |
 
 ---

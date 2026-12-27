@@ -398,6 +398,17 @@ class BrowserSnifferService {
       }
     }
 
+    // Neutralize/hide click-hijack anchor overlays or ad-video wrappers inside/over players
+    if (tag === 'A' && el.getAttribute('href')) {
+      const href = (el.getAttribute('href') || '').toLowerCase();
+      const hasVideoChild = !!el.querySelector('video');
+      const isExternalBlank = el.target === '_blank' && href.startsWith('http') && !href.includes(location.hostname);
+      if (hasVideoChild && isExternalBlank) {
+        hideAd(el);
+        return;
+      }
+    }
+
     const st = getComputedStyle(el);
     if (st.display === 'none') return;
     const pos = st.position;

@@ -276,6 +276,7 @@ class DownloadItem {
   String? referer;
   String? cookies;
   DownloadItemStatus status;
+  bool isPausing = false;
   String? error;
   String? finalPath;
   String? playlistId;

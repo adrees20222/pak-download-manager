@@ -70,7 +70,28 @@ pub fn safe_extract_zip(
         }
 
         if let Some(parent) = out_path.parent() {
+            // Reject any pre-existing symlink/junction along the target path
+            // before creating directories or writing files.
+            let mut probe = canonical_dest.clone();
+            if let Some(rel_parent) = rel.parent() {
+                for comp in rel_parent.components() {
+                    probe.push(comp);
+                    if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+                        if meta.file_type().is_symlink() {
+                            return Err(PakError::InvalidUrl(
+                                "Symlink/junction directory in destination blocked".into(),
+                            ));
+                        }
+                    }
+                }
+            }
             std::fs::create_dir_all(parent)?;
+            let canon_parent = std::fs::canonicalize(parent)?;
+            if !canon_parent.starts_with(&canonical_dest) {
+                return Err(PakError::InvalidUrl(
+                    "Destination directory escapes archive root".into(),
+                ));
+            }
         }
 
         let mut out_file = std::fs::File::create(&out_path)?;

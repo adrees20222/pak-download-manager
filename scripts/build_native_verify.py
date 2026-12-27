@@ -21,9 +21,11 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -171,21 +173,123 @@ def check_authenticode(paths: list[Path]) -> None:
         print(f"  {p.name}: {res.stdout.strip()}")
 
 
-def verify_android_so_exports(jni_dir: Path, required: list[str]) -> None:
+def _extract_elf_exported_funcs(raw: bytes) -> set[str]:
+    """Parse ELF32/ELF64 .dynsym + .dynstr and return exported STT_FUNC names."""
+    if len(raw) < 64 or raw[:4] != b"\x7fELF":
+        raise RuntimeError("Not a valid ELF binary.")
+    ei_class = raw[4]  # 1 = ELF32, 2 = ELF64
+    ei_data = raw[5]   # 1 = little endian, 2 = big endian
+    endian = "<" if ei_data == 1 else ">"
+
+    if ei_class == 2:
+        e_shoff = struct.unpack_from(f"{endian}Q", raw, 40)[0]
+        e_shentsize, e_shnum = struct.unpack_from(f"{endian}HH", raw, 58)
+        sh_fmt = f"{endian}IIQQQQIIQQ"
+    elif ei_class == 1:
+        e_shoff = struct.unpack_from(f"{endian}I", raw, 32)[0]
+        e_shentsize, e_shnum = struct.unpack_from(f"{endian}HH", raw, 46)
+        sh_fmt = f"{endian}IIIIIIIIII"
+    else:
+        raise RuntimeError(f"Unsupported ELF class: {ei_class}")
+
+    sections = []
+    for idx in range(e_shnum):
+        off = e_shoff + idx * e_shentsize
+        fields = struct.unpack_from(sh_fmt, raw, off)
+        sections.append({
+            "type": fields[1],
+            "offset": fields[4],
+            "size": fields[5],
+            "link": fields[6],
+            "entsize": fields[9],
+        })
+
+    SHT_DYNSYM = 11
+    STT_FUNC = 2
+    STB_GLOBAL = 1
+    STB_WEAK = 2
+    exported: set[str] = set()
+    for sec in sections:
+        if sec["type"] != SHT_DYNSYM:
+            continue
+        strtab = sections[sec["link"]]
+        str_bytes = raw[strtab["offset"] : strtab["offset"] + strtab["size"]]
+        entsize = sec["entsize"] or (24 if ei_class == 2 else 16)
+        count = sec["size"] // entsize
+        for i in range(count):
+            sym_off = sec["offset"] + i * entsize
+            if ei_class == 2:
+                st_name, st_info, _st_other, st_shndx, _st_val, _st_size = struct.unpack_from(
+                    f"{endian}IBBHQQ", raw, sym_off
+                )
+            else:
+                st_name, _st_val, _st_size, st_info, _st_other, st_shndx = struct.unpack_from(
+                    f"{endian}IIIBBH", raw, sym_off
+                )
+            st_bind = st_info >> 4
+            st_type = st_info & 0x0F
+            if st_shndx == 0 or st_bind not in (STB_GLOBAL, STB_WEAK) or st_type != STT_FUNC:
+                continue
+            if st_name < len(str_bytes):
+                end = str_bytes.find(b"\x00", st_name)
+                if end > st_name:
+                    exported.add(str_bytes[st_name:end].decode("ascii", errors="ignore"))
+    return exported
+
+
+def verify_android_so_exports(jni_dir: Path, required: list[str]) -> dict[str, str]:
     abis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
-    found_any = False
+    missing_abis: list[str] = []
+    hashes: dict[str, str] = {}
     for abi in abis:
         so_path = jni_dir / abi / "libpak_ffi.so"
         if not so_path.is_file():
+            missing_abis.append(abi)
             continue
-        found_any = True
         raw = so_path.read_bytes()
-        missing = [s for s in required if s.encode("ascii") not in raw]
+        exported = _extract_elf_exported_funcs(raw)
+        missing = [s for s in required if s not in exported]
         if missing:
-            raise RuntimeError(f"Android {abi} {so_path} missing symbols: {missing}")
-        print(f"[ANDROID-SO] {abi}: {len(required)}/{len(required)} symbols present (static ELF scan), SHA256={sha256_file(so_path)[:16]}...")
-    if not found_any:
-        raise RuntimeError(f"No libpak_ffi.so found under {jni_dir}")
+            raise RuntimeError(f"Android {abi} {so_path} missing exported .dynsym functions: {missing}")
+        h = hashlib.sha256(raw).hexdigest()
+        hashes[abi] = h
+        print(f"[ANDROID-SO] {abi}: {len(required)}/{len(required)} exported .dynsym functions, SHA256={h[:16]}...")
+    if missing_abis:
+        raise RuntimeError(
+            f"Android native parity failed: missing libpak_ffi.so for ABI(s) {missing_abis} under {jni_dir}"
+        )
+    return hashes
+
+
+def verify_android_apk_exports(
+    apk_path: Path, required: list[str], expected_hashes: dict[str, str] | None = None
+) -> None:
+    if not apk_path.is_file():
+        raise FileNotFoundError(f"Android APK not found: {apk_path}")
+    abis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
+    missing_abis: list[str] = []
+    with zipfile.ZipFile(apk_path, "r") as zf:
+        names = set(zf.namelist())
+        for abi in abis:
+            entry = f"lib/{abi}/libpak_ffi.so"
+            if entry not in names:
+                missing_abis.append(abi)
+                continue
+            raw = zf.read(entry)
+            exported = _extract_elf_exported_funcs(raw)
+            missing = [s for s in required if s not in exported]
+            if missing:
+                raise RuntimeError(f"APK {entry} missing exported .dynsym functions: {missing}")
+            h = hashlib.sha256(raw).hexdigest()
+            if expected_hashes and abi in expected_hashes and expected_hashes[abi] != h:
+                raise RuntimeError(
+                    f"APK {entry} SHA256 mismatch vs jniLibs! jni={expected_hashes[abi][:16]} apk={h[:16]}"
+                )
+            print(f"[ANDROID-APK] {entry}: {len(required)}/{len(required)} exported .dynsym functions, SHA256={h[:16]}...")
+    if missing_abis:
+        raise RuntimeError(
+            f"APK {apk_path} missing libpak_ffi.so for ABI(s): {missing_abis}"
+        )
 
 
 def main() -> int:
@@ -195,7 +299,8 @@ def main() -> int:
     ap.add_argument("--verify-contract-only", action="store_true", help="Verify Dart+Rust contract without building.")
     ap.add_argument("--verify-dll", type=Path, default=None, help="Verify an existing DLL directly without building.")
     ap.add_argument("--verify-staged", type=Path, default=None, help="Assert SHA-256 parity against staged runner directory.")
-    ap.add_argument("--check-android-dir", type=Path, default=None, help="Static ELF export check for Android jniLibs dir.")
+    ap.add_argument("--check-android-dir", type=Path, default=None, help="Strict 3-ABI ELF .dynsym export check for Android jniLibs dir.")
+    ap.add_argument("--check-apk", type=Path, default=None, help="Stage 2 APK check: verify all 3 ABI libpak_ffi.so exports inside built APK.")
     args = ap.parse_args()
 
     required = load_contract()
@@ -210,8 +315,14 @@ def main() -> int:
         check_authenticode([args.verify_dll.resolve()])
         return 0
 
+    android_hashes: dict[str, str] | None = None
     if args.check_android_dir is not None:
-        verify_android_so_exports(args.check_android_dir.resolve(), required)
+        android_hashes = verify_android_so_exports(args.check_android_dir.resolve(), required)
+        if args.check_apk is None:
+            return 0
+
+    if args.check_apk is not None:
+        verify_android_apk_exports(args.check_apk.resolve(), required, android_hashes)
         return 0
 
     dll_path, nmhost_path = build_native(args.profile, args.with_sign)

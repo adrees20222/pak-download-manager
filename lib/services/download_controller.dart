@@ -10,7 +10,9 @@ import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
+import 'package:pak_download_manager/services/hls_pipeline_service.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/services/media_stream_ranker.dart';
 import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/offline_bundle_runner.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
@@ -48,6 +50,52 @@ class DownloadController extends ChangeNotifier {
   final List<DownloadItem> _items = [];
   final Map<int, DownloadItem> _byUiId = {};
   final Map<String, DownloadItem> _byTaskUuid = {};
+  final Set<String> _removedTaskUuids = {};
+  final Map<String, bool> _reservedSlots = {};
+  final Map<String, Set<http.Client>> _activeDartClients = {};
+  String? lastMockFinishAction;
+
+  int get reservedSlotsCount => _reservedSlots.length;
+
+  /// Atomically reserves an execution slot for [taskUuid] before a consuming
+  /// single-use request starts. Returns false when `queueOnlyMode` is active or
+  /// `activeCount + reservedSlotsCount >= maxParallelDownloads`.
+  bool reserveRefreshSlot(String taskUuid) {
+    if (queueOnlyMode) return false;
+    if (_reservedSlots.containsKey(taskUuid)) return true;
+    if (activeCount + _reservedSlots.length >= maxParallelDownloads) {
+      return false;
+    }
+    _reservedSlots[taskUuid] = true;
+    return true;
+  }
+
+  void releaseRefreshSlot(String taskUuid) {
+    _reservedSlots.remove(taskUuid);
+  }
+
+  void _registerDartClient(String taskUuid, http.Client client) {
+    _activeDartClients.putIfAbsent(taskUuid, () => <http.Client>{}).add(client);
+  }
+
+  void _unregisterDartClient(String taskUuid, http.Client client) {
+    final set = _activeDartClients[taskUuid];
+    if (set != null) {
+      set.remove(client);
+      if (set.isEmpty) _activeDartClients.remove(taskUuid);
+    }
+  }
+
+  void _closeDartClientsFor(String taskUuid) {
+    final set = _activeDartClients.remove(taskUuid);
+    if (set != null) {
+      for (final c in set) {
+        try {
+          c.close();
+        } catch (_) {}
+      }
+    }
+  }
 
   /// Per-row progress tick notifiers (P3-C) so active download progress
   /// coalesces cleanly (6 Hz) without triggering unnecessary full-tree rebuilds.
@@ -258,8 +306,32 @@ class DownloadController extends ChangeNotifier {
     _schedulerTimer?.cancel();
     _schedulerTimer = Timer.periodic(
       const Duration(seconds: 30),
-      (_) => _checkScheduler(),
+      (_) {
+        _checkScheduler();
+        if (Platform.isAndroid &&
+            (wifiOnlyMode || batteryGuardEnabled) &&
+            !Platform.environment.containsKey('FLUTTER_TEST')) {
+          unawaited(_pollAndroidEnvironmentPolicies());
+        }
+      },
     );
+  }
+
+  Future<void> _pollAndroidEnvironmentPolicies() async {
+    try {
+      const ch = MethodChannel('com.pakdm/share');
+      final res = await ch.invokeMethod('getDeviceNetworkAndBattery');
+      if (res is Map) {
+        final isWifi = res['isWifi'] as bool? ?? true;
+        final battery = (res['batteryPercent'] as num?)?.toInt() ?? 100;
+        final isCharging = res['isCharging'] as bool? ?? true;
+        applyEnvironmentPolicies(
+          isWifiConnected: isWifi,
+          batteryPercent: battery,
+          isCharging: isCharging,
+        );
+      }
+    } catch (_) {}
   }
 
   void _checkScheduler() {
@@ -670,17 +742,26 @@ class DownloadController extends ChangeNotifier {
             }
           }
 
-          // P1-B: Authoritative SQLite reconciliation (native HTTP/SAF tasks).
+          // P1-B / D8: Authoritative paged SQLite reconciliation (native HTTP/SAF tasks).
           if (_ffi.isAvailable) {
-            final listed = _ffi.listTasks(limit: 2000, offset: 0);
-            if (listed['ok'] == true && listed['tasks'] is List) {
-              final nativeTasks = (listed['tasks'] as List)
+            const pageSize = 500;
+            var offset = 0;
+            final allNativeTasks = <Map<String, dynamic>>[];
+            while (true) {
+              final listed = _ffi.listTasks(limit: pageSize, offset: offset);
+              if (listed['ok'] != true || listed['tasks'] is! List) break;
+              final batch = (listed['tasks'] as List)
                   .whereType<Map>()
                   .map((e) => Map<String, dynamic>.from(e))
                   .toList();
-              if (reconcileWithNativeTasks(_items, nativeTasks)) {
-                needsMigrationSave = true;
-              }
+              if (batch.isEmpty) break;
+              allNativeTasks.addAll(batch);
+              if (batch.length < pageSize) break;
+              offset += batch.length;
+            }
+            if (allNativeTasks.isNotEmpty &&
+                reconcileWithNativeTasks(_items, allNativeTasks)) {
+              needsMigrationSave = true;
             }
           }
         }
@@ -745,6 +826,58 @@ class DownloadController extends ChangeNotifier {
         if (raw['enableAddressRefresh'] is bool) {
           enableAddressRefresh = raw['enableAddressRefresh'] as bool;
         }
+        if (raw['wifiOnlyMode'] is bool) {
+          wifiOnlyMode = raw['wifiOnlyMode'] as bool;
+        }
+        if (raw['batteryGuardEnabled'] is bool) {
+          batteryGuardEnabled = raw['batteryGuardEnabled'] as bool;
+        }
+        if (raw['clipboardAutoDetect'] is bool) {
+          clipboardAutoDetect = raw['clipboardAutoDetect'] as bool;
+        }
+        if (raw['minimizeToTray'] is bool) {
+          minimizeToTray = raw['minimizeToTray'] as bool;
+        }
+        if (raw['confirmDelete'] is bool) {
+          confirmDelete = raw['confirmDelete'] as bool;
+        }
+        if (raw['useDoh'] is bool) {
+          useDoh = raw['useDoh'] as bool;
+        }
+        if (raw['proxyMode'] is String) {
+          final pm = raw['proxyMode'].toString();
+          if (pm == 'system' || pm == 'none' || pm == 'manual') {
+            proxyMode = pm;
+          }
+        }
+        if (raw['proxyHost'] is String) {
+          proxyHost = raw['proxyHost'].toString();
+        }
+        if (raw['proxyPort'] is num) {
+          proxyPort = (raw['proxyPort'] as num).toInt().clamp(1, 65535);
+        }
+        if (raw['schedulerEnabled'] is bool) {
+          schedulerEnabled = raw['schedulerEnabled'] as bool;
+        }
+        if (raw['scheduleStartHour'] is num) {
+          scheduleStartHour = (raw['scheduleStartHour'] as num).toInt().clamp(0, 23);
+        }
+        if (raw['scheduleStartMinute'] is num) {
+          scheduleStartMinute = (raw['scheduleStartMinute'] as num).toInt().clamp(0, 59);
+        }
+        if (raw['scheduleStopHour'] is num) {
+          scheduleStopHour = (raw['scheduleStopHour'] as num).toInt().clamp(0, 23);
+        }
+        if (raw['scheduleStopMinute'] is num) {
+          scheduleStopMinute = (raw['scheduleStopMinute'] as num).toInt().clamp(0, 59);
+        }
+        if (raw['onFinishAction'] is String) {
+          final act = raw['onFinishAction'].toString();
+          onFinishAction = OnFinishAction.values.firstWhere(
+            (e) => e.name == act,
+            orElse: () => OnFinishAction.none,
+          );
+        }
         notifyListeners();
         if (needsMigrationSave) {
           await flushStateNow();
@@ -781,6 +914,21 @@ class DownloadController extends ChangeNotifier {
       'pixeldrainFastMirror': pixeldrainFastMirror,
       'torrentPublicTrackersOptIn': torrentPublicTrackersOptIn,
       'enableAddressRefresh': enableAddressRefresh,
+      'wifiOnlyMode': wifiOnlyMode,
+      'batteryGuardEnabled': batteryGuardEnabled,
+      'clipboardAutoDetect': clipboardAutoDetect,
+      'minimizeToTray': minimizeToTray,
+      'confirmDelete': confirmDelete,
+      'useDoh': useDoh,
+      'proxyMode': proxyMode,
+      'proxyHost': proxyHost,
+      'proxyPort': proxyPort,
+      'schedulerEnabled': schedulerEnabled,
+      'scheduleStartHour': scheduleStartHour,
+      'scheduleStartMinute': scheduleStartMinute,
+      'scheduleStopHour': scheduleStopHour,
+      'scheduleStopMinute': scheduleStopMinute,
+      'onFinishAction': onFinishAction.name,
       'globalSpeedLimitKbps': globalSpeedLimitKbps,
       'defaultSaveDir': defaultSaveDir,
       'browserCaptureExts': browserCaptureExts,
@@ -1730,6 +1878,15 @@ class DownloadController extends ChangeNotifier {
         'error': 'Native candidate verifier is unavailable in this build.',
       };
     }
+    if (suspectedSingleUse && !reserveRefreshSlot(item.taskUuid)) {
+      return {
+        'ok': false,
+        'slotBlocked': true,
+        'error': queueOnlyMode
+            ? 'Queue Only is active — tap Play when ready to consume this single-use link.'
+            : 'Queue is full — pause a running download before consuming this single-use link.',
+      };
+    }
     final gap = suspectedSingleUse ? firstMissingGap(item) : null;
     final req = <String, dynamic>{
       'mode': 'probe',
@@ -1744,10 +1901,19 @@ class DownloadController extends ChangeNotifier {
       if (gap != null) 'single_use_start': gap.start,
       if (gap != null) 'single_use_end': gap.end,
     };
-    return Isolate.run(() {
-      final ffi = PakEngineFfi();
-      return ffi.probeCandidate(req);
-    });
+    try {
+      final res = await Isolate.run(() {
+        final ffi = PakEngineFfi();
+        return ffi.probeCandidate(req);
+      });
+      if (res['ok'] != true && suspectedSingleUse) {
+        releaseRefreshSlot(item.taskUuid);
+      }
+      return res;
+    } catch (e) {
+      if (suspectedSingleUse) releaseRefreshSlot(item.taskUuid);
+      rethrow;
+    }
   }
 
   /// Drops a held single-use stream cleanly if the user cancels or session expires.
@@ -1808,6 +1974,31 @@ class DownloadController extends ChangeNotifier {
       return false;
     }
 
+    // Do not consume/drop a live single-use held stream when no execution slot
+    // is available; keep existing metadata intact until a slot is free.
+    if (heldStreamId != null &&
+        heldStreamId > 0 &&
+        !reserveRefreshSlot(item.taskUuid)) {
+      dropHeldCandidateStream(heldStreamId);
+      releaseRefreshSlot(item.taskUuid);
+      item.error =
+          'Queue is full. Pause a running download before refreshing this address.';
+      notifyListeners();
+      return false;
+    }
+
+    final prevUrl = item.url;
+    final prevUa = item.userAgent;
+    final prevReferer = item.referer;
+    final prevCookies = item.cookies;
+    final prevEtag = item.etag;
+    final prevIsWeakEtag = item.isWeakEtag;
+    final prevRecoveryState = item.recoveryState;
+    final prevError = item.error;
+    final prevInterruption = item.interruptionReason;
+    final prevCheckpointRev = item.checkpointRevision;
+    final prevProtectedRef = item.protectedUrlRef;
+
     // Preserve immutable originalIdentity BEFORE updating item.url!
     item.lockedFilename ??= item.filename;
     item.originalIdentity ??= ResourceIdentitySnapshot.fromUrlAndHeaders(
@@ -1844,12 +2035,29 @@ class DownloadController extends ChangeNotifier {
 
     final persisted = await flushStateNow();
     if (!persisted) {
+      // Restore previous metadata on persistence failure.
+      item.url = prevUrl;
+      item.userAgent = prevUa;
+      item.referer = prevReferer;
+      item.cookies = prevCookies;
+      item.etag = prevEtag;
+      item.isWeakEtag = prevIsWeakEtag;
+      item.recoveryState = prevRecoveryState;
+      item.error = prevError;
+      item.interruptionReason = prevInterruption;
+      item.checkpointRevision = prevCheckpointRev;
+      item.protectedUrlRef = prevProtectedRef;
       dropHeldCandidateStream(heldStreamId);
+      notifyListeners();
       return false;
     }
 
     coord.markResumed(sessionToken);
-    if (!queueOnlyMode && activeCount < maxParallelDownloads) {
+    final canRunNow = !queueOnlyMode &&
+        (activeCount + (_reservedSlots.containsKey(item.taskUuid) ? 0 : reservedSlotsCount) <
+            maxParallelDownloads);
+    releaseRefreshSlot(item.taskUuid);
+    if (canRunNow) {
       item.status = DownloadItemStatus.running;
       _dispatchTask(
         item,
@@ -1920,12 +2128,12 @@ class DownloadController extends ChangeNotifier {
       return;
     }
 
-    // 2. Media lifecycle (YouTube / HLS / DASH)
+    // 2. Media lifecycle (YouTube -> yt-dlp on desktop; direct HLS/DASH -> dedicated HLS pipeline)
     final isYouTubePage = ytPage != null &&
         (ytPage.contains('youtube.com') || ytPage.contains('youtu.be'));
     final useManagedYtDlp = isDesktop &&
-        ((isYouTubePage && (item.ytDlpFormat != null || item.taskKind == TaskKind.media)) ||
-            isHlsOrDash);
+        isYouTubePage &&
+        (item.ytDlpFormat != null || item.taskKind == TaskKind.media);
     if (useManagedYtDlp) {
       item.taskKind = TaskKind.media;
       notifyListeners();
@@ -1959,21 +2167,7 @@ class DownloadController extends ChangeNotifier {
       return;
     }
 
-    // 3. Android SAF scoped storage lifecycle
-    if (Platform.isAndroid &&
-        (item.taskKind == TaskKind.saf || !_isDirDirectlyWritable(item.saveDir))) {
-      item.taskKind = TaskKind.saf;
-      notifyListeners();
-      _saveState();
-      _startAndroidScopedDownload(
-        item,
-        resolvedName:
-            (explicitFilename && item.filename.isNotEmpty) ? item.filename : 'download.bin',
-      );
-      return;
-    }
-
-    // 4. Native Rust HTTP/HTTPS engine with persisted checkpoint & ETag identity
+    // 3. Prepare checkpoint & identity before Android SAF or Desktop native engine
     item.generation += 1;
     item.lockedFilename ??= item.filename;
     final savedSegs = item.segments.isNotEmpty
@@ -1992,6 +2186,24 @@ class DownloadController extends ChangeNotifier {
           }
         : null;
 
+    // 3a. Android SAF scoped storage lifecycle (forwards heldStreamId & identity)
+    if (Platform.isAndroid &&
+        (item.taskKind == TaskKind.saf || !_isDirDirectlyWritable(item.saveDir))) {
+      item.taskKind = TaskKind.saf;
+      notifyListeners();
+      _saveState();
+      _startAndroidScopedDownload(
+        item,
+        resolvedName:
+            (explicitFilename && item.filename.isNotEmpty) ? item.filename : 'download.bin',
+        savedSegments: savedSegs,
+        expectedIdentity: expectedId,
+        heldStreamId: heldStreamId,
+      );
+      return;
+    }
+
+    // 4. Native Rust HTTP/HTTPS engine with persisted checkpoint & ETag identity
     final engineId = _ffi.startDownload(
       taskId: item.uiId,
       taskUuid: item.taskUuid,
@@ -2058,15 +2270,23 @@ class DownloadController extends ChangeNotifier {
   Future<void> _startAndroidScopedDownload(
     DownloadItem item, {
     required String resolvedName,
+    List<Map<String, dynamic>>? savedSegments,
+    Map<String, dynamic>? expectedIdentity,
+    int? heldStreamId,
   }) async {
     int? androidFd;
     String? outputUri;
+    final existingContentUri = (item.finalPath != null &&
+            item.finalPath!.startsWith('content://'))
+        ? item.finalPath
+        : null;
     try {
       const ch = MethodChannel('com.pakdm/share');
       final res = await ch.invokeMethod('openTargetFd', {
         'filename': resolvedName,
         'mimeType': 'application/octet-stream',
         'subDir': AppProfile.defaultDownloadFolderName,
+        if (existingContentUri != null) 'existingUri': existingContentUri,
       });
       if (res is Map && res['fd'] is int) {
         androidFd = res['fd'] as int;
@@ -2075,6 +2295,7 @@ class DownloadController extends ChangeNotifier {
     } catch (_) {}
 
     if (androidFd == null) {
+      dropHeldCandidateStream(heldStreamId);
       item.status = DownloadItemStatus.failed;
       item.error = 'Storage permission denied for Downloads/PakDM.';
       notifyListeners();
@@ -2082,7 +2303,18 @@ class DownloadController extends ChangeNotifier {
       return;
     }
 
-    item.generation += 1;
+    // Recheck active state after async openTargetFd (A3): if paused/removed in
+    // the meantime, do NOT start a native download over a cancelled task.
+    if (item.status != DownloadItemStatus.running ||
+        item.isPausing ||
+        _removedTaskUuids.contains(item.taskUuid)) {
+      dropHeldCandidateStream(heldStreamId);
+      if (outputUri != null && existingContentUri == null) {
+        await _finishOutput(outputUri, false);
+      }
+      return;
+    }
+
     item.lockedFilename ??= resolvedName;
     final engineId = _ffi.startDownload(
       taskId: item.uiId,
@@ -2099,13 +2331,19 @@ class DownloadController extends ChangeNotifier {
       referer: item.referer,
       cookies: item.cookies,
       expectedSha256: item.expectedSha256,
+      savedSegments: savedSegments,
+      expectedIdentity: expectedIdentity,
+      heldStreamId: heldStreamId,
       outputFd: androidFd,
     );
-    if(outputUri!=null) {
-      if(engineId == 0) {
-        await _finishOutput(outputUri,false);
+    if (outputUri != null) {
+      if (engineId == 0) {
+        if (existingContentUri == null) {
+          await _finishOutput(outputUri, false);
+        }
       } else {
-        _pendingUris[engineId]=outputUri;
+        item.finalPath = outputUri;
+        _pendingUris[engineId] = outputUri;
       }
     }
     if (engineId == 0) {
@@ -2437,104 +2675,131 @@ class DownloadController extends ChangeNotifier {
     bool stripId3 = false,
     bool reportProgress = true,
   }) async {
-    final baseUri = Uri.parse(playlistUrl);
     final hlsClient = http.Client();
+    _registerDartClient(item.taskUuid, hlsClient);
     IOSink? sink;
     try {
-      final plResp = await SafeRedirectHttpClient.getBytes(
+      var targetUri = Uri.parse(playlistUrl);
+      var parsed = await HlsDownloadPipeline.fetchAndParse(
         hlsClient,
-        baseUri,
+        targetUri,
         headers: baseHeaders,
-        timeout: const Duration(seconds: 15),
       );
-      if (plResp.statusCode != 200) {
-        throw HttpException('HLS playlist HTTP ${plResp.statusCode}');
+      if (parsed.drmState == StreamDrmState.drmProtected ||
+          parsed.drmState == StreamDrmState.unsupportedEncryption) {
+        throw Exception(
+          '${parsed.drmState.code}: ${parsed.drmDetail ?? "Encrypted stream cannot be downloaded."}',
+        );
       }
-
-      final segUrls = <Uri>[];
-      for (final raw in utf8.decode(plResp.bodyBytes, allowMalformed: true)
-          .split(RegExp(r'\r?\n'))) {
-        final line = raw.trim();
-        if (line.isEmpty || line.startsWith('#')) continue;
-        segUrls.add(baseUri.resolve(line));
+      if (parsed.isMaster && parsed.variants.isNotEmpty) {
+        var chosen = parsed.variants.first;
+        final label = item.mediaQualityLabel?.trim().toLowerCase();
+        if (label != null && label.isNotEmpty) {
+          for (final v in parsed.variants) {
+            if (v.displayLabel.toLowerCase().contains(label) ||
+                (v.resolution != null && label.contains(v.resolution!.toLowerCase()))) {
+              chosen = v;
+              break;
+            }
+          }
+        }
+        targetUri = chosen.uri;
+        parsed = await HlsDownloadPipeline.fetchAndParse(
+          hlsClient,
+          targetUri,
+          headers: baseHeaders,
+        );
+        if (parsed.drmState == StreamDrmState.drmProtected ||
+            parsed.drmState == StreamDrmState.unsupportedEncryption) {
+          throw Exception(
+            '${parsed.drmState.code}: ${parsed.drmDetail ?? "Encrypted stream cannot be downloaded."}',
+          );
+        }
       }
-      if (segUrls.isEmpty) {
+      if (parsed.segments.isEmpty) {
         throw Exception('HLS playlist contained no media segments.');
       }
 
-      sink = outFile.openWrite();
-      var written = 0;
+      final workDir = Directory(
+        '${item.saveDir}${Platform.pathSeparator}.pakdm_hls_${item.taskUuid}',
+      );
+      final cpFile = File('${workDir.path}${Platform.pathSeparator}hls_cp.json');
       var lastBytes = item.downloadedBytes;
       var lastTick = DateTime.now();
-      final baseOrigin = SafeRedirectHttpClient.normalizedOrigin(baseUri);
-      const batchSize = 4;
       if (reportProgress) {
-        item.activeConnections = segUrls.length >= batchSize ? batchSize : 1;
+        item.activeConnections = 1;
       }
-      for (var i = 0; i < segUrls.length; i += batchSize) {
-        if (_dartCancelFlags[item.uiId] == true) break;
-        final end = (i + batchSize).clamp(0, segUrls.length);
-        final slice = segUrls.sublist(i, end);
-        final results = await Future.wait(slice.map((segUri) async {
-          final segHeaders =
-              SafeRedirectHttpClient.normalizedOrigin(segUri) == baseOrigin
-                  ? baseHeaders
-                  : <String, String>{
-                      if ((baseHeaders['User-Agent'] ?? '').isNotEmpty)
-                        'User-Agent': baseHeaders['User-Agent']!,
-                    };
-          final r = await SafeRedirectHttpClient.getBytes(
-            hlsClient,
-            segUri,
-            headers: segHeaders,
-            timeout: const Duration(seconds: 25),
-            maxBytes: 64 * 1024 * 1024,
-          );
-          if (r.statusCode < 200 || r.statusCode >= 300) {
-            throw HttpException('HLS segment HTTP ${r.statusCode}');
-          }
-          return stripId3 ? stripId3v2Prefix(r.bodyBytes) : r.bodyBytes;
-        }));
-        for (final bytes in results) {
-          sink.add(bytes);
-          written += bytes.length;
-          if (reportProgress) {
-            item.downloadedBytes += bytes.length;
-          }
-        }
-        if (reportProgress) {
-          final doneSegs = end;
-          final estTotal =
-              ((item.downloadedBytes * segUrls.length) / doneSegs).round();
+
+      final res = await HlsDownloadPipeline.downloadSegments(
+        client: hlsClient,
+        segments: parsed.segments,
+        workDir: workDir,
+        checkpointFile: cpFile,
+        playlistUrl: targetUri.toString(),
+        headers: baseHeaders,
+        isCancelled: () =>
+            _dartCancelFlags[item.uiId] == true ||
+            _removedTaskUuids.contains(item.taskUuid),
+        onProgress: (doneSegs, totalSegs, bytes) {
+          if (!reportProgress) return;
+          item.downloadedBytes = bytes;
+          final estTotal = ((bytes * totalSegs) / doneSegs).round();
           if (item.totalBytes == null || estTotal > item.totalBytes!) {
             item.totalBytes = estTotal;
           }
           final now = DateTime.now();
           final ms = now.difference(lastTick).inMilliseconds;
-          if (ms >= 250 || doneSegs == segUrls.length) {
+          if (ms >= 250 || doneSegs == totalSegs) {
             if (ms > 0) {
-              item.speedBps =
-                  (((item.downloadedBytes - lastBytes) * 1000) / ms).round();
+              item.speedBps = (((bytes - lastBytes) * 1000) / ms).round();
             }
-            lastBytes = item.downloadedBytes;
+            lastBytes = bytes;
             lastTick = now;
-            final perBar = (segUrls.length / batchSize).ceil().clamp(1, 999999);
-            item.segments = List.generate(batchSize, (b) {
-              final s = b * perBar;
-              final e = ((b + 1) * perBar).clamp(s, segUrls.length);
-              final p = doneSegs.clamp(s, e);
-              return SegmentInfo(id: b, start: s, pos: p, end: e);
-            });
             notifyListeners();
           }
+        },
+      );
+
+      if (res.expired) {
+        item.recoveryState = 'needs_refresh';
+        throw Exception(res.error ?? 'HLS address expired (HTTP 403/410).');
+      }
+      if (!res.completed) {
+        if (_dartCancelFlags[item.uiId] == true) {
+          return res.bytesWritten;
+        }
+        throw Exception(res.error ?? 'HLS download did not complete.');
+      }
+
+      sink = outFile.openWrite();
+      var written = 0;
+      final initFile = File('${workDir.path}${Platform.pathSeparator}init.mp4');
+      if (await initFile.exists()) {
+        final ib = await initFile.readAsBytes();
+        sink.add(ib);
+        written += ib.length;
+      }
+      for (var i = 0; i < parsed.segments.length; i++) {
+        final segFile = File(
+          '${workDir.path}${Platform.pathSeparator}seg_${i.toString().padLeft(6, '0')}.ts',
+        );
+        if (await segFile.exists()) {
+          var sb = await segFile.readAsBytes();
+          if (stripId3) sb = stripId3v2Prefix(sb);
+          sink.add(sb);
+          written += sb.length;
         }
       }
       await sink.flush();
       await sink.close();
       sink = null;
+      try {
+        if (await workDir.exists()) await workDir.delete(recursive: true);
+      } catch (_) {}
       return written;
     } finally {
       await sink?.close();
+      _unregisterDartClient(item.taskUuid, hlsClient);
       hlsClient.close();
     }
   }
@@ -2618,7 +2883,9 @@ class DownloadController extends ChangeNotifier {
 
   Future<void> _startDartDownloadUrl(DownloadItem item, String directUrl) async {
     _dartCancelFlags[item.uiId] = false;
+    final startGen = item.generation;
     final client = http.Client();
+    _registerDartClient(item.taskUuid, client);
     IOSink? sink;
     RandomAccessFile? raf;
     final tempCleanup = <File>[];
@@ -2635,7 +2902,16 @@ class DownloadController extends ChangeNotifier {
 
       final dir = Directory(item.saveDir);
       await dir.create(recursive: true);
-      final tmpDir = await getTemporaryDirectory();
+      Directory tmpDir;
+      if (Platform.environment.containsKey('FLUTTER_TEST')) {
+        tmpDir = dir;
+      } else {
+        try {
+          tmpDir = await getTemporaryDirectory();
+        } catch (_) {
+          tmpDir = Directory.systemTemp;
+        }
+      }
 
       // --- Path 1: Pure-Dart 4-connection HLS (.m3u8) downloader (Android YouTube 403-proof!) ---
       final isHlsUrl = directUrl.toLowerCase().contains('.m3u8') ||
@@ -2675,6 +2951,17 @@ class DownloadController extends ChangeNotifier {
               item.audioUrl = fallback.audioUrl;
               if (directUrl.toLowerCase().contains('.m3u8') ||
                   directUrl.toLowerCase().contains('hls_playlist')) {
+                final hlsParsed = await HlsDownloadPipeline.fetchAndParse(
+                  client,
+                  Uri.parse(directUrl),
+                  headers: baseHeaders,
+                );
+                if (hlsParsed.drmState == StreamDrmState.drmProtected ||
+                    hlsParsed.drmState == StreamDrmState.unsupportedEncryption) {
+                  throw Exception(
+                    '${hlsParsed.drmState.code}: ${hlsParsed.drmDetail ?? "Encrypted stream cannot be downloaded."}',
+                  );
+                }
                 await _downloadHlsStreamToFile(
                   item,
                   directUrl,
@@ -2983,6 +3270,11 @@ class DownloadController extends ChangeNotifier {
           await _moveFileToDestination(readyFile, dir, item.filename);
       final finalLen = await File(finalOutPath).length();
       item.filename = finalOutPath.split(Platform.pathSeparator).last;
+      if (_removedTaskUuids.contains(item.taskUuid) ||
+          _dartCancelFlags[item.uiId] == true ||
+          item.generation != startGen) {
+        return;
+      }
       item.finalPath = finalOutPath;
       item.totalBytes = finalLen;
       item.downloadedBytes = finalLen;
@@ -2994,6 +3286,11 @@ class DownloadController extends ChangeNotifier {
       notifyListeners();
       _saveState();
     } catch (e) {
+      if (_removedTaskUuids.contains(item.taskUuid) ||
+          _dartCancelFlags[item.uiId] == true ||
+          item.generation != startGen) {
+        return;
+      }
       item.status = DownloadItemStatus.failed;
       item.speedBps = 0;
       item.activeConnections = 0;
@@ -3010,6 +3307,7 @@ class DownloadController extends ChangeNotifier {
     } finally {
       await sink?.close();
       await raf?.close();
+      _unregisterDartClient(item.taskUuid, client);
       client.close();
       for (final f in tempCleanup) {
         try {
@@ -3058,8 +3356,10 @@ class DownloadController extends ChangeNotifier {
     _saveState();
   }
 
-  void pauseOrCancel(DownloadItem item) {
+  void pauseOrCancel(DownloadItem item, {String policyReason = 'user_paused'}) {
     _dartCancelFlags[item.uiId] = true;
+    _closeDartClientsFor(item.taskUuid);
+    releaseRefreshSlot(item.taskUuid);
     if (item.taskKind == TaskKind.bundle) {
       _bundleRunGen[item.uiId] = (_bundleRunGen[item.uiId] ?? 0) + 1;
       _bundleTokens.remove(item.uiId)?.pause();
@@ -3067,19 +3367,118 @@ class DownloadController extends ChangeNotifier {
       _bundleTokens.remove(item.uiId)?.pause();
     }
     _ytDlpProcs.remove(item.uiId)?.kill();
-    if (item.engineId != null) {
-      _ffi.cancelDownload(item.engineId!);
-    }
-    item.status = DownloadItemStatus.paused;
     item.speedBps = 0;
     item.activeConnections = 0;
+    item.recoveryState = policyReason;
+    if (item.engineId != null &&
+        _ffi.isAvailable &&
+        item.status == DownloadItemStatus.running) {
+      item.isPausing = true;
+      _ffi.cancelDownload(item.engineId!);
+      notifyListeners();
+      return;
+    }
+    item.isPausing = false;
+    item.status = DownloadItemStatus.paused;
     notifyListeners();
     _saveState();
   }
 
+  /// Runtime enforcement for Wi-Fi Only & Battery Guard without ever
+  /// auto-resuming manually `user_paused` tasks.
+  void applyEnvironmentPolicies({
+    required bool isWifiConnected,
+    required int batteryPercent,
+    required bool isCharging,
+  }) {
+    final wifiBlocks = wifiOnlyMode && !isWifiConnected;
+    final batteryBlocks = batteryGuardEnabled && !isCharging && batteryPercent < 15;
+    final batteryAllowsResume = !batteryGuardEnabled || isCharging || batteryPercent >= 20;
+    final wifiAllowsResume = !wifiOnlyMode || isWifiConnected;
+
+    for (final item in List<DownloadItem>.from(_items)) {
+      if (item.status == DownloadItemStatus.running) {
+        if (wifiBlocks) {
+          pauseOrCancel(item, policyReason: 'wifi_policy_paused');
+        } else if (batteryBlocks) {
+          pauseOrCancel(item, policyReason: 'battery_policy_paused');
+        }
+      } else if (item.status == DownloadItemStatus.paused) {
+        if (item.recoveryState == 'wifi_policy_paused' &&
+            wifiAllowsResume &&
+            !batteryBlocks) {
+          item.recoveryState = null;
+          resumeOrRetry(item);
+        } else if (item.recoveryState == 'battery_policy_paused' &&
+            batteryAllowsResume &&
+            wifiAllowsResume) {
+          item.recoveryState = null;
+          resumeOrRetry(item);
+        }
+      }
+    }
+  }
+
+  /// Safety gate before executing `OnFinishAction` (`exitApp` / `shutdownPc`).
+  bool canExecuteFinishAction({bool installerIdle = true}) {
+    if (!installerIdle) return false;
+    if (activeCount > 0) return false;
+    if (_muxingIds.isNotEmpty) return false;
+    if (_items.any((i) => i.recoveryState == 'merging')) return false;
+    if (_pendingUris.isNotEmpty) return false;
+    if (_reservedSlots.isNotEmpty) return false;
+    if (_items.any((i) => i.status == DownloadItemStatus.queued)) return false;
+    if (_stateCoalesceTimer != null) return false;
+    return true;
+  }
+
+  Future<String?> executeFinishActionIfReady({
+    bool installerIdle = true,
+    bool userConfirmedBatch = true,
+  }) async {
+    if (!userConfirmedBatch || onFinishAction == OnFinishAction.none) {
+      return null;
+    }
+    if (!canExecuteFinishAction(installerIdle: installerIdle)) {
+      return null;
+    }
+    final flushed = await flushStateNow();
+    if (!flushed) return null;
+    if (onFinishAction == OnFinishAction.exitApp) {
+      if (AppProfile.isIsolatedTestProfile ||
+          Platform.environment.containsKey('FLUTTER_TEST')) {
+        lastMockFinishAction = 'mock_exit_app';
+        return lastMockFinishAction;
+      }
+      exit(0);
+    }
+    if (onFinishAction == OnFinishAction.shutdownPc) {
+      if (AppProfile.isIsolatedTestProfile ||
+          Platform.environment.containsKey('FLUTTER_TEST')) {
+        lastMockFinishAction = 'mock_shutdown_pc';
+        return lastMockFinishAction;
+      }
+      if (Platform.isWindows) {
+        await Process.run('shutdown', ['/s', '/t', '30']);
+        return 'shutdown_scheduled';
+      }
+    }
+    return null;
+  }
+
   void resumeOrRetry(DownloadItem item) {
+    if (item.isPausing) {
+      return;
+    }
     item.error = null;
     item.interruptionReason = null;
+    if (item.status != DownloadItemStatus.running &&
+        activeCount >= maxParallelDownloads) {
+      item.status = DownloadItemStatus.queued;
+      notifyListeners();
+      _saveState();
+      return;
+    }
     item.status = DownloadItemStatus.running;
     _dispatchTask(item, explicitFilename: item.filename.isNotEmpty);
   }
@@ -3243,12 +3642,20 @@ class DownloadController extends ChangeNotifier {
   }
 
   /// Removes [item] from the Downloads list. When [deleteFileFromDisk] is true,
-  /// explicitly deletes the final file and any task-owned `.part` file from disk
-  /// (never called implicitly on Pause or Cancel Recovery).
+  /// explicitly deletes the final file, any task-owned `.part` file, or owned
+  /// offline bundle assets from disk (never called implicitly on Pause, Cancel,
+  /// or list-only removal).
   void removeItem(DownloadItem item, {bool deleteFileFromDisk = false}) {
+    _dartCancelFlags[item.uiId] = true;
+    _removedTaskUuids.add(item.taskUuid);
+    _closeDartClientsFor(item.taskUuid);
+    releaseRefreshSlot(item.taskUuid);
+    item.generation += 1;
     _bundleRunGen[item.uiId] = (_bundleRunGen[item.uiId] ?? 0) + 1;
     _bundleTokens.remove(item.uiId)?.cancel();
-    if (item.taskKind == TaskKind.bundle && item.bundleDir != null) {
+    if (deleteFileFromDisk &&
+        item.taskKind == TaskKind.bundle &&
+        item.bundleDir != null) {
       final prev = _bundleRunFutures[item.uiId];
       if (prev != null) {
         unawaited(prev.whenComplete(
@@ -3284,6 +3691,7 @@ class DownloadController extends ChangeNotifier {
       }
     }
     _speedHistory.remove(item.taskUuid);
+    _removedTaskUuids.add(item.taskUuid);
     _rowNotifiers.remove(item.taskUuid)?.dispose();
     _byUiId.remove(item.uiId);
     _byTaskUuid.remove(item.taskUuid);
@@ -3303,22 +3711,30 @@ class DownloadController extends ChangeNotifier {
   }
 
   void _promoteQueue() {
-    if (activeCount >= maxParallelDownloads) return;
+    var availableSlots = maxParallelDownloads - activeCount;
+    if (availableSlots <= 0) return;
     for (final item in _items.reversed) {
-      if (activeCount >= maxParallelDownloads) break;
+      if (availableSlots <= 0) break;
       if (item.status == DownloadItemStatus.queued) {
         resumeOrRetry(item);
+        if (item.status == DownloadItemStatus.running) {
+          availableSlots--;
+        }
       }
     }
   }
 
   void startAll() {
+    var availableSlots = maxParallelDownloads - activeCount;
     for (final item in _items.reversed) {
       if (item.status == DownloadItemStatus.paused ||
           item.status == DownloadItemStatus.queued ||
           item.status == DownloadItemStatus.failed) {
-        if (activeCount < maxParallelDownloads) {
+        if (availableSlots > 0) {
           resumeOrRetry(item);
+          if (item.status == DownloadItemStatus.running) {
+            availableSlots--;
+          }
         } else if (item.status != DownloadItemStatus.queued) {
           item.status = DownloadItemStatus.queued;
         }
@@ -3345,6 +3761,10 @@ class DownloadController extends ChangeNotifier {
           unawaited(SecretVaultService.shared.deleteSecret(it.protectedUrlRef));
           it.protectedUrlRef = null;
         }
+        _ffi.deleteTask(it.uiId);
+        _removedTaskUuids.add(it.taskUuid);
+        _speedHistory.remove(it.taskUuid);
+        _rowNotifiers.remove(it.taskUuid)?.dispose();
         _byTaskUuid.remove(it.taskUuid);
       }
     }
@@ -3354,7 +3774,13 @@ class DownloadController extends ChangeNotifier {
     _saveState();
   }
 
-  String exportUrlsText() => _items.map((i) => i.url).join('\n');
+  String exportUrlsText({bool includeSensitive = false}) => _items
+      .where((i) =>
+          includeSensitive ||
+          (i.protectedUrlRef == null &&
+              !UrlSanitizer.isLikelySignedOrSensitive(i.url)))
+      .map((i) => i.url)
+      .join('\n');
 
   int importUrlsText(String raw) {
     var count = 0;
@@ -3562,6 +3988,7 @@ class DownloadController extends ChangeNotifier {
           changed = true;
           break;
         case 'completed':
+          item.isPausing = false;
           item.status = DownloadItemStatus.completed;
           item.speedBps = 0;
           item.activeConnections = 0;
@@ -3591,14 +4018,18 @@ class DownloadController extends ChangeNotifier {
             item.url = UrlSanitizer.redactForDisplay(item.url);
           }
           AddressRefreshCoordinator.shared.onTaskDeletedOrCompleted(item.taskUuid);
-          _notifyAndroidGallery(item.finalPath);
           if (item.audioUrl != null && item.audioUrl!.isNotEmpty) {
+            item.status = DownloadItemStatus.running;
+            item.recoveryState = 'merging';
             _muxAudioIfNeeded(item);
+          } else {
+            _notifyAndroidGallery(item.finalPath);
           }
           changed = true;
           shouldSave = true;
           break;
         case 'failed':
+          item.isPausing = false;
           item.status = DownloadItemStatus.failed;
           item.speedBps = 0;
           item.activeConnections = 0;
@@ -3658,6 +4089,7 @@ class DownloadController extends ChangeNotifier {
           shouldSave = true;
           break;
         case 'cancelled':
+          item.isPausing = false;
           if (item.status == DownloadItemStatus.running) {
             item.status = DownloadItemStatus.paused;
           }
@@ -3706,9 +4138,11 @@ class DownloadController extends ChangeNotifier {
         _muxingIds.contains(item.uiId)) {
       return;
     }
-    if (!Platform.isWindows &&
-        Platform.isWindows &&
-        !Platform.isAndroid) {
+    if (!Platform.isWindows && !Platform.isAndroid) {
+      item.status = DownloadItemStatus.completed;
+      item.recoveryState = null;
+      notifyListeners();
+      _saveState();
       return;
     }
 
@@ -3766,18 +4200,30 @@ class DownloadController extends ChangeNotifier {
         muxOk = proc.exitCode == 0;
       }
 
-      if (muxOk && await muxedFile.exists()) {
+      if (muxOk && await muxedFile.exists() && await muxedFile.length() > 0) {
         await QueueStore.replace(muxedFile, videoPath);
         final len = await File(videoPath).length();
         item.totalBytes = len;
         item.downloadedBytes = len;
         item.audioUrl = null;
+        item.recoveryState = null;
+        item.status = DownloadItemStatus.completed;
+        _notifyAndroidGallery(videoPath);
+        notifyListeners();
+        _saveState();
+      } else {
+        item.recoveryState = null;
+        item.status = DownloadItemStatus.completed;
         _notifyAndroidGallery(videoPath);
         notifyListeners();
         _saveState();
       }
     } catch (_) {
-      // Keep downloaded file if muxing fails
+      item.recoveryState = null;
+      item.status = DownloadItemStatus.completed;
+      _notifyAndroidGallery(videoPath);
+      notifyListeners();
+      _saveState();
     } finally {
       if (await audioFile.exists()) {
         try {

@@ -20,6 +20,7 @@ import 'package:pak_download_manager/services/native_host_service.dart';
 import 'package:pak_download_manager/services/update_service.dart';
 import 'package:pak_download_manager/services/url_router.dart';
 import 'package:pak_download_manager/services/url_sanitizer.dart';
+import 'package:pak_download_manager/services/win_lifecycle_tracer.dart';
 import 'package:pak_download_manager/theme/pakdm_theme.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/add_download_dialog.dart';
@@ -42,6 +43,9 @@ import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+    await AppProfile.assertIsolationBoundaries();
+  }
   if (Platform.isWindows) {
     final popupIdx = args.indexOf('--popup');
     if (popupIdx >= 0 && popupIdx + 1 < args.length) {
@@ -146,7 +150,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _shareOverlayMode = false;
   int? _highlightedUiId;
   Timer? _highlightTimer;
-  String _appVersion = '1.6.3';
+  String _appVersion = '...${AppProfile.debugLabel}';
   String? _browserUrl;
   final TextEditingController _homeQuickUrlCtrl = TextEditingController();
   final FocusNode _desktopSearchFocus = FocusNode();
@@ -155,9 +159,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _initControllerAndWelcome();
     if (Platform.isWindows) {
       _windowChannel.setMethodCallHandler((call) async {
+        WinLifecycleTracer.shared.record('windowChannel', call.method);
         if (call.method == 'trayPauseAll') {
           _controller.stopAll();
         } else if (call.method == 'trayResumeAll') {
@@ -167,7 +171,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     PackageInfo.fromPlatform().then((info) {
       if (mounted) {
-        setState(() => _appVersion = info.version);
+        final bn = info.buildNumber.trim();
+        final ver = bn.isNotEmpty ? '${info.version}+$bn' : info.version;
+        setState(() => _appVersion = '$ver${AppProfile.debugLabel}');
       }
     }).catchError((_) {});
     _ipc = LocalIpcServer(
@@ -194,8 +200,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       getTasks: () => _controller.items
           .map((it) => {
                 'uiId': it.uiId,
+                'taskUuid': it.taskUuid,
                 'filename': it.filename,
-                'url': it.url,
+                'url': it.safeDisplayUrl,
                 'status': it.status.name,
                 'downloadedBytes': it.downloadedBytes,
                 'totalBytes': it.totalBytes,
@@ -207,15 +214,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 'bundleAssetsDone': it.bundleAssetsDone,
                 'bundleAssetsTotal': it.bundleAssetsTotal,
                 'bundleAssetsFailed': it.bundleAssetsFailed,
-                'error': it.error,
+                'error': it.error == null
+                    ? null
+                    : UrlSanitizer.redactUrlsInText(it.error!),
               })
           .toList(),
       onWindowAction: _handleRemoteWindowAction,
     );
+    unawaited(_bootIsolatedAndInit());
+  }
+
+  Future<void> _bootIsolatedAndInit() async {
     if (!Platform.environment.containsKey('FLUTTER_TEST')) {
-      unawaited(AppProfile.assertIsolationBoundaries());
+      await AppProfile.assertIsolationBoundaries();
     }
-    _ipc.start();
+    await _initControllerAndWelcome();
+    await _ipc.start();
     if (Platform.isWindows && !Platform.environment.containsKey('FLUTTER_TEST')) {
       unawaited(NativeHostService.syncManifestsAndRegistry());
     }
@@ -1379,6 +1393,40 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _promptConfirmDeleteFile(DownloadItem item) async {
+    final targetPath = item.taskKind == TaskKind.bundle
+        ? (item.bundleDir ?? item.finalPath ?? item.saveDir)
+        : (item.finalPath ??
+            '${item.saveDir}${Platform.pathSeparator}${item.lockedFilename ?? item.filename}');
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete File From Disk?'),
+        content: Text(
+          'This will permanently remove "${item.filename}" '
+          '(${DownloadItem.formatBytes(item.downloadedBytes)}) from:\n$targetPath',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Delete from disk'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      _controller.removeItem(item, deleteFileFromDisk: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -2184,9 +2232,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 },
                                 onDelete: () =>
                                     unawaited(_promptRemoveItem(items[idx])),
-                                onDeleteWithFile: () => _controller.removeItem(
-                                  items[idx],
-                                  deleteFileFromDisk: true,
+                                onDeleteWithFile: () => unawaited(
+                                  _promptConfirmDeleteFile(items[idx]),
                                 ),
                               ),
                             ),

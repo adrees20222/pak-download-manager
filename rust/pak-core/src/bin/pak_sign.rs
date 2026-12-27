@@ -36,6 +36,28 @@ fn sha256_file(path: &Path) -> (u64, String) {
     (total, hex::encode(hasher.finalize()))
 }
 
+fn verify_asset_structure(path: &Path, name: &str) {
+    let mut f = fs::File::open(path).expect("Failed to open asset for structural check");
+    let mut head = [0u8; 4];
+    let n = f.read(&mut head).expect("Failed to read asset header");
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        assert!(n >= 2 && &head[..2] == b"MZ", "Invalid PE/EXE header in {name}");
+    } else if lower.ends_with(".apk") {
+        assert!(n >= 4 && &head[..4] == b"PK\x03\x04", "Invalid ZIP/APK header in {name}");
+        let f2 = fs::File::open(path).expect("Failed to reopen APK");
+        let mut z = zip::ZipArchive::new(f2).expect("Corrupt APK archive");
+        assert!(
+            z.by_name("AndroidManifest.xml").is_ok(),
+            "APK missing AndroidManifest.xml: {name}"
+        );
+    } else if lower.ends_with(".zip") {
+        assert!(n >= 4 && &head[..4] == b"PK\x03\x04", "Invalid ZIP header in {name}");
+        let f2 = fs::File::open(path).expect("Failed to reopen ZIP");
+        let _ = zip::ZipArchive::new(f2).expect("Corrupt ZIP archive");
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -87,17 +109,31 @@ fn main() {
                 {
                     continue;
                 }
+                verify_asset_structure(&path, &name);
                 let (size, sha256) = sha256_file(&path);
                 let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
                 sums_lines.push(format!("{sha256}  {name}"));
-                assets_map.insert(
-                    name,
-                    serde_json::json!({
-                        "size": size,
-                        "sha256": sha256,
-                        "url": url,
-                    }),
-                );
+                let version_code: Option<u64> = if name.ends_with(".apk") {
+                    if name.contains("x86_64") {
+                        Some(4000)
+                    } else if name.contains("arm64") {
+                        Some(2000)
+                    } else if name.contains("armeabi-v7a") {
+                        Some(1000)
+                    } else {
+                        Some(1)
+                    }
+                } else {
+                    None
+                };
+                let mut entry_obj = serde_json::Map::new();
+                entry_obj.insert("size".into(), serde_json::json!(size));
+                entry_obj.insert("sha256".into(), serde_json::json!(sha256));
+                entry_obj.insert("url".into(), serde_json::json!(url));
+                if let Some(vc) = version_code {
+                    entry_obj.insert("version_code".into(), serde_json::json!(vc));
+                }
+                assets_map.insert(name, serde_json::Value::Object(entry_obj));
             }
 
             let manifest = serde_json::json!({

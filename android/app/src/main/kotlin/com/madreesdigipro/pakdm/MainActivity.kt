@@ -156,6 +156,28 @@ class MainActivity : FlutterActivity() {
                     DownloadKeepAliveService.showResultNotification(this, id, title, body, isError)
                     result.success(true)
                 }
+                "getDeviceNetworkAndBattery" -> {
+                    val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+                    var isWifi = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val net = cm.activeNetwork
+                        val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+                        isWifi = caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+                    } else {
+                        @Suppress("DEPRECATION")
+                        isWifi = cm.activeNetworkInfo?.type == android.net.ConnectivityManager.TYPE_WIFI
+                    }
+                    val bm = getSystemService(android.content.Context.BATTERY_SERVICE) as android.os.BatteryManager
+                    val batteryPercent = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                    val isCharging = bm.isCharging
+                    result.success(
+                        mapOf(
+                            "isWifi" to isWifi,
+                            "batteryPercent" to batteryPercent,
+                            "isCharging" to isCharging
+                        )
+                    )
+                }
                 "muxAudioVideo" -> {
                     val args = call.arguments as? Map<*, *>
                     val videoPath = args?.get("videoPath") as? String
@@ -186,6 +208,7 @@ class MainActivity : FlutterActivity() {
                 "finishTargetFd" -> {
                     val key = call.argument<String>("uri")
                     val uri = pendingOutputs[key]
+                        ?: key?.takeIf { it.startsWith("content://") }?.let { runCatching { Uri.parse(it) }.getOrNull() }
                     if (uri == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                         result.success(false)
                     } else {
@@ -196,7 +219,7 @@ class MainActivity : FlutterActivity() {
                                 contentResolver.update(uri, values, null, null) == 1
                             } else contentResolver.delete(uri, null, null) == 1
                         }.getOrDefault(false)
-                        if (done) pendingOutputs.remove(key)
+                        if (done && key != null) pendingOutputs.remove(key)
                         result.success(done)
                     }
                 }
@@ -204,9 +227,26 @@ class MainActivity : FlutterActivity() {
                     val args = call.arguments as? Map<*, *>
                     val displayName = args?.get("filename") as? String ?: "download.bin"
                     val mimeType = args?.get("mimeType") as? String ?: "application/octet-stream"
-                    val subDir = if (packageName.endsWith(".debug")) "PakDM_Debug" else "PakDM"
+                    val existingUriStr = args?.get("existingUri") as? String
+                    val subDir = when {
+                        packageName.endsWith(".debug") -> "PakDM_Debug"
+                        packageName.endsWith(".profile") -> "PakDM_Profile"
+                        else -> "PakDM"
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         try {
+                            if (!existingUriStr.isNullOrBlank() && existingUriStr.startsWith("content://")) {
+                                val existingUri = runCatching { Uri.parse(existingUriStr) }.getOrNull()
+                                val existingPfd = existingUri?.let {
+                                    runCatching { contentResolver.openFileDescriptor(it, "rw") }.getOrNull()
+                                }
+                                if (existingUri != null && existingPfd != null) {
+                                    pendingOutputs[existingUri.toString()] = existingUri
+                                    val rawFd = existingPfd.detachFd()
+                                    result.success(mapOf("fd" to rawFd, "uri" to existingUri.toString()))
+                                    return@setMethodCallHandler
+                                }
+                            }
                             val values = ContentValues().apply {
                                 put(MediaStore.Downloads.IS_PENDING, 1)
                                 put(MediaStore.Downloads.DISPLAY_NAME, displayName)

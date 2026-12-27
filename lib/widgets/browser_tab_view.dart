@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
@@ -12,7 +13,9 @@ import 'package:pak_download_manager/services/bookmarks_service.dart';
 import 'package:pak_download_manager/services/browser_sniffer_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/element_rules_service.dart';
+import 'package:pak_download_manager/services/hls_pipeline_service.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/services/media_stream_ranker.dart';
 import 'package:pak_download_manager/services/offline_bundle_runner.dart';
 import 'package:pak_download_manager/services/pixeldrain_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
@@ -686,10 +689,37 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     }
   }
 
-  void _addDetected(_BrowserTabState tab, SniffedMedia media) {
+  void _addDetected(
+    _BrowserTabState tab,
+    SniffedMedia media, {
+    bool isIframe = false,
+    bool isMuted = false,
+    bool isHidden = false,
+    bool isAutoplay = false,
+    bool isPlayerVisible = true,
+    bool hasAnchorOverlay = false,
+    double? durationSeconds,
+  }) {
     // Suppress background preloaded Instagram/TikTok streams so FAB only targets
     // the single visible active reel/video via ActiveMediaSnapshot.
     if (_isTikTokOrInstagram(tab.url)) return;
+    final rankRes = MediaStreamRanker.scoreCandidate(
+      DetectedMediaCandidate(
+        url: media.url,
+        pageUrl: tab.url,
+        referer: media.referer,
+        title: media.title,
+        mediaKind: media.kind,
+        isIframe: isIframe,
+        isMuted: isMuted,
+        isHidden: isHidden,
+        isAutoplay: isAutoplay,
+        isPlayerVisible: isPlayerVisible,
+        hasAnchorOverlay: hasAnchorOverlay,
+        durationSeconds: durationSeconds,
+      ),
+    );
+    if (rankRes.isLikelyAd) return;
     if (tab.detected.any((m) => m.url == media.url)) return;
     if (!mounted) return;
     setState(() {
@@ -790,6 +820,58 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
       }
       return;
     }
+    var targetUrl = media.url;
+    String? chosenLabel;
+    if (media.kind == 'hls') {
+      final client = http.Client();
+      try {
+        final parsed = await HlsDownloadPipeline.fetchAndParse(
+          client,
+          Uri.parse(media.url),
+          headers: {
+            if (media.referer != null && media.referer!.isNotEmpty)
+              'Referer': media.referer!,
+            if (cookies != null && cookies.isNotEmpty) 'Cookie': cookies,
+          },
+        );
+        if (parsed.drmState == StreamDrmState.drmProtected ||
+            parsed.drmState == StreamDrmState.unsupportedEncryption) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  '${parsed.drmState.code}: ${parsed.drmDetail ?? "Encrypted stream cannot be downloaded."}',
+                ),
+              ),
+            );
+          }
+          return;
+        }
+        if (parsed.isMaster && parsed.variants.isNotEmpty && mounted) {
+          final picked = await showDialog<HlsVariant>(
+            context: context,
+            builder: (ctx) => SimpleDialog(
+              title: const Text('Select HLS Quality'),
+              children: [
+                for (final v in parsed.variants)
+                  SimpleDialogOption(
+                    onPressed: () => Navigator.of(ctx).pop(v),
+                    child: Text(v.displayLabel),
+                  ),
+              ],
+            ),
+          );
+          if (picked == null) return;
+          targetUrl = picked.uri.toString();
+          chosenLabel = picked.displayLabel;
+        }
+      } catch (_) {
+        // Fall through to controller if probe fails transiently
+      } finally {
+        client.close();
+      }
+    }
+
     final ext = media.kind == 'audio'
         ? 'm4a'
         : (media.kind == 'hls' || media.kind == 'dash' || media.kind == 'mp4')
@@ -802,16 +884,19 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
         ? '$safeName.$ext'
         : (safeName.isNotEmpty ? safeName : null);
 
-    widget.controller.addDownload(
-      url: media.url,
+    final uiId = widget.controller.addDownload(
+      url: targetUrl,
       filename: filename,
       sourcePageUrl: pageUrl.isNotEmpty ? pageUrl : null,
       referer: media.referer ?? (pageUrl.isNotEmpty ? pageUrl : null),
       cookies: cookies,
     );
+    if (chosenLabel != null) {
+      widget.controller.findByUiId(uiId)?.mediaQualityLabel = chosenLabel;
+    }
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Queued: ${filename ?? media.url}')),
+        SnackBar(content: Text('Queued: ${filename ?? targetUrl}')),
       );
     }
   }
@@ -1758,7 +1843,19 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                               pageTitle: m['title']?.toString() ?? t.title,
                               referer: m['referer']?.toString() ?? t.url,
                             );
-                            if (classified != null) _addDetected(t, classified);
+                            if (classified != null) {
+                              _addDetected(
+                                t,
+                                classified,
+                                isIframe: m['isIframe'] == true,
+                                isMuted: m['isMuted'] == true,
+                                isHidden: m['isHidden'] == true,
+                                isAutoplay: m['isAutoplay'] == true,
+                                isPlayerVisible: m['isPlayerVisible'] != false,
+                                hasAnchorOverlay: m['hasAnchorOverlay'] == true,
+                                durationSeconds: (m['duration'] as num?)?.toDouble(),
+                              );
+                            }
                           }
                         },
                       );

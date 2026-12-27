@@ -184,11 +184,21 @@ void main() {
       expect(item.finalPath, isNotNull);
       expect(await File(item.finalPath!).exists(), isTrue);
 
-      // Removing bundle deletes its owned directory cleanly
+      // List-only removal must preserve the saved offline bundle folder on disk
       final ownedDir = item.bundleDir!;
+      final userNote = File('$ownedDir${Platform.pathSeparator}my_notes.txt');
+      await userNote.writeAsString('keep user file');
       ctrl.removeItem(item);
       await Future<void>.delayed(const Duration(milliseconds: 150));
-      expect(await Directory(ownedDir).exists(), isFalse);
+      expect(await Directory(ownedDir).exists(), isTrue);
+      expect(await File(item.finalPath!).exists(), isTrue);
+
+      // Explicit delete removes only PakDM-owned bundle files and preserves user files
+      final deleted = await OfflineBundleRunner.deleteOwnedBundle(ownedDir);
+      expect(deleted, isTrue);
+      expect(await File('$ownedDir${Platform.pathSeparator}index.html').exists(), isFalse);
+      expect(await File('$ownedDir${Platform.pathSeparator}${OfflineBundleRunner.manifestFilename}').exists(), isFalse);
+      expect(await userNote.exists(), isTrue);
       ctrl.dispose();
     } finally {
       OfflineBundleRunner.allowLoopbackForTest = false;

@@ -174,6 +174,41 @@ class DownloadKeepAliveService : Service() {
         wifiLock = null
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ (API 35) enforces a 6-hour dataSync FGS quota.
+        // Signal Flutter to pause active tasks cleanly and stop foreground FIRST
+        // so notification errors can never block stopSelf().
+        onPauseAllRequested?.invoke()
+        stopForegroundCleanly(startId)
+        try {
+            ensureChannels(this)
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pi = PendingIntent.getActivity(
+                this,
+                42999,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, EVENTS_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }
+            val notif = builder
+                .setContentTitle("Downloads paused (Android background limit)")
+                .setContentText("6-hour background transfer limit reached. Open PakDM to resume safely.")
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(42999, notif)
+        } catch (_: Exception) {}
+    }
+
     override fun onDestroy() {
         synchronized(lifecycleLock) {
             isRunning = false

@@ -180,6 +180,13 @@ impl EngineDb {
                 saved_at INTEGER NOT NULL,
                 FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS deleted_tasks (
+                id INTEGER NOT NULL,
+                task_uuid TEXT NOT NULL DEFAULT '',
+                generation INTEGER NOT NULL DEFAULT 0,
+                deleted_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (id, task_uuid)
+            );
             ",
         )?;
 
@@ -279,6 +286,35 @@ impl EngineDb {
         }
         let tx = conn.transaction()?;
         let ts = now_ms();
+
+        // Prevent resurrection of deleted tasks by late worker/flush writes.
+        // Tombstone is keyed by (id, task_uuid) and NEVER cleared inside
+        // upsert_task_durable; numeric ID reuse with a distinct new task_uuid
+        // is allowed while the old (id, old_uuid, generation) stays permanently fenced.
+        let tombstone_gen: Option<i64> = if !rec.task_uuid.is_empty() {
+            tx.query_row(
+                "SELECT generation FROM deleted_tasks WHERE task_uuid = ?1",
+                params![rec.task_uuid],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            tx.query_row(
+                "SELECT generation FROM deleted_tasks WHERE id = ?1 AND task_uuid = ''",
+                params![rec.id as i64],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if let Some(dead_gen) = tombstone_gen {
+            if (rec.generation as i64) <= dead_gen || !rec.task_uuid.is_empty() {
+                tx.commit()?;
+                if sync_full {
+                    let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+                }
+                return Ok(());
+            }
+        }
 
         // Enforce monotonic revision & preserve prior valid checkpoint before overwriting.
         let existing: Option<(i64, i64)> = tx
@@ -565,12 +601,26 @@ impl EngineDb {
     }
 
     pub fn delete_task(&self, task_id: u64) -> Result<(), PakError> {
-        let conn = self.conn.lock().map_err(|_| {
+        let mut conn = self.conn.lock().map_err(|_| {
             PakError::Io(std::io::Error::other(
                 "DB lock poisoned",
             ))
         })?;
-        conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id as i64])?;
+        let tx = conn.transaction()?;
+        let existing: (String, i64) = tx
+            .query_row(
+                "SELECT task_uuid, generation FROM tasks WHERE id = ?1",
+                params![task_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_else(|| (String::new(), 1));
+        tx.execute(
+            "INSERT OR REPLACE INTO deleted_tasks (id, task_uuid, generation, deleted_at) VALUES (?1, ?2, ?3, ?4)",
+            params![task_id as i64, existing.0, existing.1, now_ms()],
+        )?;
+        tx.execute("DELETE FROM tasks WHERE id = ?1", params![task_id as i64])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -839,6 +889,20 @@ mod tests {
 
         db.delete_task(7).unwrap();
         assert!(db.get_task(7).unwrap().is_none());
+
+        // Late checkpoint write for deleted task 7 must NOT resurrect it.
+        db.upsert_task(&rec, None).unwrap();
+        assert!(db.get_task(7).unwrap().is_none());
+
+        // Reusing numeric id 7 with a distinct new task_uuid succeeds while old UUID stays fenced.
+        let mut reused = rec.clone();
+        reused.task_uuid = "uuid-new-reused-7".to_string();
+        reused.generation = 1;
+        db.upsert_task(&reused, None).unwrap();
+        let loaded_new = db.get_task(7).unwrap().unwrap().0;
+        assert_eq!(loaded_new.task_uuid, "uuid-new-reused-7");
+        db.upsert_task(&rec, None).unwrap();
+        assert_eq!(db.get_task(7).unwrap().unwrap().0.task_uuid, "uuid-new-reused-7");
 
         db.record_domain_outcome("cdn.example.com", 12, 5_000_000, true)
             .unwrap();

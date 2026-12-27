@@ -429,7 +429,9 @@ class OfflineBundleRunner {
     return bundleDir.path;
   }
 
-  /// Safely deletes ONLY a directory containing PakDM's bundle ownership marker.
+  /// Safely deletes ONLY PakDM-owned files inside a directory containing
+  /// PakDM's bundle ownership marker. User-added files in the same folder are
+  /// preserved, and directories are removed only when empty.
   static Future<bool> deleteOwnedBundle(String bundleDirPath) async {
     try {
       final manifestFile =
@@ -439,7 +441,49 @@ class OfflineBundleRunner {
       if (decoded is! Map || decoded['ownerMarker'] != ownerMarker) {
         return false;
       }
-      await Directory(bundleDirPath).delete(recursive: true);
+      final assetsDir =
+          Directory('$bundleDirPath${Platform.pathSeparator}assets');
+      final rawAssets = decoded['assets'];
+      if (rawAssets is List) {
+        for (final entry in rawAssets) {
+          if (entry is Map) {
+            final localName = entry['localName']?.toString();
+            if (localName != null &&
+                localName.isNotEmpty &&
+                !localName.contains('..') &&
+                !localName.contains('/') &&
+                !localName.contains(r'\')) {
+              final f = File('${assetsDir.path}${Platform.pathSeparator}$localName');
+              if (await f.exists()) {
+                try {
+                  await f.delete();
+                } catch (_) {}
+              }
+            }
+          }
+        }
+      }
+      for (final ownedName in [
+        manifestFilename,
+        '$manifestFilename.tmp',
+        '$manifestFilename.bak',
+        '.pakdm_raw.html',
+        'index.html',
+      ]) {
+        final f = File('$bundleDirPath${Platform.pathSeparator}$ownedName');
+        if (await f.exists()) {
+          try {
+            await f.delete();
+          } catch (_) {}
+        }
+      }
+      if (await assetsDir.exists() && await assetsDir.list().isEmpty) {
+        await assetsDir.delete();
+      }
+      final rootDir = Directory(bundleDirPath);
+      if (await rootDir.exists() && await rootDir.list().isEmpty) {
+        await rootDir.delete();
+      }
       return true;
     } catch (_) {
       return false;
@@ -721,7 +765,6 @@ class OfflineBundleRunner {
     emitProgress(force: true);
 
     if (token.isCancelled) {
-      await deleteOwnedBundle(bundleDirPath);
       return BundleRunResult(
         completed: false,
         paused: false,

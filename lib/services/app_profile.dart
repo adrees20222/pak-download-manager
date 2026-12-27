@@ -194,11 +194,33 @@ class AppProfile {
     }
     final sup = await supportDirectory();
     final cfg = await configDirectory();
+    final supLower = sup.path.toLowerCase();
+    final cfgLower = cfg.path.toLowerCase();
+    if (!Platform.isAndroid) {
+      if (supLower.endsWith('${Platform.pathSeparator}pak_download_manager') ||
+          supLower.endsWith('${Platform.pathSeparator}pakdm')) {
+        throw StateError('Isolated support directory collided with production: ${sup.path}');
+      }
+      if (cfgLower.endsWith('${Platform.pathSeparator}pak_download_manager')) {
+        throw StateError('Isolated config directory collided with production: ${cfg.path}');
+      }
+      if (Platform.isWindows) {
+        final wv = await webViewUserDataDirectory();
+        if (wv == null ||
+            !wv.path.toLowerCase().contains('webview2_$profileTag')) {
+          throw StateError('Isolated WebView2 directory invalid: ${wv?.path}');
+        }
+      }
+    } else {
+      final expectedSuffix = isProfileBuild ? '.profile' : '.debug';
+      if (!supLower.contains(expectedSuffix)) {
+        throw StateError(
+          'Android isolated support directory missing $expectedSuffix: ${sup.path}',
+        );
+      }
+    }
     final sentinel = File('${sup.path}${Platform.pathSeparator}.profile_sentinel');
     await sentinel.writeAsString('$profileTag\n', flush: true);
-    if (cfg.path.toLowerCase().endsWith('${Platform.pathSeparator}pak_download_manager')) {
-      throw StateError('Isolated config directory collided with production: ${cfg.path}');
-    }
   }
 
   @visibleForTesting
