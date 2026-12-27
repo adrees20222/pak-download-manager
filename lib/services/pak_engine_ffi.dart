@@ -238,6 +238,10 @@ class PakEngineFfi {
 
   int startDownload({
     int? taskId,
+    String? taskUuid,
+    int? generation,
+    int? checkpointRevision,
+    String? lockedFilename,
     required String url,
     required String saveDir,
     String? filename,
@@ -255,6 +259,12 @@ class PakEngineFfi {
     if (_start == null) return 0;
     final payload = jsonEncode({
       if (taskId != null && taskId > 0) 'task_id': taskId,
+      if (taskUuid != null && taskUuid.isNotEmpty) 'task_uuid': taskUuid,
+      if (generation != null && generation > 0) 'generation': generation,
+      if (checkpointRevision != null && checkpointRevision > 0)
+        'checkpoint_revision': checkpointRevision,
+      if (lockedFilename != null && lockedFilename.isNotEmpty)
+        'locked_filename': lockedFilename,
       'url': url,
       'save_dir': saveDir,
       'filename': filename,

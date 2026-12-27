@@ -195,6 +195,16 @@ class UrlSanitizer {
     return uri.host.toLowerCase();
   }
 
+  /// Redacts any embedded `http://` or `https://` URLs inside freeform text
+  /// (e.g. error strings or diagnostic messages) before persisting or logging.
+  static String redactUrlsInText(String raw) {
+    if (raw.isEmpty) return raw;
+    return raw.replaceAllMapped(
+      RegExp(r'''https?://[^\s"'<>]+''', caseSensitive: false),
+      (m) => redactForDisplay(m.group(0)!),
+    );
+  }
+
   /// Sanitizes a top-level recovery page URL before persistence:
   /// - Rejects non-HTTP(S) schemes, embedded credentials, and dead signed
   ///   storage/download endpoints.

@@ -15,6 +15,8 @@ import 'package:pak_download_manager/services/offline_bundle_runner.dart';
 import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 import 'package:pak_download_manager/services/pixeldrain_service.dart';
 import 'package:pak_download_manager/services/safe_redirect_http.dart';
+import 'package:pak_download_manager/services/secret_vault_service.dart';
+import 'package:pak_download_manager/services/url_sanitizer.dart';
 import 'package:path_provider/path_provider.dart';
 
 enum StatusFilter {
@@ -44,12 +46,18 @@ class DownloadController extends ChangeNotifier {
   final PakEngineFfi _ffi;
   final List<DownloadItem> _items = [];
   final Map<int, DownloadItem> _byUiId = {};
+  final Map<String, DownloadItem> _byTaskUuid = {};
+
+  /// Feature switch guarding Refresh Download Address (P2-A/B). Turning it off
+  /// cleanly leaves ordinary verified resume and all saved tasks unaffected.
+  bool enableAddressRefresh = true;
 
   Map<String, dynamic>? taskProgress(int id) {
     final item = _byUiId[id];
     if (item == null) return null;
     return {
       'uiId': id,
+      'taskUuid': item.taskUuid,
       'filename': item.filename,
       'status': item.status.name,
       'downloadedBytes': item.downloadedBytes,
@@ -63,8 +71,11 @@ class DownloadController extends ChangeNotifier {
 
   void _prepend(DownloadItem item) {
     _byUiId[item.uiId] = item;
-    _items.insert(0,item);
+    _byTaskUuid[item.taskUuid] = item;
+    _items.insert(0, item);
   }
+
+  DownloadItem? findByTaskUuid(String taskUuid) => _byTaskUuid[taskUuid];
   /// Raw records from any legacy pre-v1.6.3 Privacy Vault items preserved
   /// verbatim outside the active download list on upgrade so user metadata is
   /// never shown as broken ordinary downloads and never discarded on save.
@@ -401,6 +412,135 @@ class DownloadController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// Validates that [segments] are sorted, non-overlapping, have
+  /// `start <= pos <= end`, and stay within [totalBytes] when known.
+  static bool areSegmentsValid(List<SegmentInfo> segments, int? totalBytes) {
+    if (segments.isEmpty) return true;
+    int prevEnd = -1;
+    for (final s in segments) {
+      if (s.start < 0 || s.pos < s.start || s.end < s.pos) return false;
+      if (s.start < prevEnd) return false;
+      if (totalBytes != null && totalBytes > 0 && s.end > totalBytes) {
+        return false;
+      }
+      prevEnd = s.end;
+    }
+    return true;
+  }
+
+  /// Authoritative SQLite-vs-JSON checkpoint reconciliation (P1-B).
+  ///
+  /// Rust SQLite WAL is the single authoritative owner of durable progress for
+  /// native HTTP/SAF tasks. Display JSON (`downloads_ui.json`) can NEVER
+  /// overwrite or inflate a validated SQLite checkpoint.
+  /// Returns `true` if any item was updated during reconciliation.
+  static bool reconcileWithNativeTasks(
+    List<DownloadItem> items,
+    List<Map<String, dynamic>> nativeTasks,
+  ) {
+    if (items.isEmpty || nativeTasks.isEmpty) return false;
+    final byUuid = <String, Map<String, dynamic>>{};
+    final byId = <int, Map<String, dynamic>>{};
+    for (final rec in nativeTasks) {
+      final uuid = (rec['task_uuid'] ?? '').toString().trim();
+      if (uuid.isNotEmpty) byUuid[uuid] = rec;
+      final id = (rec['id'] as num?)?.toInt();
+      if (id != null && id > 0) byId[id] = rec;
+    }
+
+    var mutated = false;
+    for (final item in items) {
+      if (item.taskKind != TaskKind.http && item.taskKind != TaskKind.saf) {
+        continue;
+      }
+      var rec = byUuid[item.taskUuid];
+      if (rec == null) {
+        final byLegacyId = byId[item.uiId];
+        if (byLegacyId != null) {
+          final recDir = (byLegacyId['save_dir'] ?? '').toString().toLowerCase();
+          final recName = (byLegacyId['filename'] ?? '').toString().toLowerCase();
+          final recLocked =
+              (byLegacyId['locked_filename'] ?? '').toString().toLowerCase();
+          if (recDir == item.saveDir.toLowerCase() &&
+              (recName == item.filename.toLowerCase() ||
+                  (recLocked.isNotEmpty &&
+                      recLocked == item.filename.toLowerCase()))) {
+            rec = byLegacyId;
+          }
+        }
+      }
+      if (rec == null) continue;
+
+      final dbRev = (rec['checkpoint_revision'] as num?)?.toInt() ?? 0;
+      final dbGen = ((rec['generation'] as num?)?.toInt() ?? 1).clamp(1, 1 << 30);
+      final dbTotal = (rec['total_size'] as num?)?.toInt();
+      final dbDownloaded = (rec['downloaded'] as num?)?.toInt() ?? 0;
+      final dbStatus = (rec['status'] ?? '').toString().toLowerCase();
+      final dbLocked = (rec['locked_filename'] ?? '').toString().trim();
+      final dbEtag = (rec['etag'] ?? '').toString().trim();
+      final dbLastMod = (rec['last_modified'] ?? '').toString().trim();
+
+      final rawSegs = rec['segments'];
+      final dbSegs = <SegmentInfo>[
+        if (rawSegs is List)
+          for (final s in rawSegs.whereType<Map>())
+            SegmentInfo.fromJson(Map<String, dynamic>.from(s)),
+      ];
+
+      if (!areSegmentsValid(dbSegs, dbTotal)) {
+        // Corrupt checkpoint bounds: never invent bytes from JSON; mark review.
+        if (item.recoveryState != 'needs_review') {
+          item.recoveryState = 'needs_review';
+          mutated = true;
+        }
+        continue;
+      }
+
+      final segSum = dbSegs.isNotEmpty
+          ? dbSegs.fold<int>(0, (acc, s) => acc + (s.pos - s.start))
+          : dbDownloaded;
+      final authoritativeBytes = dbSegs.isNotEmpty ? segSum : dbDownloaded;
+
+      final sqliteAheadOrAuthoritative = dbRev >= item.checkpointRevision &&
+          (dbRev > item.checkpointRevision ||
+              authoritativeBytes != item.downloadedBytes ||
+              dbSegs.length != item.segments.length);
+
+      if (sqliteAheadOrAuthoritative) {
+        item.checkpointRevision = dbRev;
+        if (dbGen > item.generation) item.generation = dbGen;
+        if (dbTotal != null && dbTotal > 0) item.totalBytes = dbTotal;
+        item.downloadedBytes = authoritativeBytes;
+        if (dbSegs.isNotEmpty) {
+          item.segments = dbSegs;
+        } else if (dbStatus == 'completed') {
+          item.segments = const [];
+        }
+        if (dbLocked.isNotEmpty &&
+            (item.lockedFilename == null || item.lockedFilename!.isEmpty)) {
+          item.lockedFilename = dbLocked;
+        }
+        if (dbEtag.isNotEmpty) item.etag = dbEtag;
+        if (dbLastMod.isNotEmpty) item.lastModified = dbLastMod;
+        if (dbStatus == 'completed' &&
+            item.status != DownloadItemStatus.completed) {
+          item.status = DownloadItemStatus.completed;
+          if (item.totalBytes != null) {
+            item.downloadedBytes = item.totalBytes!;
+          }
+        }
+        mutated = true;
+      } else if (item.downloadedBytes > authoritativeBytes && dbRev > 0) {
+        // Display JSON must NEVER inflate bytes beyond authoritative SQLite.
+        item.downloadedBytes = authoritativeBytes;
+        if (dbSegs.isNotEmpty) item.segments = dbSegs;
+        item.checkpointRevision = dbRev;
+        mutated = true;
+      }
+    }
+    return mutated;
+  }
+
   Future<void> _loadState() async {
     try {
       final support = await AppProfile.supportDirectory();
@@ -412,6 +552,7 @@ class DownloadController extends ChangeNotifier {
       }
       final file = await _stateFile();
       final raw = await _store.load(file);
+      var needsMigrationSave = false;
       if (raw != null) {
         if (raw['acceptedTasks'] is Map) {
           _acceptedTasks.addAll(Map<String,int>.from(raw['acceptedTasks'] as Map));
@@ -427,6 +568,7 @@ class DownloadController extends ChangeNotifier {
         if (list is List) {
           _items.clear();
           _byUiId.clear();
+          _byTaskUuid.clear();
           for (final entry in list.whereType<Map>()) {
             final map = Map<String, dynamic>.from(entry);
             // Segregate any pre-v1.6.3 vaulted items without mutating or deleting them.
@@ -434,8 +576,13 @@ class DownloadController extends ChangeNotifier {
               _legacyVaultItems.add(map);
             } else {
               final loaded = DownloadItem.fromJson(map);
+              if (loaded.migratedTaskUuid) {
+                loaded.migratedTaskUuid = false;
+                needsMigrationSave = true;
+              }
               _items.add(loaded);
               _byUiId[loaded.uiId] = loaded;
+              _byTaskUuid[loaded.taskUuid] = loaded;
             }
           }
           var maxId =
@@ -449,6 +596,55 @@ class DownloadController extends ChangeNotifier {
             if (it.status == DownloadItemStatus.completed ||
                 it.status == DownloadItemStatus.failed) {
               _notifiedTerminalIds.add(it.uiId);
+            }
+          }
+
+          // P1-B: Restore OS-protected secrets for incomplete signed URLs, and
+          // migrate any legacy plaintext signed URLs into SecretVaultService.
+          for (final it in _items) {
+            if (it.status == DownloadItemStatus.completed) {
+              if (it.protectedUrlRef != null) {
+                await SecretVaultService.shared.deleteSecret(it.protectedUrlRef);
+                it.protectedUrlRef = null;
+                needsMigrationSave = true;
+              }
+              if (UrlSanitizer.isLikelySignedOrSensitive(it.url)) {
+                it.url = UrlSanitizer.redactForDisplay(it.url);
+                needsMigrationSave = true;
+              }
+              continue;
+            }
+            if (it.protectedUrlRef != null) {
+              final restored =
+                  await SecretVaultService.shared.getSecret(it.protectedUrlRef);
+              if (restored != null && restored.isNotEmpty) {
+                it.url = restored;
+              } else {
+                // OS keystore unavailable/reset: preserve partial bytes safely
+                // and mark task for address refresh without deleting data.
+                it.status = DownloadItemStatus.paused;
+                it.recoveryState = 'lost_secret';
+                needsMigrationSave = true;
+              }
+            } else if (it.taskKind != TaskKind.torrent &&
+                UrlSanitizer.isLikelySignedOrSensitive(it.url)) {
+              it.protectedUrlRef =
+                  await SecretVaultService.shared.putSecret(it.taskUuid, it.url);
+              needsMigrationSave = true;
+            }
+          }
+
+          // P1-B: Authoritative SQLite reconciliation (native HTTP/SAF tasks).
+          if (_ffi.isAvailable) {
+            final listed = _ffi.listTasks(limit: 2000, offset: 0);
+            if (listed['ok'] == true && listed['tasks'] is List) {
+              final nativeTasks = (listed['tasks'] as List)
+                  .whereType<Map>()
+                  .map((e) => Map<String, dynamic>.from(e))
+                  .toList();
+              if (reconcileWithNativeTasks(_items, nativeTasks)) {
+                needsMigrationSave = true;
+              }
             }
           }
         }
@@ -508,7 +704,13 @@ class DownloadController extends ChangeNotifier {
           torrentPublicTrackersOptIn =
               raw['torrentPublicTrackersOptIn'] as bool;
         }
+        if (raw['enableAddressRefresh'] is bool) {
+          enableAddressRefresh = raw['enableAddressRefresh'] as bool;
+        }
         notifyListeners();
+        if (needsMigrationSave) {
+          await flushStateNow();
+        }
       }
     } catch (_) {
       _store.blocked = true;
@@ -541,6 +743,7 @@ class DownloadController extends ChangeNotifier {
       'showCapturePopup': showCapturePopup,
       'pixeldrainFastMirror': pixeldrainFastMirror,
       'torrentPublicTrackersOptIn': torrentPublicTrackersOptIn,
+      'enableAddressRefresh': enableAddressRefresh,
       'globalSpeedLimitKbps': globalSpeedLimitKbps,
       'defaultSaveDir': defaultSaveDir,
       'browserCaptureExts': browserCaptureExts,
@@ -980,6 +1183,7 @@ class DownloadController extends ChangeNotifier {
       uiId: _nextUiId++,
       url: trimmed,
       filename: resolvedName,
+      lockedFilename: resolvedName,
       saveDir: dir,
       totalBytes: preInspectedTotalBytes,
       category: DownloadCategory.fromFilename(resolvedName),
@@ -1003,10 +1207,18 @@ class DownloadController extends ChangeNotifier {
       status: startPaused ? DownloadItemStatus.paused : DownloadItemStatus.queued,
     );
 
+    if (!isTorrent && UrlSanitizer.isLikelySignedOrSensitive(trimmed)) {
+      item.protectedUrlRef =
+          await SecretVaultService.shared.putSecret(item.taskUuid, trimmed);
+    }
+
     _pendingWrites.add(item);
     final persisted = await flushStateNow(pending:item,key:captureKey);
     _pendingWrites.remove(item);
     if (!persisted) {
+      if (item.protectedUrlRef != null) {
+        unawaited(SecretVaultService.shared.deleteSecret(item.protectedUrlRef));
+      }
       onOutcome?.call(CaptureOutcome.failed);
       return -1;
     }
@@ -1103,6 +1315,7 @@ class DownloadController extends ChangeNotifier {
       uiId: _nextUiId++,
       url: trimmedUrl,
       filename: resolvedName,
+      lockedFilename: resolvedName,
       saveDir: dir,
       category: DownloadCategory.fromFilename(resolvedName),
       maxConnections: conns,
@@ -1126,6 +1339,11 @@ class DownloadController extends ChangeNotifier {
               ? DownloadItemStatus.queued
               : DownloadItemStatus.running,
     );
+
+    if (!isTorrent && UrlSanitizer.isLikelySignedOrSensitive(trimmedUrl)) {
+      item.protectedUrlRef = 'sec:${item.taskUuid}';
+      unawaited(SecretVaultService.shared.putSecret(item.taskUuid, trimmedUrl));
+    }
 
     _prepend(item);
     if (item.status == DownloadItemStatus.queued ||
@@ -1459,6 +1677,8 @@ class DownloadController extends ChangeNotifier {
     }
 
     // 4. Native Rust HTTP/HTTPS engine with persisted checkpoint & ETag identity
+    item.generation += 1;
+    item.lockedFilename ??= item.filename;
     final savedSegs = item.segments.isNotEmpty
         ? item.segments.map((s) => s.toJson()).toList()
         : null;
@@ -1477,9 +1697,13 @@ class DownloadController extends ChangeNotifier {
 
     final engineId = _ffi.startDownload(
       taskId: item.uiId,
+      taskUuid: item.taskUuid,
+      generation: item.generation,
+      checkpointRevision: item.checkpointRevision,
+      lockedFilename: item.lockedFilename,
       url: item.url,
       saveDir: item.saveDir,
-      filename: explicitFilename ? item.filename : null,
+      filename: explicitFilename ? (item.lockedFilename ?? item.filename) : null,
       maxConnections: item.maxConnections,
       speedLimitBps: item.speedLimitBps,
       userAgent: item.userAgent,
@@ -1560,10 +1784,17 @@ class DownloadController extends ChangeNotifier {
       return;
     }
 
+    item.generation += 1;
+    item.lockedFilename ??= resolvedName;
     final engineId = _ffi.startDownload(
+      taskId: item.uiId,
+      taskUuid: item.taskUuid,
+      generation: item.generation,
+      checkpointRevision: item.checkpointRevision,
+      lockedFilename: item.lockedFilename,
       url: item.url,
       saveDir: item.saveDir,
-      filename: resolvedName,
+      filename: item.lockedFilename ?? resolvedName,
       maxConnections: item.maxConnections,
       speedLimitBps: item.speedLimitBps,
       userAgent: item.userAgent,
@@ -2588,7 +2819,12 @@ class DownloadController extends ChangeNotifier {
       _ffi.cancelDownload(item.engineId!);
     }
     _ffi.deleteTask(item.uiId);
+    if (item.protectedUrlRef != null) {
+      unawaited(SecretVaultService.shared.deleteSecret(item.protectedUrlRef));
+      item.protectedUrlRef = null;
+    }
     _byUiId.remove(item.uiId);
+    _byTaskUuid.remove(item.taskUuid);
     _items.removeWhere((e) => e.uiId == item.uiId);
     notifyListeners();
     _saveState();
@@ -2640,6 +2876,15 @@ class DownloadController extends ChangeNotifier {
   }
 
   void clearCompleted() {
+    for (final it in _items) {
+      if (it.status == DownloadItemStatus.completed) {
+        if (it.protectedUrlRef != null) {
+          unawaited(SecretVaultService.shared.deleteSecret(it.protectedUrlRef));
+          it.protectedUrlRef = null;
+        }
+        _byTaskUuid.remove(it.taskUuid);
+      }
+    }
     _byUiId.removeWhere((_, i) => i.status == DownloadItemStatus.completed);
     _items.removeWhere((i) => i.status == DownloadItemStatus.completed);
     notifyListeners();
@@ -2803,6 +3048,16 @@ class DownloadController extends ChangeNotifier {
       final item = _items.where((i) => i.engineId == id).firstOrNull;
       if (item == null) continue;
 
+      // P1-B/P1-C Generation fence: discard stale events from superseded runs.
+      final evGen = (ev['generation'] as num?)?.toInt();
+      if (evGen != null && evGen > 0 && evGen < item.generation) {
+        continue;
+      }
+      final evRev = (ev['checkpoint_revision'] as num?)?.toInt();
+      if (evRev != null && evRev > item.checkpointRevision) {
+        item.checkpointRevision = evRev;
+      }
+
       switch (ev['type']) {
         case 'progress':
           item.downloadedBytes =
@@ -2825,6 +3080,21 @@ class DownloadController extends ChangeNotifier {
             if (et != null && et.isNotEmpty) item.etag = et;
             if (lm != null && lm.isNotEmpty) item.lastModified = lm;
             item.isWeakEtag = ident['is_weak_etag'] as bool? ?? item.isWeakEtag;
+            item.lockedFilename ??= item.filename;
+            item.originalIdentity ??= ResourceIdentitySnapshot.fromUrlAndHeaders(
+              originalUrl: item.url,
+              finalUrl: ident['final_url']?.toString(),
+              totalSize:
+                  (ident['total_size'] as num?)?.toInt() ?? item.totalBytes,
+              etag: item.etag,
+              isWeakEtag: item.isWeakEtag,
+              lastModified: item.lastModified,
+              acceptRanges: ident['accept_ranges'] as bool? ?? false,
+              lockedFilename: item.lockedFilename ?? item.filename,
+              trustedDigest: item.expectedSha256,
+              trustedDigestSource:
+                  item.expectedSha256 != null ? 'user_or_api' : null,
+            );
           }
           changed = true;
           break;
@@ -2832,6 +3102,7 @@ class DownloadController extends ChangeNotifier {
           item.status = DownloadItemStatus.completed;
           item.speedBps = 0;
           item.activeConnections = 0;
+          item.recoveryState = null;
           item.finalPath = ev['final_path']?.toString();
           if (item.finalPath != null) {
             final sep = Platform.pathSeparator;
@@ -2848,6 +3119,13 @@ class DownloadController extends ChangeNotifier {
               (item.expectedSha256 != null && item.expectedSha256!.trim().isNotEmpty)
                   ? 'verified'
                   : 'unverified';
+          if (item.protectedUrlRef != null) {
+            unawaited(SecretVaultService.shared.deleteSecret(item.protectedUrlRef));
+            item.protectedUrlRef = null;
+          }
+          if (UrlSanitizer.isLikelySignedOrSensitive(item.url)) {
+            item.url = UrlSanitizer.redactForDisplay(item.url);
+          }
           _notifyAndroidGallery(item.finalPath);
           if (item.audioUrl != null && item.audioUrl!.isNotEmpty) {
             _muxAudioIfNeeded(item);

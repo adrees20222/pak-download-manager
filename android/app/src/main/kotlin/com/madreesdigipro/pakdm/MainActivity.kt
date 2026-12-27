@@ -16,10 +16,18 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.nio.ByteBuffer
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : FlutterActivity() {
     private val channelName = "com.pakdm/share"
@@ -67,6 +75,22 @@ class MainActivity : FlutterActivity() {
                 }
                 "getDeviceAbi" -> {
                     result.success(Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
+                }
+                "protectSecret" -> {
+                    val plain = call.arguments as? String
+                    if (plain == null) {
+                        result.success(null)
+                    } else {
+                        result.success(protectWithKeystore(plain))
+                    }
+                }
+                "unprotectSecret" -> {
+                    val sealed = call.arguments as? String
+                    if (sealed == null) {
+                        result.success(null)
+                    } else {
+                        result.success(unprotectWithKeystore(sealed))
+                    }
                 }
                 "scanMediaFile" -> {
                     val path = call.arguments as? String
@@ -345,6 +369,59 @@ class MainActivity : FlutterActivity() {
     private fun extractSharedText(intent: Intent?) {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        }
+    }
+
+    private fun getOrCreateKeystoreKey(): SecretKey? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        val alias = "pakdm_url_vault_${packageName}"
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        gen.init(spec)
+        return gen.generateKey()
+    }
+
+    private fun protectWithKeystore(plaintext: String): String? {
+        return try {
+            val key = getOrCreateKeystoreKey() ?: return null
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(1 + iv.size + ct.size)
+            combined[0] = iv.size.toByte()
+            System.arraycopy(iv, 0, combined, 1, iv.size)
+            System.arraycopy(ct, 0, combined, 1 + iv.size, ct.size)
+            "aks:" + Base64.encodeToString(combined, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun unprotectWithKeystore(sealed: String): String? {
+        if (!sealed.startsWith("aks:")) return null
+        return try {
+            val key = getOrCreateKeystoreKey() ?: return null
+            val raw = Base64.decode(sealed.substring(4), Base64.NO_WRAP)
+            if (raw.size < 14) return null
+            val ivLen = raw[0].toInt() and 0xFF
+            if (ivLen <= 0 || raw.size <= 1 + ivLen) return null
+            val iv = raw.copyOfRange(1, 1 + ivLen)
+            val ct = raw.copyOfRange(1 + ivLen, raw.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
         }
     }
 }

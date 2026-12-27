@@ -26,6 +26,11 @@ use tokio::sync::{mpsc, Notify};
 #[derive(Deserialize)]
 struct StartRequest {
     task_id: Option<u64>,
+    task_uuid: Option<String>,
+    generation: Option<u64>,
+    checkpoint_revision: Option<u64>,
+    locked_filename: Option<String>,
+    recovery_state: Option<String>,
     url: String,
     save_dir: String,
     filename: Option<String>,
@@ -47,6 +52,8 @@ enum FfiEvent {
     #[serde(rename = "progress")]
     Progress {
         id: u64,
+        generation: u64,
+        checkpoint_revision: u64,
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
         speed_bps: u64,
@@ -56,15 +63,26 @@ enum FfiEvent {
         identity: Option<DownloadIdentity>,
     },
     #[serde(rename = "completed")]
-    Completed { id: u64, final_path: String },
+    Completed {
+        id: u64,
+        generation: u64,
+        checkpoint_revision: u64,
+        final_path: String,
+    },
     #[serde(rename = "failed")]
     Failed {
         id: u64,
+        generation: u64,
+        checkpoint_revision: u64,
         error: String,
         reason: InterruptionReason,
     },
     #[serde(rename = "cancelled")]
-    Cancelled { id: u64 },
+    Cancelled {
+        id: u64,
+        generation: u64,
+        checkpoint_revision: u64,
+    },
 }
 
 type JobControl = (Arc<AtomicBool>, Arc<Notify>);
@@ -145,26 +163,60 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
 
     let defaults = DownloadConfig::default();
     let persistent_task_id = req.task_id.filter(|&tid| tid > 0).unwrap_or(id);
+    let task_uuid = req
+        .task_uuid
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let generation = req.generation.unwrap_or(1).max(1);
+    let mut starting_rev = req.checkpoint_revision.unwrap_or(0);
     let save_dir_pb = PathBuf::from(&req.save_dir);
 
     let mut saved_segments = req.saved_segments;
     let mut expected_identity = req.expected_identity;
-    if saved_segments.as_ref().is_none_or(|s| s.is_empty()) {
-        if let Ok(guard) = host().db.lock() {
-            if let Some(ref db) = *guard {
-                if let Ok(Some((rec, db_id))) = db.get_task(persistent_task_id) {
-                    if rec.url == req.url
-                        && rec.save_dir == save_dir_pb
+    let mut locked_filename = req
+        .locked_filename
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    // P1-B: Authoritative SQLite lookup by immutable `task_uuid` first, then
+    // legacy `persistent_task_id` — NEVER requiring `rec.url == req.url` because
+    // URLs in SQLite are allowlist-redacted and may be refreshed on expiry!
+    if let Ok(guard) = host().db.lock() {
+        if let Some(ref db) = *guard {
+            let db_lookup = if !task_uuid.is_empty() {
+                db.get_task_by_uuid(&task_uuid)
+                    .ok()
+                    .flatten()
+                    .or_else(|| db.get_task(persistent_task_id).ok().flatten())
+            } else {
+                db.get_task(persistent_task_id).ok().flatten()
+            };
+            if let Some((rec, db_id)) = db_lookup {
+                if rec.save_dir == save_dir_pb {
+                    if rec.checkpoint_revision > starting_rev {
+                        starting_rev = rec.checkpoint_revision;
+                    }
+                    if locked_filename.is_empty() && !rec.locked_filename.is_empty() {
+                        locked_filename = rec.locked_filename.clone();
+                    }
+                    // Authoritative SQLite segments win when client omitted them or
+                    // holds a strictly older checkpoint revision.
+                    let client_stale = req.checkpoint_revision.unwrap_or(0) < rec.checkpoint_revision;
+                    if (saved_segments.as_ref().is_none_or(|s| s.is_empty()) || client_stale)
                         && !rec.segments.is_empty()
                     {
                         saved_segments = Some(rec.segments);
-                        if expected_identity.is_none()
-                            && (db_id.etag.is_some()
-                                || db_id.last_modified.is_some()
-                                || db_id.total_size.is_some())
-                        {
-                            expected_identity = Some(db_id);
-                        }
+                    }
+                    if expected_identity.is_none()
+                        && (db_id.etag.is_some()
+                            || db_id.last_modified.is_some()
+                            || db_id.total_size.is_some())
+                    {
+                        expected_identity = Some(db_id);
                     }
                 }
             }
@@ -173,16 +225,28 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
 
     let rec_url = req.url.clone();
     let rec_save_dir = save_dir_pb.clone();
-    let rec_filename = req
-        .filename
+    let effective_filename = if !locked_filename.is_empty() {
+        Some(locked_filename.clone())
+    } else {
+        req.filename.clone()
+    };
+    let rec_filename = effective_filename
         .clone()
         .unwrap_or_else(|| "download.bin".to_string());
+    let rec_locked_filename = if locked_filename.is_empty() {
+        rec_filename.clone()
+    } else {
+        locked_filename
+    };
     let rec_sha = req.expected_sha256.clone();
+    let rec_uuid = task_uuid.clone();
+    let rec_recovery = req.recovery_state.clone();
+    let cp_rev = Arc::new(AtomicU64::new(starting_rev));
 
     let cfg = DownloadConfig {
         url: req.url,
         save_dir: save_dir_pb,
-        filename: req.filename,
+        filename: effective_filename,
         max_connections: req.max_connections.unwrap_or(8),
         speed_limit_bps: req.speed_limit_bps.unwrap_or(0),
         user_agent: req
@@ -208,7 +272,11 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
         let fwd_url = rec_url.clone();
         let fwd_dir = rec_save_dir.clone();
         let fwd_name = rec_filename.clone();
+        let fwd_locked = rec_locked_filename.clone();
         let fwd_sha = rec_sha.clone();
+        let fwd_uuid = rec_uuid.clone();
+        let fwd_recovery = rec_recovery.clone();
+        let fwd_cp_rev = Arc::clone(&cp_rev);
 
         let forwarder = tokio::spawn(async move {
             const CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -224,16 +292,19 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
                     || last_cp_at.elapsed() >= CHECKPOINT_INTERVAL
                     || snap.downloaded_bytes.saturating_sub(last_cp_bytes) >= CHECKPOINT_BYTES;
 
-                if should_checkpoint {
+                let rev_now = if should_checkpoint {
                     wrote_initial = true;
                     last_cp_at = std::time::Instant::now();
                     last_cp_bytes = snap.downloaded_bytes;
+                    let next_rev = fwd_cp_rev.fetch_add(1, Ordering::SeqCst) + 1;
                     if let Ok(guard) = host().db.lock() {
                         if let Some(ref db) = *guard {
                             let rec = DownloadRecord {
                                 id: persistent_task_id,
+                                task_uuid: fwd_uuid.clone(),
                                 url: fwd_url.clone(),
                                 filename: fwd_name.clone(),
+                                locked_filename: fwd_locked.clone(),
                                 save_dir: fwd_dir.clone(),
                                 total_size: snap.total_bytes,
                                 downloaded: snap.downloaded_bytes,
@@ -255,13 +326,19 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
                                 expected_sha256: fwd_sha.clone(),
                                 status: DownloadStatus::Running,
                                 error: None,
+                                checkpoint_revision: next_rev,
+                                generation,
+                                recovery_state: fwd_recovery.clone(),
                                 segments: snap.segments.clone(),
                                 ..Default::default()
                             };
-                            let _ = db.upsert_task(&rec, snap.identity.as_ref());
+                            let _ = db.upsert_task_durable(&rec, snap.identity.as_ref(), false);
                         }
                     }
-                }
+                    next_rev
+                } else {
+                    fwd_cp_rev.load(Ordering::SeqCst)
+                };
 
                 if let Ok(mut guard) = last_snap_fwd.lock() {
                     *guard = Some(snap.clone());
@@ -269,6 +346,8 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
 
                 push_event(FfiEvent::Progress {
                     id,
+                    generation,
+                    checkpoint_revision: rev_now,
                     downloaded_bytes: snap.downloaded_bytes,
                     total_bytes: snap.total_bytes,
                     speed_bps: snap.speed_bps,
@@ -287,14 +366,17 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
         }
 
         let final_snap = last_snap.lock().ok().and_then(|g| g.clone());
-        let persist_terminal = |status: DownloadStatus, err_msg: Option<String>, clear_segs: bool| {
+        let persist_terminal = |status: DownloadStatus, err_msg: Option<String>, clear_segs: bool| -> u64 {
+            let next_rev = cp_rev.fetch_add(1, Ordering::SeqCst) + 1;
             if let Ok(guard) = host().db.lock() {
                 if let Some(ref db) = *guard {
                     if let Some(ref snap) = final_snap {
                         let rec = DownloadRecord {
                             id: persistent_task_id,
+                            task_uuid: rec_uuid.clone(),
                             url: rec_url.clone(),
                             filename: rec_filename.clone(),
+                            locked_filename: rec_locked_filename.clone(),
                             save_dir: rec_save_dir.clone(),
                             total_size: snap.total_bytes,
                             downloaded: if status == DownloadStatus::Completed {
@@ -320,6 +402,9 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
                             expected_sha256: rec_sha.clone(),
                             status,
                             error: err_msg,
+                            checkpoint_revision: next_rev,
+                            generation,
+                            recovery_state: rec_recovery.clone(),
                             segments: if clear_segs {
                                 Vec::new()
                             } else {
@@ -327,23 +412,30 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
                             },
                             ..Default::default()
                         };
-                        let _ = db.upsert_task(&rec, snap.identity.as_ref());
+                        let _ = db.upsert_task_durable(&rec, snap.identity.as_ref(), true);
                     }
                 }
             }
+            next_rev
         };
 
         match result {
             Ok(path) => {
-                persist_terminal(DownloadStatus::Completed, None, true);
+                let rev = persist_terminal(DownloadStatus::Completed, None, true);
                 push_event(FfiEvent::Completed {
                     id,
+                    generation,
+                    checkpoint_revision: rev,
                     final_path: path.to_string_lossy().into_owned(),
                 });
             }
             Err(pak_core::PakError::Cancelled) => {
-                persist_terminal(DownloadStatus::Paused, None, false);
-                push_event(FfiEvent::Cancelled { id });
+                let rev = persist_terminal(DownloadStatus::Paused, None, false);
+                push_event(FfiEvent::Cancelled {
+                    id,
+                    generation,
+                    checkpoint_revision: rev,
+                });
             }
             Err(e) => {
                 let reason = e.classify();
@@ -351,7 +443,7 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
                     reason,
                     InterruptionReason::ServerChangedFile | InterruptionReason::ChecksumMismatch
                 );
-                persist_terminal(DownloadStatus::Failed, Some(e.to_string()), clear_segs);
+                let rev = persist_terminal(DownloadStatus::Failed, Some(e.to_string()), clear_segs);
                 if let Ok(guard) = host().db.lock() {
                     if let Some(ref db) = *guard {
                         let _ = db.append_diagnostic(persistent_task_id, "failed", &e.to_string());
@@ -359,6 +451,8 @@ pub extern "C" fn pak_start_download(json_ptr: *const c_char) -> u64 {
                 }
                 push_event(FfiEvent::Failed {
                     id,
+                    generation,
+                    checkpoint_revision: rev,
                     error: e.to_string(),
                     reason,
                 });
@@ -527,6 +621,8 @@ pub extern "C" fn pak_start_torrent(json_ptr: *const c_char) -> u64 {
             while let Some(tp) = rx.recv().await {
                 push_event(FfiEvent::Progress {
                     id,
+                    generation: 1,
+                    checkpoint_revision: 0,
                     downloaded_bytes: tp.downloaded_bytes,
                     total_bytes: if tp.total_bytes > 0 { Some(tp.total_bytes) } else { None },
                     speed_bps: tp.speed_bps,
@@ -556,11 +652,19 @@ pub extern "C" fn pak_start_torrent(json_ptr: *const c_char) -> u64 {
         match res {
             Ok(name) => push_event(FfiEvent::Completed {
                 id,
+                generation: 1,
+                checkpoint_revision: 0,
                 final_path: name,
             }),
-            Err(pak_core::PakError::Cancelled) => push_event(FfiEvent::Cancelled { id }),
+            Err(pak_core::PakError::Cancelled) => push_event(FfiEvent::Cancelled {
+                id,
+                generation: 1,
+                checkpoint_revision: 0,
+            }),
             Err(e) => push_event(FfiEvent::Failed {
                 id,
+                generation: 1,
+                checkpoint_revision: 0,
                 error: e.to_string(),
                 reason: e.classify(),
             }),

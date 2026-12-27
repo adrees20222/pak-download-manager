@@ -17,8 +17,10 @@ pub enum DownloadStatus {
 #[serde(default)]
 pub struct DownloadRecord {
     pub id: u64,
+    pub task_uuid: String,
     pub url: String,
     pub filename: String,
+    pub locked_filename: String,
     pub save_dir: PathBuf,
     pub category: String,
     pub total_size: Option<u64>,
@@ -29,6 +31,9 @@ pub struct DownloadRecord {
     pub expected_sha256: Option<String>,
     pub status: DownloadStatus,
     pub error: Option<String>,
+    pub checkpoint_revision: u64,
+    pub generation: u64,
+    pub recovery_state: Option<String>,
     pub segments: Vec<Segment>,
     pub created_at: i64,
 }
@@ -37,8 +42,10 @@ impl Default for DownloadRecord {
     fn default() -> Self {
         Self {
             id: 0,
+            task_uuid: String::new(),
             url: String::new(),
             filename: String::new(),
+            locked_filename: String::new(),
             save_dir: PathBuf::new(),
             category: "General".to_string(),
             total_size: None,
@@ -49,6 +56,9 @@ impl Default for DownloadRecord {
             expected_sha256: None,
             status: DownloadStatus::Paused,
             error: None,
+            checkpoint_revision: 0,
+            generation: 1,
+            recovery_state: None,
             segments: Vec::new(),
             created_at: 0,
         }
