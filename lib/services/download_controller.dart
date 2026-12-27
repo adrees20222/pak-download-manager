@@ -49,6 +49,41 @@ class DownloadController extends ChangeNotifier {
   final Map<int, DownloadItem> _byUiId = {};
   final Map<String, DownloadItem> _byTaskUuid = {};
 
+  /// Per-row progress tick notifiers (P3-C) so active download progress
+  /// coalesces cleanly (6 Hz) without triggering unnecessary full-tree rebuilds.
+  final Map<String, ValueNotifier<int>> _rowNotifiers = {};
+  /// Bounded rolling speed history (max 30 samples per active task) for
+  /// expandable row sparkline graphs; cleared when tasks complete or are removed.
+  final Map<String, List<int>> _speedHistory = {};
+  static const int maxSpeedSamples = 30;
+  DateTime _lastProgressNotifyAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  ValueNotifier<int> rowNotifierFor(String taskUuid) =>
+      _rowNotifiers.putIfAbsent(taskUuid, () => ValueNotifier<int>(0));
+
+  List<int> speedHistoryFor(String taskUuid) =>
+      List<int>.unmodifiable(_speedHistory[taskUuid] ?? const <int>[]);
+
+  void _recordSpeedSample(DownloadItem item) {
+    final buf = _speedHistory.putIfAbsent(item.taskUuid, () => <int>[]);
+    buf.add(item.speedBps);
+    if (buf.length > maxSpeedSamples) {
+      buf.removeAt(0);
+    }
+    final rn = _rowNotifiers[item.taskUuid];
+    if (rn != null) rn.value += 1;
+  }
+
+  /// Notifies coalesced progress ticks at most ~6 Hz (160ms), while status,
+  /// error, and completion changes always invoke [notifyListeners] immediately.
+  void _notifyProgressCoalesced() {
+    final now = DateTime.now();
+    if (now.difference(_lastProgressNotifyAt).inMilliseconds >= 160) {
+      _lastProgressNotifyAt = now;
+      notifyListeners();
+    }
+  }
+
   /// Feature switch guarding Refresh Download Address (P2-A/B). Turning it off
   /// cleanly leaves ordinary verified resume and all saved tasks unaffected.
   bool enableAddressRefresh = true;
@@ -3206,7 +3241,10 @@ class DownloadController extends ChangeNotifier {
     );
   }
 
-  void removeItem(DownloadItem item) {
+  /// Removes [item] from the Downloads list. When [deleteFileFromDisk] is true,
+  /// explicitly deletes the final file and any task-owned `.part` file from disk
+  /// (never called implicitly on Pause or Cancel Recovery).
+  void removeItem(DownloadItem item, {bool deleteFileFromDisk = false}) {
     _bundleRunGen[item.uiId] = (_bundleRunGen[item.uiId] ?? 0) + 1;
     _bundleTokens.remove(item.uiId)?.cancel();
     if (item.taskKind == TaskKind.bundle && item.bundleDir != null) {
@@ -3229,6 +3267,23 @@ class DownloadController extends ChangeNotifier {
       unawaited(SecretVaultService.shared.deleteSecret(item.protectedUrlRef));
       item.protectedUrlRef = null;
     }
+    if (deleteFileFromDisk) {
+      final targets = <String>{
+        if (item.finalPath != null && item.finalPath!.isNotEmpty)
+          item.finalPath!,
+        '${item.saveDir}${Platform.pathSeparator}${item.lockedFilename ?? item.filename}',
+        '${item.saveDir}${Platform.pathSeparator}${item.lockedFilename ?? item.filename}.pak.${item.uiId}.part',
+        '${item.saveDir}${Platform.pathSeparator}${item.lockedFilename ?? item.filename}.pak.part',
+      };
+      for (final p in targets) {
+        try {
+          final f = File(p);
+          if (f.existsSync()) f.deleteSync();
+        } catch (_) {}
+      }
+    }
+    _speedHistory.remove(item.taskUuid);
+    _rowNotifiers.remove(item.taskUuid)?.dispose();
     _byUiId.remove(item.uiId);
     _byTaskUuid.remove(item.taskUuid);
     _items.removeWhere((e) => e.uiId == item.uiId);
@@ -3503,12 +3558,14 @@ class DownloadController extends ChangeNotifier {
                   item.expectedSha256 != null ? 'user_or_api' : null,
             );
           }
+          _recordSpeedSample(item);
           changed = true;
           break;
         case 'completed':
           item.status = DownloadItemStatus.completed;
           item.speedBps = 0;
           item.activeConnections = 0;
+          _speedHistory.remove(item.taskUuid);
           item.recoveryState = null;
           item.finalPath = ev['final_path']?.toString();
           if (item.finalPath != null) {
@@ -3612,10 +3669,13 @@ class DownloadController extends ChangeNotifier {
       }
     }
 
-    if (changed) notifyListeners();
     if (shouldSave) {
+      // Status/error/completion transitions always notify immediately.
+      notifyListeners();
       _saveState(immediate: true);
     } else if (changed) {
+      // Pure byte/speed progress ticks coalesce to ~6 Hz (P3-C).
+      _notifyProgressCoalesced();
       _saveState(immediate: false);
     }
   }
@@ -3992,6 +4052,11 @@ class DownloadController extends ChangeNotifier {
   void dispose() {
     _pollTimer?.cancel();
     _schedulerTimer?.cancel();
+    for (final n in _rowNotifiers.values) {
+      n.dispose();
+    }
+    _rowNotifiers.clear();
+    _speedHistory.clear();
     // Immediate writes already own their place in the queue. Only an
     // outstanding progress timer has changes that still need scheduling.
     if (_stateCoalesceTimer != null) unawaited(flushStateNow());

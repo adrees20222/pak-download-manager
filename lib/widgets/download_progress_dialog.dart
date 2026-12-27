@@ -8,7 +8,7 @@ import 'package:pak_download_manager/services/download_controller.dart';
 
 /// IDM-style live download progress window box with Pause, Cancel,
 /// Download in Background, and Open Main Window controls.
-class DownloadProgressDialog extends StatelessWidget {
+class DownloadProgressDialog extends StatefulWidget {
   final DownloadController controller;
   final int uiId;
   final bool fromShare;
@@ -41,7 +41,22 @@ class DownloadProgressDialog extends StatelessWidget {
     );
   }
 
+  @override
+  State<DownloadProgressDialog> createState() => _DownloadProgressDialogState();
+}
+
+class _DownloadProgressDialogState extends State<DownloadProgressDialog> {
+  DateTime _lastActionAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  bool _allowDebouncedTap() {
+    final now = DateTime.now();
+    if (now.difference(_lastActionAt).inMilliseconds < 350) return false;
+    _lastActionAt = now;
+    return true;
+  }
+
   Future<void> _confirmCancel(BuildContext context, DownloadItem item) async {
+    if (!_allowDebouncedTap()) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -62,8 +77,8 @@ class DownloadProgressDialog extends StatelessWidget {
       ),
     );
     if (confirmed == true && context.mounted) {
-      controller.pauseOrCancel(item);
-      controller.removeItem(item);
+      widget.controller.pauseOrCancel(item);
+      widget.controller.removeItem(item);
       Navigator.of(context).pop();
     }
   }
@@ -71,9 +86,9 @@ class DownloadProgressDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: controller,
+      listenable: widget.controller,
       builder: (context, _) {
-        final item = controller.findByUiId(uiId);
+        final item = widget.controller.findByUiId(widget.uiId);
         if (item == null) {
           return AlertDialog(
             title: const Text('Download'),
@@ -188,13 +203,17 @@ class DownloadProgressDialog extends StatelessWidget {
                   children: [
                     if (isRunning)
                       FilledButton.tonalIcon(
-                        onPressed: () => controller.pauseOrCancel(item),
+                        onPressed: () {
+                          if (!_allowDebouncedTap()) return;
+                          widget.controller.pauseOrCancel(item);
+                        },
                         icon: const Icon(Icons.pause_rounded, size: 18),
                         label: const Text('Pause'),
                       )
                     else if (isDone)
                       FilledButton.icon(
                         onPressed: () async {
+                          if (!_allowDebouncedTap()) return;
                           final path = item.finalPath ??
                               '${item.saveDir}${Platform.pathSeparator}${item.filename}';
                           if (await File(path).exists()) {
@@ -206,7 +225,10 @@ class DownloadProgressDialog extends StatelessWidget {
                       )
                     else
                       FilledButton.icon(
-                        onPressed: () => controller.resumeOrRetry(item),
+                        onPressed: () {
+                          if (!_allowDebouncedTap()) return;
+                          widget.controller.resumeOrRetry(item);
+                        },
                         icon: const Icon(Icons.play_arrow_rounded, size: 18),
                         label: const Text('Resume'),
                       ),
@@ -224,8 +246,9 @@ class DownloadProgressDialog extends StatelessWidget {
           actions: [
             TextButton(
               onPressed: () {
+                if (!_allowDebouncedTap()) return;
                 Navigator.of(context).pop();
-                if (fromShare && !isDone && Platform.isAndroid) {
+                if (widget.fromShare && !isDone && Platform.isAndroid) {
                   const MethodChannel('com.pakdm/share')
                       .invokeMethod('moveTaskToBack')
                       .catchError((_) {});
@@ -233,14 +256,17 @@ class DownloadProgressDialog extends StatelessWidget {
               },
               child: Text(isDone ? 'Close' : 'Download in Background'),
             ),
-            if (onOpenMainWindow != null)
+            if (widget.onOpenMainWindow != null)
               FilledButton.tonalIcon(
                 onPressed: () {
+                  if (!_allowDebouncedTap()) return;
                   Navigator.of(context).pop();
-                  onOpenMainWindow!(uiId);
+                  widget.onOpenMainWindow!(widget.uiId);
                 },
                 icon: const Icon(Icons.open_in_new_rounded, size: 18),
-                label: const Text('Open Main Window'),
+                label: Text(
+                  Platform.isAndroid ? 'View Downloads' : 'Open Main Window',
+                ),
               ),
           ],
         );

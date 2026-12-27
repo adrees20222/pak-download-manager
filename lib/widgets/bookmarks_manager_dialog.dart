@@ -226,32 +226,122 @@ class _BookmarksManagerDialogState extends State<BookmarksManagerDialog> {
         );
         final canReorder = _search.trim().isEmpty;
 
+        final mq = MediaQuery.of(context);
+        final narrow = mq.size.width < 480;
+        final textScale = mq.textScaler.scale(14) / 14.0;
+        final chromeReserve = (textScale > 1.35) ? 280.0 : 200.0;
+        final availH = (mq.size.height - mq.viewInsets.bottom - chromeReserve)
+            .clamp(140.0, 440.0);
+
         return AlertDialog(
-          title: Row(
+          insetPadding: EdgeInsets.symmetric(
+            horizontal: narrow ? 10 : 40,
+            vertical: narrow ? 8 : 24,
+          ),
+          titlePadding: EdgeInsets.fromLTRB(
+            narrow ? 14 : 24,
+            narrow ? 12 : 20,
+            narrow ? 14 : 24,
+            8,
+          ),
+          contentPadding: EdgeInsets.fromLTRB(
+            narrow ? 14 : 24,
+            4,
+            narrow ? 14 : 24,
+            8,
+          ),
+          // Audit #5 fix: separate title row and action toolbar so narrow
+          // mobile screens and 200% text scaling NEVER clip or overflow!
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.bookmarks_outlined),
-              const SizedBox(width: 8),
-              const Expanded(child: Text('Bookmarks Manager')),
-              IconButton(
-                tooltip: 'New Folder',
-                icon: const Icon(Icons.create_new_folder_outlined, size: 20),
-                onPressed: _promptCreateFolder,
+              Row(
+                children: [
+                  const Icon(Icons.bookmarks_outlined, size: 20),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'Bookmarks Manager',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
               ),
-              IconButton(
-                tooltip: 'Import HTML',
-                icon: const Icon(Icons.file_upload_outlined, size: 20),
-                onPressed: _importHtml,
-              ),
-              IconButton(
-                tooltip: 'Export HTML',
-                icon: const Icon(Icons.file_download_outlined, size: 20),
-                onPressed: _exportHtml,
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      ),
+                      onPressed: _promptCreateFolder,
+                      icon: const Icon(Icons.create_new_folder_outlined, size: 16),
+                      label: const Text(
+                        'New Folder',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  if (narrow)
+                    PopupMenuButton<String>(
+                      tooltip: 'Import / Export Bookmarks',
+                      padding: EdgeInsets.zero,
+                      icon: const Icon(Icons.more_vert_rounded),
+                      onSelected: (choice) {
+                        if (choice == 'import') {
+                          _importHtml();
+                        } else if (choice == 'export') {
+                          _exportHtml();
+                        }
+                      },
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(
+                          value: 'import',
+                          child: Row(
+                            children: [
+                              Icon(Icons.file_upload_outlined, size: 18),
+                              SizedBox(width: 8),
+                              Text('Import HTML'),
+                            ],
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'export',
+                          child: Row(
+                            children: [
+                              Icon(Icons.file_download_outlined, size: 18),
+                              SizedBox(width: 8),
+                              Text('Export HTML'),
+                            ],
+                          ),
+                        ),
+                      ],
+                    )
+                  else ...[
+                    IconButton(
+                      tooltip: 'Import HTML',
+                      icon: const Icon(Icons.file_upload_outlined, size: 20),
+                      onPressed: _importHtml,
+                    ),
+                    IconButton(
+                      tooltip: 'Export HTML',
+                      icon: const Icon(Icons.file_download_outlined, size: 20),
+                      onPressed: _exportHtml,
+                    ),
+                  ],
+                ],
               ),
             ],
           ),
           content: SizedBox(
-            width: 540,
-            height: 430,
+            width: narrow ? mq.size.width - 48 : 540,
+            height: availH,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [

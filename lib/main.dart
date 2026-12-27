@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:pak_download_manager/models/download_item.dart';
+import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/ipc_server.dart';
@@ -19,8 +20,10 @@ import 'package:pak_download_manager/services/update_service.dart';
 import 'package:pak_download_manager/services/url_router.dart';
 import 'package:pak_download_manager/services/url_sanitizer.dart';
 import 'package:pak_download_manager/services/wifi_handoff_service.dart';
+import 'package:pak_download_manager/theme/pakdm_theme.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/add_download_dialog.dart';
+import 'package:pak_download_manager/widgets/address_refresh_dialog.dart';
 import 'package:pak_download_manager/widgets/app_sidebar.dart';
 import 'package:pak_download_manager/widgets/batch_grabber_dialog.dart';
 import 'package:pak_download_manager/widgets/browser_tab_view.dart';
@@ -96,16 +99,8 @@ class PakDownloadManagerApp extends StatelessWidget {
     return MaterialApp(
       title: 'Pak Download Manager${AppProfile.debugLabel}',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorSchemeSeed: const Color(0xFF0E7C5B),
-        useMaterial3: true,
-        brightness: Brightness.light,
-      ),
-      darkTheme: ThemeData(
-        colorSchemeSeed: const Color(0xFF0E7C5B),
-        useMaterial3: true,
-        brightness: Brightness.dark,
-      ),
+      theme: PakDmTheme.lightTheme(),
+      darkTheme: PakDmTheme.darkTheme(),
       home: HomeScreen(startMinimized: startMinimized),
     );
   }
@@ -1143,6 +1138,241 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  void _viewAndHighlightDownload(int uiId) {
+    if (!mounted) return;
+    _highlightTimer?.cancel();
+    setState(() {
+      _mobileTabIndex = 0;
+      _showMobileDownloads = true;
+      _highlightedUiId = uiId;
+    });
+    _highlightTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted) setState(() => _highlightedUiId = null);
+    });
+  }
+
+  Future<void> _startAddressRefreshFor(DownloadItem item) async {
+    if (!AddressRefreshCoordinator.isEligibleForRefresh(
+      item,
+      featureEnabled: _controller.enableAddressRefresh,
+    )) {
+      return;
+    }
+    final coord = AddressRefreshCoordinator.shared;
+    if (coord.hasActiveSession && coord.activeSession?.taskUuid != item.taskUuid) {
+      final replace = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Replace Active Address Refresh?'),
+          content: Text(
+            'An address refresh is already active for "${coord.activeSession?.filename}". '
+            'Cancel it and start refreshing "${item.filename}" instead?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Keep Current'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Switch'),
+            ),
+          ],
+        ),
+      );
+      if (replace != true || !mounted) return;
+    }
+
+    if (item.status == DownloadItemStatus.running) {
+      final pauseOk = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Pause Download to Refresh Address?'),
+          content: Text(
+            '"${item.filename}" is currently running. Pause cleanly and preserve saved bytes before opening Refresh download address?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Keep Running'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Pause & Refresh'),
+            ),
+          ],
+        ),
+      );
+      if (pauseOk != true || !mounted) return;
+      final stillNeedsRefresh = await _controller.pauseForAddressRefresh(item);
+      if (!mounted) return;
+      if (!stillNeedsRefresh) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('"${item.filename}" already completed!')),
+        );
+        return;
+      }
+    }
+
+    final session = coord.startSession(item);
+    if (session.currentTargetPage != null && session.currentTargetPage!.isNotEmpty) {
+      setState(() {
+        _mobileTabIndex = 1;
+      });
+    } else {
+      await _showAddressRefreshSheet(session: session, item: item);
+    }
+  }
+
+  Future<void> _handleRecoveryCandidate(
+    AddressRefreshSession session,
+    CandidateCapture candidate,
+  ) async {
+    final item = _controller.findByTaskUuid(session.taskUuid);
+    final coord = AddressRefreshCoordinator.shared;
+    if (item == null || !coord.isSessionValid(session.sessionToken, currentItem: item)) {
+      coord.cancelSession();
+      return;
+    }
+
+    final suspectedSingleUse =
+        UrlRouter.classifyLocal(candidate.url).isSuspectedSingleUse;
+    final res = await _controller.probeRefreshCandidate(
+      item: item,
+      candidateUrl: candidate.url,
+      userAgent: candidate.userAgent,
+      referer: candidate.scopedReferer,
+      cookies: candidate.cookies,
+      suspectedSingleUse: suspectedSingleUse,
+    );
+    if (!mounted) {
+      final hid = (res['decision'] as Map?)?['held_stream_id'] as int?;
+      _controller.dropHeldCandidateStream(hid);
+      return;
+    }
+
+    final decision = res['decision'] as Map<String, dynamic>?;
+    final kind = decision?['decision']?.toString();
+    final hid = (decision?['held_stream_id'] as num?)?.toInt();
+
+    if (res['ok'] == true && kind == 'safe_auto_resume') {
+      final committed = await _controller.commitVerifiedRefreshAddress(
+        sessionToken: session.sessionToken,
+        item: item,
+        newUrl: candidate.url,
+        userAgent: candidate.userAgent,
+        referer: candidate.scopedReferer,
+        cookies: candidate.cookies,
+        newValidator: decision?['validator']?.toString(),
+        heldStreamId: hid,
+      );
+      if (!mounted) return;
+      if (committed) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 6),
+            content: Text(
+              'Address refreshed! Resuming "${item.filename}" from ${DownloadItem.formatBytes(item.downloadedBytes)}.',
+            ),
+            action: SnackBarAction(
+              label: 'View download',
+              onPressed: () => _viewAndHighlightDownload(item.uiId),
+            ),
+          ),
+        );
+        return;
+      }
+    }
+
+    _controller.dropHeldCandidateStream(hid);
+    coord.markNeedsDecision(
+      session.sessionToken,
+      (decision?['reason'] ?? res['error'] ?? 'Could not verify replacement link.')
+          .toString(),
+    );
+    await _showAddressRefreshSheet(
+      session: session,
+      item: item,
+      candidate: candidate,
+      probeResult: res,
+    );
+  }
+
+  Future<void> _showAddressRefreshSheet({
+    required AddressRefreshSession session,
+    required DownloadItem item,
+    CandidateCapture? candidate,
+    Map<String, dynamic>? probeResult,
+  }) async {
+    await AddressRefreshDialog.show(
+      context,
+      controller: _controller,
+      item: item,
+      session: session,
+      candidate: candidate,
+      probeResult: probeResult,
+      onChooseAnotherLink: () {
+        AddressRefreshCoordinator.shared.returnToBrowsing(session.sessionToken);
+        if (mounted) {
+          setState(() => _mobileTabIndex = 1);
+        }
+      },
+      onSubmitPastedUrl: (pastedUrl) async {
+        final manualCand = CandidateCapture(
+          sessionToken: session.sessionToken,
+          tabId: session.recoveryTabId ?? -1,
+          url: pastedUrl,
+          userAgent: item.userAgent,
+        );
+        AddressRefreshCoordinator.shared.returnToBrowsing(session.sessionToken);
+        if (AddressRefreshCoordinator.shared.beginVerifyingCandidate(manualCand)) {
+          await _handleRecoveryCandidate(session, manualCand);
+        }
+      },
+      onResumed: _viewAndHighlightDownload,
+    );
+  }
+
+  Future<void> _promptRemoveItem(DownloadItem item) async {
+    if (!_controller.confirmDelete && item.downloadedBytes == 0) {
+      _controller.removeItem(item);
+      return;
+    }
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove Download'),
+        content: Text(
+          'Choose how to remove "${item.filename}" '
+          '(${DownloadItem.formatBytes(item.downloadedBytes)} saved).',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.of(ctx).pop('list'),
+            child: const Text('Remove from list'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop('disk'),
+            child: const Text('Delete file from disk'),
+          ),
+        ],
+      ),
+    );
+    if (choice == 'list') {
+      _controller.removeItem(item, deleteFileFromDisk: false);
+    } else if (choice == 'disk') {
+      _controller.removeItem(item, deleteFileFromDisk: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -1630,6 +1860,46 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                         unawaited(_routeUserInput(t));
                                       },
                                     ),
+                                    ValueListenableBuilder<TextEditingValue>(
+                                      valueListenable: _homeQuickUrlCtrl,
+                                      builder: (context, val, _) {
+                                        final txt = val.text.trim();
+                                        if (txt.isEmpty) {
+                                          return const SizedBox.shrink();
+                                        }
+                                        final routed = UrlRouter.classifyLocal(txt);
+                                        final icon = switch (routed.kind) {
+                                          UrlRouteKind.directFile ||
+                                          UrlRouteKind.pixeldrain =>
+                                            Icons.file_download_outlined,
+                                          UrlRouteKind.magnetOrTorrent =>
+                                            Icons.hub_outlined,
+                                          UrlRouteKind.socialMedia ||
+                                          UrlRouteKind.adaptiveStream =>
+                                            routed.isPlaylist
+                                                ? Icons.playlist_play_rounded
+                                                : Icons.smart_display_outlined,
+                                          UrlRouteKind.webPage ||
+                                          UrlRouteKind.ambiguousUrl =>
+                                            Icons.public_rounded,
+                                          UrlRouteKind.webSearch =>
+                                            Icons.search_rounded,
+                                          UrlRouteKind.invalidInput =>
+                                            Icons.block_rounded,
+                                        };
+                                        return Padding(
+                                          padding: const EdgeInsets.only(top: 8),
+                                          child: Chip(
+                                            visualDensity: VisualDensity.compact,
+                                            avatar: Icon(icon, size: 16),
+                                            label: Text(
+                                              routed.hintLabel,
+                                              style: const TextStyle(fontSize: 12),
+                                            ),
+                                          ),
+                                        );
+                                      },
+                                    ),
                                     const SizedBox(height: 12),
                                     Row(
                                       mainAxisAlignment:
@@ -1855,7 +2125,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   onOpenFolder: _openContainingFolder,
                                   onRetryFailed: (item) =>
                                       unawaited(_controller.retryFailedBundleAssets(item)),
-                                  onDelete: _controller.removeItem,
+                                  onDelete: _promptRemoveItem,
+                                  enableAddressRefresh:
+                                      _controller.enableAddressRefresh,
+                                  onRefreshAddress: _startAddressRefreshFor,
                                   onOpenInBrowser: (item) {
                                     final targetUrl = item.sourcePageUrl ??
                                         item.referer ??
@@ -1870,9 +2143,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               padding: const EdgeInsets.fromLTRB(16, 8, 16, 88),
                               itemCount: items.length,
                               itemBuilder: (_, idx) => _DownloadCard(
+                                key: ValueKey(items[idx].taskUuid),
                                 item: items[idx],
                                 proMode: _controller.proMode,
                                 highlighted: items[idx].uiId == _highlightedUiId,
+                                enableAddressRefresh:
+                                    _controller.enableAddressRefresh,
+                                speedHistory: _controller
+                                    .speedHistoryFor(items[idx].taskUuid),
                                 onPause: () =>
                                     _controller.pauseOrCancel(items[idx]),
                                 onResume: () {
@@ -1906,16 +2184,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                   _controller.retryFailedBundleAssets(items[idx]),
                                 ),
                                 onRefreshLink: () {
-                                  final target = items[idx].sourcePageUrl ??
-                                      items[idx].referer ??
-                                      items[idx].url;
-                                  setState(() {
-                                    _browserUrl = target;
-                                    _mobileTabIndex = 1;
-                                  });
+                                  if (AddressRefreshCoordinator.isEligibleForRefresh(
+                                    items[idx],
+                                    featureEnabled:
+                                        _controller.enableAddressRefresh,
+                                  )) {
+                                    unawaited(_startAddressRefreshFor(items[idx]));
+                                  } else {
+                                    final target = items[idx].sourcePageUrl ??
+                                        items[idx].referer ??
+                                        items[idx].url;
+                                    setState(() {
+                                      _browserUrl = target;
+                                      _mobileTabIndex = 1;
+                                    });
+                                  }
                                 },
                                 onDelete: () =>
-                                    _controller.removeItem(items[idx]),
+                                    unawaited(_promptRemoveItem(items[idx])),
+                                onDeleteWithFile: () => _controller.removeItem(
+                                  items[idx],
+                                  deleteFileFromDisk: true,
+                                ),
                               ),
                             ),
                     ),
@@ -1943,6 +2233,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     BrowserTabView(
                       controller: _controller,
                       initialUrl: _browserUrl,
+                      onViewDownload: _viewAndHighlightDownload,
+                      onRecoveryCandidateCaptured: _handleRecoveryCandidate,
+                      onPasteRecoveryUrl: (session) async {
+                        final item = _controller.findByTaskUuid(session.taskUuid);
+                        if (item != null && mounted) {
+                          await _showAddressRefreshSheet(
+                            session: session,
+                            item: item,
+                          );
+                        }
+                      },
                     ),
                     if (!isWide)
                       ListView(
@@ -2130,10 +2431,12 @@ class _EmptyState extends StatelessWidget {
   }
 }
 
-class _DownloadCard extends StatelessWidget {
+class _DownloadCard extends StatefulWidget {
   final DownloadItem item;
   final bool proMode;
   final bool highlighted;
+  final bool enableAddressRefresh;
+  final List<int> speedHistory;
   final VoidCallback onPause;
   final VoidCallback onResume;
   final VoidCallback onOpen;
@@ -2141,11 +2444,15 @@ class _DownloadCard extends StatelessWidget {
   final VoidCallback? onRetryFailed;
   final VoidCallback onRefreshLink;
   final VoidCallback onDelete;
+  final VoidCallback? onDeleteWithFile;
 
   const _DownloadCard({
+    super.key,
     required this.item,
     required this.proMode,
     this.highlighted = false,
+    this.enableAddressRefresh = true,
+    this.speedHistory = const [],
     required this.onPause,
     required this.onResume,
     required this.onOpen,
@@ -2153,160 +2460,303 @@ class _DownloadCard extends StatelessWidget {
     this.onRetryFailed,
     required this.onRefreshLink,
     required this.onDelete,
+    this.onDeleteWithFile,
   });
 
   @override
+  State<_DownloadCard> createState() => _DownloadCardState();
+}
+
+class _DownloadCardState extends State<_DownloadCard> {
+  bool _expanded = false;
+
+  @override
   Widget build(BuildContext context) {
+    final item = widget.item;
     final progress = item.progress;
     final totalText = item.totalBytes != null
         ? DownloadItem.formatBytes(item.totalBytes!)
         : 'Unknown size';
     final doneText = DownloadItem.formatBytes(item.downloadedBytes);
     final cs = Theme.of(context).colorScheme;
+    final reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final canRefresh = AddressRefreshCoordinator.isEligibleForRefresh(
+      item,
+      featureEnabled: widget.enableAddressRefresh,
+    );
 
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
-      color: highlighted ? cs.primaryContainer.withValues(alpha: 0.45) : null,
-      shape: highlighted
+      color: widget.highlighted ? cs.primaryContainer.withValues(alpha: 0.45) : null,
+      shape: widget.highlighted
           ? RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(PakDmTheme.radiusMd),
               side: BorderSide(color: cs.primary, width: 1.5),
             )
           : null,
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    item.filename,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(PakDmTheme.radiusMd),
+        onTap: () => setState(() => _expanded = !_expanded),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      item.filename,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                _StatusBadge(status: item.status),
-              ],
-            ),
-            const SizedBox(height: 4),
-            if (proMode) ...[
-              Text(
-                item.url,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodySmall,
+                  const SizedBox(width: 8),
+                  _StatusBadge(status: item.status),
+                ],
               ),
+              const SizedBox(height: 4),
+              if (widget.proMode) ...[
+                Text(
+                  item.safeDisplayUrl,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 8),
+              ],
+              LinearProgressIndicator(
+                value: item.status == DownloadItemStatus.running
+                    ? progress
+                    : (progress ?? 0.0),
+                color: item.status == DownloadItemStatus.failed
+                    ? cs.error
+                    : null,
+                borderRadius: BorderRadius.circular(4),
+              ),
+              if (widget.proMode && item.segments.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                SizedBox(
+                  height: 6,
+                  child: Row(
+                    children: item.segments.map((seg) {
+                      return Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 1),
+                          child: LinearProgressIndicator(
+                            value: seg.fraction,
+                            minHeight: 6,
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ],
               const SizedBox(height: 8),
-            ],
-            LinearProgressIndicator(
-              value: item.status == DownloadItemStatus.running
-                  ? progress
-                  : (progress ?? 0.0),
-              color: item.status == DownloadItemStatus.failed
-                  ? Theme.of(context).colorScheme.error
-                  : null,
-            ),
-            if (proMode && item.segments.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              SizedBox(
-                height: 6,
-                child: Row(
-                  children: item.segments.map((seg) {
-                    return Expanded(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 1),
-                        child: LinearProgressIndicator(
-                          value: seg.fraction,
-                          minHeight: 6,
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      widget.proMode
+                          ? (item.taskKind == TaskKind.bundle
+                              ? '${item.bundleAssetsDone} / ${item.bundleAssetsTotal} resources  •  $doneText${item.status == DownloadItemStatus.running ? '  •  ${DownloadItem.formatBytes(item.speedBps)}/s' : ''}'
+                              : (item.status == DownloadItemStatus.running
+                                  ? '$doneText / $totalText  •  ${DownloadItem.formatBytes(item.speedBps)}/s  •  ETA ${item.etaText}  •  ${item.activeConnections} conns'
+                                  : item.error != null
+                                      ? item.error!
+                                      : '$doneText / $totalText  •  ${item.category.label}'))
+                          : (item.error != null
+                              ? item.error!
+                              : (item.taskKind == TaskKind.bundle
+                                  ? '${item.bundleAssetsDone}/${item.bundleAssetsTotal} resources • $doneText'
+                                  : '$doneText / $totalText${progress != null ? ' (${(progress * 100).toStringAsFixed(0)}%)' : ''}')),
+                      style: Theme.of(context).textTheme.bodySmall,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (item.status == DownloadItemStatus.running)
+                    IconButton(
+                      tooltip: 'Pause',
+                      onPressed: widget.onPause,
+                      icon: const Icon(Icons.pause_rounded),
+                    )
+                  else if (item.status == DownloadItemStatus.completed) ...[
+                    if (item.taskKind == TaskKind.bundle &&
+                        item.bundleAssetsFailed > 0 &&
+                        widget.onRetryFailed != null)
+                      IconButton(
+                        tooltip: 'Retry Failed Resources (${item.bundleAssetsFailed})',
+                        onPressed: widget.onRetryFailed,
+                        icon: const Icon(Icons.refresh_rounded),
+                      ),
+                    IconButton(
+                      tooltip: item.taskKind == TaskKind.bundle
+                          ? 'Open Offline Bundle'
+                          : 'Open file',
+                      onPressed: widget.onOpen,
+                      icon: const Icon(Icons.play_circle_outline_rounded),
+                    ),
+                    IconButton(
+                      tooltip: 'Open folder',
+                      onPressed: widget.onOpenFolder,
+                      icon: const Icon(Icons.folder_open_rounded),
+                    ),
+                  ] else ...[
+                    if (canRefresh || item.status == DownloadItemStatus.failed)
+                      IconButton(
+                        tooltip: canRefresh
+                            ? 'Refresh download address'
+                            : 'Open in Built-in Browser',
+                        onPressed: widget.onRefreshLink,
+                        icon: Icon(
+                          canRefresh
+                              ? Icons.refresh_rounded
+                              : Icons.travel_explore_rounded,
                         ),
                       ),
-                    );
-                  }).toList(),
+                    IconButton(
+                      tooltip: 'Resume / Retry',
+                      onPressed: widget.onResume,
+                      icon: const Icon(Icons.play_arrow_rounded),
+                    ),
+                  ],
+                  IconButton(
+                    tooltip: 'Remove',
+                    onPressed: widget.onDelete,
+                    icon: const Icon(Icons.delete_outline),
+                  ),
+                ],
+              ),
+              AnimatedCrossFade(
+                duration: reduceMotion
+                    ? Duration.zero
+                    : const Duration(milliseconds: 180),
+                crossFadeState: _expanded
+                    ? CrossFadeState.showSecond
+                    : CrossFadeState.showFirst,
+                firstChild: const SizedBox.shrink(),
+                secondChild: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Divider(height: 12),
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 6,
+                        children: [
+                          Text(
+                            'Host: ${item.safeHost.isEmpty ? 'Local' : item.safeHost}',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          Text(
+                            'Connections: ${item.activeConnections}/${item.maxConnections}',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          Text(
+                            'Integrity: ${switch (item.integrityStatus) {
+                              'verified' => 'SHA-256 Verified',
+                              'quarantined' => 'Quarantined',
+                              _ => 'Unverified',
+                            }}',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          if (item.recoveryState != null)
+                            Text(
+                              'Recovery: ${item.recoveryState}',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(color: cs.primary),
+                            ),
+                        ],
+                      ),
+                      if (widget.speedHistory.length >= 2) ...[
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          height: 36,
+                          width: double.infinity,
+                          child: CustomPaint(
+                            painter: _SpeedSparklinePainter(
+                              samples: widget.speedHistory,
+                              color: cs.primary,
+                            ),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          if (canRefresh)
+                            OutlinedButton.icon(
+                              onPressed: widget.onRefreshLink,
+                              icon: const Icon(Icons.refresh_rounded, size: 16),
+                              label: const Text('Refresh download address'),
+                            ),
+                          OutlinedButton.icon(
+                            onPressed: widget.onDelete,
+                            icon: const Icon(Icons.remove_circle_outline, size: 16),
+                            label: const Text('Remove from list'),
+                          ),
+                          if (widget.onDeleteWithFile != null)
+                            TextButton.icon(
+                              onPressed: widget.onDeleteWithFile,
+                              icon: Icon(Icons.delete_forever_outlined,
+                                  size: 16, color: cs.error),
+                              label: Text('Delete file',
+                                  style: TextStyle(color: cs.error)),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    proMode
-                        ? (item.taskKind == TaskKind.bundle
-                            ? '${item.bundleAssetsDone} / ${item.bundleAssetsTotal} resources  •  $doneText${item.status == DownloadItemStatus.running ? '  •  ${DownloadItem.formatBytes(item.speedBps)}/s' : ''}'
-                            : (item.status == DownloadItemStatus.running
-                                ? '$doneText / $totalText  •  ${DownloadItem.formatBytes(item.speedBps)}/s  •  ETA ${item.etaText}  •  ${item.activeConnections} conns'
-                                : item.error != null
-                                    ? item.error!
-                                    : '$doneText / $totalText  •  ${item.category.label}'))
-                        : (item.error != null
-                            ? item.error!
-                            : (item.taskKind == TaskKind.bundle
-                                ? '${item.bundleAssetsDone}/${item.bundleAssetsTotal} resources • $doneText'
-                                : '$doneText / $totalText${progress != null ? ' (${(progress * 100).toStringAsFixed(0)}%)' : ''}')),
-                    style: Theme.of(context).textTheme.bodySmall,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                if (item.status == DownloadItemStatus.running)
-                  IconButton(
-                    tooltip: 'Pause',
-                    onPressed: onPause,
-                    icon: const Icon(Icons.pause_rounded),
-                  )
-                else if (item.status == DownloadItemStatus.completed) ...[
-                  if (item.taskKind == TaskKind.bundle &&
-                      item.bundleAssetsFailed > 0 &&
-                      onRetryFailed != null)
-                    IconButton(
-                      tooltip: 'Retry Failed Resources (${item.bundleAssetsFailed})',
-                      onPressed: onRetryFailed,
-                      icon: const Icon(Icons.refresh_rounded),
-                    ),
-                  IconButton(
-                    tooltip: item.taskKind == TaskKind.bundle
-                        ? 'Open Offline Bundle'
-                        : 'Open file',
-                    onPressed: onOpen,
-                    icon: const Icon(Icons.play_circle_outline_rounded),
-                  ),
-                  IconButton(
-                    tooltip: 'Open folder',
-                    onPressed: onOpenFolder,
-                    icon: const Icon(Icons.folder_open_rounded),
-                  ),
-                ] else ...[
-                  if (item.status == DownloadItemStatus.failed)
-                    IconButton(
-                      tooltip: 'Refresh Dead Link in Browser',
-                      onPressed: onRefreshLink,
-                      icon: const Icon(Icons.travel_explore_rounded),
-                    ),
-                  IconButton(
-                    tooltip: 'Resume / Retry',
-                    onPressed: onResume,
-                    icon: const Icon(Icons.play_arrow_rounded),
-                  ),
-                ],
-                IconButton(
-                  tooltip: 'Remove',
-                  onPressed: onDelete,
-                  icon: const Icon(Icons.delete_outline),
-                ),
-              ],
-            ),
-          ],
+          ),
         ),
       ),
     );
   }
+}
+
+class _SpeedSparklinePainter extends CustomPainter {
+  final List<int> samples;
+  final Color color;
+  const _SpeedSparklinePainter({required this.samples, required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (samples.length < 2 || size.width <= 0 || size.height <= 0) return;
+    final maxVal = samples.reduce((a, b) => a > b ? a : b).clamp(1, 1 << 60);
+    final path = Path();
+    for (var i = 0; i < samples.length; i++) {
+      final x = (i / (samples.length - 1)) * size.width;
+      final y = size.height - ((samples[i] / maxVal) * (size.height - 4)) - 2;
+      if (i == 0) {
+        path.moveTo(x, y);
+      } else {
+        path.lineTo(x, y);
+      }
+    }
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 1.8
+      ..style = PaintingStyle.stroke;
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _SpeedSparklinePainter oldDelegate) =>
+      oldDelegate.samples != samples || oldDelegate.color != color;
 }
 
 class _StatusBadge extends StatelessWidget {
@@ -2315,22 +2765,30 @@ class _StatusBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final (label, color) = switch (status) {
-      DownloadItemStatus.running => ('Running', Colors.green),
-      DownloadItemStatus.paused => ('Paused', Colors.orange),
-      DownloadItemStatus.completed => ('Done', Colors.teal),
-      DownloadItemStatus.failed => ('Failed', Colors.red),
-      DownloadItemStatus.queued => ('Queued', Colors.blueGrey),
-    };
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(fontSize: 12, color: color, fontWeight: FontWeight.w600),
+    final vis = PakDmTheme.statusVisual(status, Theme.of(context).colorScheme);
+    return Semantics(
+      label: 'Status ${vis.label}',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        decoration: BoxDecoration(
+          color: vis.color.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(vis.icon, size: 13, color: vis.color),
+            const SizedBox(width: 4),
+            Text(
+              vis.label,
+              style: TextStyle(
+                fontSize: 12,
+                color: vis.color,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -2340,24 +2798,28 @@ class _DesktopDownloadTable extends StatelessWidget {
   final List<DownloadItem> items;
   final bool proMode;
   final int? highlightedUiId;
+  final bool enableAddressRefresh;
   final ValueChanged<DownloadItem> onPause;
   final ValueChanged<DownloadItem> onResume;
   final ValueChanged<DownloadItem> onOpen;
   final ValueChanged<DownloadItem> onOpenFolder;
   final ValueChanged<DownloadItem>? onRetryFailed;
   final ValueChanged<DownloadItem> onDelete;
+  final ValueChanged<DownloadItem>? onRefreshAddress;
   final ValueChanged<DownloadItem>? onOpenInBrowser;
 
   const _DesktopDownloadTable({
     required this.items,
     required this.proMode,
     this.highlightedUiId,
+    this.enableAddressRefresh = true,
     required this.onPause,
     required this.onResume,
     required this.onOpen,
     required this.onOpenFolder,
     this.onRetryFailed,
     required this.onDelete,
+    this.onRefreshAddress,
     this.onOpenInBrowser,
   });
 
@@ -2443,7 +2905,7 @@ class _DesktopDownloadTable extends StatelessWidget {
                       ),
                     ),
                   const SizedBox(
-                    width: 148,
+                    width: 168,
                     child: Text(
                       'Actions',
                       textAlign: TextAlign.right,
@@ -2466,12 +2928,18 @@ class _DesktopDownloadTable extends StatelessWidget {
                   final item = items[idx];
                   final isRunning = item.status == DownloadItemStatus.running;
                   final isDone = item.status == DownloadItemStatus.completed;
+                  final canRefresh =
+                      AddressRefreshCoordinator.isEligibleForRefresh(
+                    item,
+                    featureEnabled: enableAddressRefresh,
+                  );
                   final totalStr = item.totalBytes != null
                       ? DownloadItem.formatBytes(item.totalBytes!)
                       : 'Unknown';
                   final pct = ((item.progress ?? 0) * 100).toStringAsFixed(0);
                   final isHighlighted = item.uiId == highlightedUiId;
                   return InkWell(
+                    key: ValueKey(item.taskUuid),
                     onDoubleTap: isDone ? () => onOpen(item) : null,
                     child: Container(
                       color: isHighlighted
@@ -2507,7 +2975,7 @@ class _DesktopDownloadTable extends StatelessWidget {
                                             fontSize: 13),
                                       ),
                                       Text(
-                                        item.error ?? item.url,
+                                        item.error ?? item.safeDisplayUrl,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
@@ -2581,19 +3049,27 @@ class _DesktopDownloadTable extends StatelessWidget {
                               ),
                             ),
                           SizedBox(
-                            width: 148,
+                            width: 168,
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.end,
                               children: [
-                                if (isRunning)
+                                if (isRunning) ...[
                                   IconButton(
                                     tooltip: 'Pause',
                                     iconSize: 18,
                                     visualDensity: VisualDensity.compact,
                                     onPressed: () => onPause(item),
                                     icon: const Icon(Icons.pause_rounded),
-                                  )
-                                else if (isDone) ...[
+                                  ),
+                                  if (canRefresh && onRefreshAddress != null)
+                                    IconButton(
+                                      tooltip: 'Refresh download address',
+                                      iconSize: 18,
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () => onRefreshAddress!(item),
+                                      icon: const Icon(Icons.refresh_rounded),
+                                    ),
+                                ] else if (isDone) ...[
                                   if (item.taskKind == TaskKind.bundle &&
                                       item.bundleAssetsFailed > 0 &&
                                       onRetryFailed != null)
@@ -2615,7 +3091,15 @@ class _DesktopDownloadTable extends StatelessWidget {
                                     icon: const Icon(Icons.play_circle_outline),
                                   ),
                                 ] else ...[
-                                  if (item.status == DownloadItemStatus.failed &&
+                                  if (canRefresh && onRefreshAddress != null)
+                                    IconButton(
+                                      tooltip: 'Refresh download address',
+                                      iconSize: 18,
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () => onRefreshAddress!(item),
+                                      icon: const Icon(Icons.refresh_rounded),
+                                    )
+                                  else if (item.status == DownloadItemStatus.failed &&
                                       onOpenInBrowser != null)
                                     IconButton(
                                       tooltip: 'Open in Built-in Browser',
@@ -2640,7 +3124,7 @@ class _DesktopDownloadTable extends StatelessWidget {
                                   icon: const Icon(Icons.folder_open_outlined),
                                 ),
                                 IconButton(
-                                  tooltip: 'Delete',
+                                  tooltip: 'Remove',
                                   iconSize: 18,
                                   visualDensity: VisualDensity.compact,
                                   onPressed: () => onDelete(item),
