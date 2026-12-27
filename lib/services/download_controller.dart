@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/models/download_item.dart';
+import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/desktop_window_service.dart';
@@ -1081,6 +1082,7 @@ class DownloadController extends ChangeNotifier {
     String? expectedSha256,
     String? audioUrl,
     String? sourcePageUrl,
+    String? fallbackPageUrl,
     String? ytDlpFormat,
     String? userAgent,
     String? referer,
@@ -1171,11 +1173,18 @@ class DownloadController extends ChangeNotifier {
         ? baseName
         : await resolveUniqueFilenameAsync(dir, baseName, reservedNames: reserved);
 
+    final isMediaPage = sourcePageUrl != null &&
+        sourcePageUrl.trim().isNotEmpty &&
+        MediaService.isMediaSiteUrl(sourcePageUrl);
     final inferredKind = isTorrent
         ? TaskKind.torrent
-        : ((sourcePageUrl != null && sourcePageUrl.trim().isNotEmpty) ||
+        : (isMediaPage ||
+                (ytDlpFormat != null && ytDlpFormat.trim().isNotEmpty) ||
+                (audioUrl != null && audioUrl.trim().isNotEmpty) ||
                 lowerUrl.contains('.m3u8') ||
-                lowerUrl.contains('.mpd'))
+                lowerUrl.contains('.mpd') ||
+                lowerUrl.contains('hls_playlist') ||
+                lowerUrl.contains('manifest/hls'))
             ? TaskKind.media
             : TaskKind.http;
 
@@ -1196,6 +1205,9 @@ class DownloadController extends ChangeNotifier {
       sourcePageUrl: sourcePageUrl?.trim().isEmpty == true
           ? null
           : sourcePageUrl?.trim(),
+      fallbackPageUrl: fallbackPageUrl?.trim().isEmpty == true
+          ? null
+          : UrlSanitizer.sanitizeRecoveryPageUrl(fallbackPageUrl),
       ytDlpFormat:
           ytDlpFormat?.trim().isEmpty == true ? null : ytDlpFormat?.trim(),
       userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
@@ -1241,6 +1253,7 @@ class DownloadController extends ChangeNotifier {
     String? expectedSha256,
     String? audioUrl,
     String? sourcePageUrl,
+    String? fallbackPageUrl,
     String? ytDlpFormat,
     String? userAgent,
     String? referer,
@@ -1326,6 +1339,9 @@ class DownloadController extends ChangeNotifier {
       sourcePageUrl: sourcePageUrl?.trim().isEmpty == true
           ? null
           : sourcePageUrl?.trim(),
+      fallbackPageUrl: fallbackPageUrl?.trim().isEmpty == true
+          ? null
+          : UrlSanitizer.sanitizeRecoveryPageUrl(fallbackPageUrl),
       ytDlpFormat:
           ytDlpFormat?.trim().isEmpty == true ? null : ytDlpFormat?.trim(),
       userAgent: userAgent?.trim().isEmpty == true ? null : userAgent?.trim(),
@@ -2725,6 +2741,41 @@ class DownloadController extends ChangeNotifier {
   Future<void> _startDartDownload(DownloadItem item) =>
       _startDartDownloadUrl(item, item.url);
 
+  /// Durably pauses a running HTTP/SAF task before opening Refresh Download
+  /// Address, waiting for the native flush/checkpoint and verifying the task
+  /// did not already complete in the meantime (P2-A).
+  Future<bool> pauseForAddressRefresh(DownloadItem item) async {
+    if (item.status == DownloadItemStatus.completed) return false;
+    if (item.status == DownloadItemStatus.running) {
+      pauseOrCancel(item);
+      // Give the native engine up to 1.5s to flush sync_data() & commit SQLite checkpoint.
+      for (var i = 0; i < 15; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await _drainEngineEvents();
+        if (item.status == DownloadItemStatus.completed) return false;
+        if (item.status != DownloadItemStatus.running &&
+            item.activeConnections == 0) {
+          break;
+        }
+      }
+      await flushStateNow();
+    }
+    return item.status != DownloadItemStatus.completed;
+  }
+
+  /// Toggles the Refresh Download Address feature switch. Turning it off
+  /// cleanly invalidates any active recovery session without affecting ordinary
+  /// resume or saved partial files.
+  void setEnableAddressRefresh(bool enabled) {
+    if (enableAddressRefresh == enabled) return;
+    enableAddressRefresh = enabled;
+    if (!enabled) {
+      AddressRefreshCoordinator.shared.onFeatureSwitchDisabled();
+    }
+    notifyListeners();
+    _saveState();
+  }
+
   void pauseOrCancel(DownloadItem item) {
     _dartCancelFlags[item.uiId] = true;
     if (item.taskKind == TaskKind.bundle) {
@@ -2927,6 +2978,7 @@ class DownloadController extends ChangeNotifier {
       _ffi.cancelDownload(item.engineId!);
     }
     _ffi.deleteTask(item.uiId);
+    AddressRefreshCoordinator.shared.onTaskDeletedOrCompleted(item.taskUuid);
     if (item.protectedUrlRef != null) {
       unawaited(SecretVaultService.shared.deleteSecret(item.protectedUrlRef));
       item.protectedUrlRef = null;
@@ -2986,6 +3038,7 @@ class DownloadController extends ChangeNotifier {
   void clearCompleted() {
     for (final it in _items) {
       if (it.status == DownloadItemStatus.completed) {
+        AddressRefreshCoordinator.shared.onTaskDeletedOrCompleted(it.taskUuid);
         if (it.protectedUrlRef != null) {
           unawaited(SecretVaultService.shared.deleteSecret(it.protectedUrlRef));
           it.protectedUrlRef = null;
@@ -3234,6 +3287,7 @@ class DownloadController extends ChangeNotifier {
           if (UrlSanitizer.isLikelySignedOrSensitive(item.url)) {
             item.url = UrlSanitizer.redactForDisplay(item.url);
           }
+          AddressRefreshCoordinator.shared.onTaskDeletedOrCompleted(item.taskUuid);
           _notifyAndroidGallery(item.finalPath);
           if (item.audioUrl != null && item.audioUrl!.isNotEmpty) {
             _muxAudioIfNeeded(item);

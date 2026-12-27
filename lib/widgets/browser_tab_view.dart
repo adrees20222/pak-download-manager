@@ -5,6 +5,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:pak_download_manager/models/download_item.dart';
+import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/bookmarks_service.dart';
 import 'package:pak_download_manager/services/browser_sniffer_service.dart';
@@ -25,8 +27,10 @@ class _BrowserTabState {
   String url; // empty = Browser Home / Speed-Dial Page
   String title;
   bool isOfflineBundle;
+  bool isPrivate;
   InAppWebViewController? webCtrl;
   final List<SniffedMedia> detected = [];
+  final RecoveryPageSlots recoverySlots = RecoveryPageSlots();
   bool loading = false;
   double progress = 0;
   Future<void> scriptWork = Future.value();
@@ -36,7 +40,12 @@ class _BrowserTabState {
     this.url = '',
     this.title = 'Home',
     this.isOfflineBundle = false,
-  });
+    this.isPrivate = false,
+  }) {
+    if (url.isNotEmpty && !isOfflineBundle) {
+      recoverySlots.recordTopLevelNavigation(url);
+    }
+  }
 }
 
 /// Real Multi-Tab Built-In Chromium Browser with a clean Browser Home / Speed-Dial Page.
@@ -45,6 +54,9 @@ class BrowserTabView extends StatefulWidget {
     super.key,
     required this.controller,
     this.initialUrl,
+    this.onViewDownload,
+    this.onRecoveryCandidateCaptured,
+    this.onPasteRecoveryUrl,
   });
 
   /// Test-only override so responsive toolbar layout tests run on Linux CI runners.
@@ -53,6 +65,12 @@ class BrowserTabView extends StatefulWidget {
 
   final DownloadController controller;
   final String? initialUrl;
+  final void Function(int uiId)? onViewDownload;
+  final Future<void> Function(
+    AddressRefreshSession session,
+    CandidateCapture candidate,
+  )? onRecoveryCandidateCaptured;
+  final Future<void> Function(AddressRefreshSession session)? onPasteRecoveryUrl;
 
   @override
   State<BrowserTabView> createState() => _BrowserTabViewState();
@@ -262,6 +280,20 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     return confirmed == true;
   }
   final BookmarksService _bookmarksService = BookmarksService.shared;
+  final AddressRefreshCoordinator _refreshCoordinator =
+      AddressRefreshCoordinator.shared;
+
+  void _onRefreshCoordinatorChanged() {
+    if (!mounted) return;
+    final session = _refreshCoordinator.activeSession;
+    if (session != null && session.recoveryTabId == null) {
+      final target = session.currentTargetPage ?? '';
+      final tabId = _openInNewTab(target);
+      _refreshCoordinator.bindRecoveryTab(session.sessionToken, tabId);
+      return;
+    }
+    setState(() {});
+  }
 
   @override
   void initState() {
@@ -269,6 +301,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     WidgetsBinding.instance.addObserver(this);
     _bookmarksService.init();
     _shieldService.init();
+    _refreshCoordinator.addListener(_onRefreshCoordinatorChanged);
     final startUrl = (widget.initialUrl ?? '').trim();
     final isOffline = startUrl.toLowerCase().startsWith('file://');
     _tabs.add(_BrowserTabState(
@@ -278,6 +311,12 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
       isOfflineBundle: isOffline,
     ));
     _urlCtrl.text = startUrl;
+    final pendingSession = _refreshCoordinator.activeSession;
+    if (pendingSession != null && pendingSession.recoveryTabId == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _onRefreshCoordinatorChanged();
+      });
+    }
     if (!kIsWeb &&
         Platform.isWindows &&
         !Platform.environment.containsKey('FLUTTER_TEST')) {
@@ -315,6 +354,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
 
   @override
   void dispose() {
+    _refreshCoordinator.removeListener(_onRefreshCoordinatorChanged);
     _counterFlushTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _urlCtrl.dispose();
@@ -323,28 +363,34 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
 
   _BrowserTabState get _activeTab => _tabs[_activeIndex];
 
-  void _openInNewTab([String url = '']) {
+  int _openInNewTab([String url = '', bool isPrivate = false]) {
     final isOffline = url.trim().toLowerCase().startsWith('file://');
     if (Platform.isAndroid && _tabs.isNotEmpty) {
       _activeTab.webCtrl?.pause().catchError((_) {});
     }
+    final newTab = _BrowserTabState(
+      id: _nextTabId++,
+      url: url,
+      title: isPrivate
+          ? (url.isEmpty ? 'Private Tab' : 'Private · Loading...')
+          : (url.isEmpty
+              ? 'PakDM Browser'
+              : (isOffline ? 'Offline Study Bundle' : 'Loading...')),
+      isOfflineBundle: isOffline,
+      isPrivate: isPrivate,
+    );
     setState(() {
-      _tabs.add(_BrowserTabState(
-        id: _nextTabId++,
-        url: url,
-        title: url.isEmpty
-            ? 'PakDM Browser'
-            : (isOffline ? 'Offline Study Bundle' : 'Loading...'),
-        isOfflineBundle: isOffline,
-      ));
+      _tabs.add(newTab);
       _activeIndex = _tabs.length - 1;
       _urlCtrl.text = url;
     });
+    return newTab.id;
   }
 
   void _closeTab(int index) {
     final previous = _activeTab;
     final victim = _tabs[index];
+    _refreshCoordinator.onTabClosed(victim.id);
     victim.webCtrl?.stopLoading().catchError((_) {});
     victim.webCtrl = null;
     victim.detected.clear();
@@ -1105,6 +1151,11 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                 icon: const Icon(Icons.add_box_outlined, size: 20),
                 onPressed: () => _openInNewTab(),
               ),
+              IconButton(
+                tooltip: 'New Private Tab (No Recovery History)',
+                icon: const Icon(Icons.visibility_off_outlined, size: 18),
+                onPressed: () => _openInNewTab('', true),
+              ),
             ],
           ),
         ),
@@ -1522,6 +1573,85 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
         ),
         if (tab.loading)
           LinearProgressIndicator(value: tab.progress > 0 ? tab.progress : null),
+        Builder(
+          builder: (context) {
+            final rec = _refreshCoordinator.activeSession;
+            if (rec == null || !rec.matchesTab(tab.id)) {
+              return const SizedBox.shrink();
+            }
+            final savedText = DownloadItem.formatBytes(rec.savedBytes);
+            final cs = Theme.of(context).colorScheme;
+            return Material(
+              color: cs.primaryContainer,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Icon(
+                      rec.phase == AddressRefreshPhase.verifying
+                          ? Icons.sync_rounded
+                          : Icons.refresh_rounded,
+                      size: 18,
+                      color: cs.onPrimaryContainer,
+                    ),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 340),
+                      child: Text(
+                        rec.phase == AddressRefreshPhase.verifying
+                            ? 'Verifying new address for ${rec.filename}...'
+                            : 'Refresh address: ${rec.filename} · $savedText saved',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onPrimaryContainer,
+                        ),
+                      ),
+                    ),
+                    if (rec.hasUnusedFallback)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        onPressed: () {
+                          final nextUrl = _refreshCoordinator
+                              .switchToFallbackPage(rec.sessionToken);
+                          if (nextUrl != null && nextUrl.isNotEmpty) {
+                            _navigateActive(nextUrl);
+                          }
+                        },
+                        child: const Text('Try earlier page'),
+                      ),
+                    if (widget.onPasteRecoveryUrl != null)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        onPressed: () =>
+                            widget.onPasteRecoveryUrl?.call(rec),
+                        child: const Text('Paste address'),
+                      ),
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      onPressed: () =>
+                          _refreshCoordinator.cancelSession('Cancelled by user'),
+                      child: const Text('Cancel'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
         Expanded(
           child: IndexedStack(
             index: _activeIndex,
@@ -1639,6 +1769,9 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                         t.detected.clear();
                         if (url != null) {
                           t.url = url.toString();
+                          if (!t.isOfflineBundle) {
+                            t.recoverySlots.recordTopLevelNavigation(t.url);
+                          }
                           if (t == _activeTab) _urlCtrl.text = t.url;
                         }
                       });
@@ -1671,6 +1804,9 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                       if (next.isNotEmpty && next != t.url) {
                         setState(() {
                           t.url = next;
+                          if (!t.isOfflineBundle) {
+                            t.recoverySlots.recordTopLevelNavigation(next);
+                          }
                           t.detected.clear();
                           if (t == _activeTab) _urlCtrl.text = next;
                         });
@@ -1736,7 +1872,16 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                         }
                       }
                       if (u.isNotEmpty) {
-                        _navigateActive(u);
+                        final rec = _refreshCoordinator.activeSession;
+                        if (rec != null && rec.matchesTab(t.id)) {
+                          final childId = _openInNewTab(u);
+                          _refreshCoordinator.approveChildTab(
+                            rec.sessionToken,
+                            childId,
+                          );
+                        } else {
+                          _navigateActive(u);
+                        }
                       }
                       return false;
                     },
@@ -1796,6 +1941,11 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                       return null;
                     },
                     onDownloadStarting: (_, req) async {
+                      // Synchronously capture 2-slot recovery pages before any
+                      // await or post-click redirect mutates the tab state.
+                      final capturedSlots = t.recoverySlots
+                          .captureSynchronously(isPrivate: t.isPrivate);
+                      final pageUrlAtClick = t.url;
                       final u = req.url.toString();
                       if (BrowserSnifferService.isTorrentOrMagnet(u)) {
                         _handleTorrentOrMagnet(u);
@@ -1826,7 +1976,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                           );
                         }
                         final allowed =
-                            await _confirmDangerousDownload(t.url, displayTarget);
+                            await _confirmDangerousDownload(pageUrlAtClick, displayTarget);
                         if (!allowed) {
                           return DownloadStartResponse(
                             handled: true,
@@ -1835,10 +1985,40 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                         }
                       }
                       final cookies = await _readCookiesForUrl(u);
+
+                      // P2-A: Intercept ONCE before normal addDownload ONLY for
+                      // an active AddressRefreshSession matching this tab.
+                      final recSession = _refreshCoordinator.activeSession;
+                      if (recSession != null && recSession.matchesTab(t.id)) {
+                        final candidate = CandidateCapture(
+                          sessionToken: recSession.sessionToken,
+                          tabId: t.id,
+                          url: u,
+                          suggestedFilename: fname,
+                          cookies: cookies,
+                          userAgent: req.userAgent,
+                          scopedReferer:
+                              AddressRefreshCoordinator.scopeRefererForCandidate(
+                            pageUrlAtClick,
+                            u,
+                          ),
+                        );
+                        if (_refreshCoordinator.beginVerifyingCandidate(candidate)) {
+                          unawaited(
+                            widget.onRecoveryCandidateCaptured
+                                ?.call(recSession, candidate),
+                          );
+                        }
+                        return DownloadStartResponse(
+                          handled: true,
+                          action: DownloadStartResponseAction.CANCEL,
+                        );
+                      }
+
                       if (PixeldrainService.isPixeldrainFileUrl(u)) {
                         final uiId = await _capturePixeldrain(u,
                           filename: fname,
-                          referer: t.url,
+                          referer: pageUrlAtClick,
                           cookies: cookies,
                           userAgent: req.userAgent,
                         );
@@ -1862,7 +2042,9 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                       widget.controller.addDownload(
                         url: u,
                         filename: fname,
-                        referer: t.url,
+                        sourcePageUrl: capturedSlots.slot1,
+                        fallbackPageUrl: capturedSlots.slot2,
+                        referer: pageUrlAtClick,
                         cookies: cookies,
                         userAgent: req.userAgent,
                       );
