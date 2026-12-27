@@ -78,6 +78,16 @@ void main() {
       // Token paths are strictly distinct
       final profToken = await LocalIpcServer.tokenFile();
       expect(profToken.path, startsWith(profCfg));
+
+      // Verify sentinel & config directory never collide with production name
+      expect(
+        dbgCfg.toLowerCase().endsWith('${Platform.pathSeparator}pak_download_manager'),
+        isFalse,
+      );
+      expect(
+        profCfg.toLowerCase().endsWith('${Platform.pathSeparator}pak_download_manager'),
+        isFalse,
+      );
     } finally {
       if (tmp.existsSync()) tmp.deleteSync(recursive: true);
     }

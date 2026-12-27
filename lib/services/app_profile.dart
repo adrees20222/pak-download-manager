@@ -154,12 +154,22 @@ class AppProfile {
       await d.create(recursive: true);
       return d;
     }
+    if (Platform.isAndroid) {
+      // Android has no writable `$HOME/.local/share`; keep config state inside
+      // the OS-isolated application support directory (`com.madreesdigipro.pakdm.{debug|profile}`).
+      final sup = await supportDirectory();
+      final dir = Directory('${sup.path}${Platform.pathSeparator}$configSubdirName');
+      await dir.create(recursive: true);
+      return dir;
+    }
     final String base;
     if (Platform.isWindows) {
       base = Platform.environment['APPDATA'] ?? Directory.current.path;
     } else {
-      final home = Platform.environment['HOME'] ?? Directory.current.path;
-      base = '$home/.local/share';
+      final home = Platform.environment['HOME'];
+      base = (home != null && home.isNotEmpty)
+          ? '$home/.local/share'
+          : (await supportDirectory()).path;
     }
     final dir = Directory('$base${Platform.pathSeparator}$configSubdirName');
     await dir.create(recursive: true);
