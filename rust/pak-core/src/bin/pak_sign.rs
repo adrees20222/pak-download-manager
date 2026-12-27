@@ -113,15 +113,19 @@ fn main() {
                 let (size, sha256) = sha256_file(&path);
                 let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
                 sums_lines.push(format!("{sha256}  {name}"));
-                let version_code: Option<u64> = if name.ends_with(".apk") {
+                let base_build: u64 = env::var("PAKDM_BUILD_NUMBER")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let version_code: Option<u64> = if name.ends_with(".apk") && base_build > 0 {
                     if name.contains("x86_64") {
-                        Some(4000)
+                        Some(4000 + base_build)
                     } else if name.contains("arm64") {
-                        Some(2000)
+                        Some(2000 + base_build)
                     } else if name.contains("armeabi-v7a") {
-                        Some(1000)
+                        Some(1000 + base_build)
                     } else {
-                        Some(1)
+                        Some(base_build)
                     }
                 } else {
                     None
