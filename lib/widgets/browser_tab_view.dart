@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:http/http.dart' as http;
+import 'package:pak_download_manager/models/capture_rules.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
@@ -2064,6 +2065,18 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                       }
                       final displayTarget =
                           (fname != null && fname.trim().isNotEmpty) ? fname : u;
+                      final stage1 = widget.controller.captureRules.evaluateStage1(
+                        u,
+                        filename: fname,
+                      );
+                      final stage2Ok = widget.controller.captureRules
+                          .evaluateStage2Metadata(
+                        contentLengthBytes:
+                            req.contentLength > 0 ? req.contentLength : null,
+                      );
+                      if (stage1 != CaptureStage1Decision.capture || !stage2Ok) {
+                        return null;
+                      }
                       if (BrowserSnifferService.isDangerousExecutable(displayTarget) ||
                           BrowserSnifferService.isDangerousExecutable(u)) {
                         if (!mounted) {

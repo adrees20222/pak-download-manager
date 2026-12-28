@@ -6,6 +6,7 @@ import 'package:pak_download_manager/services/autostart_service.dart';
 import 'package:pak_download_manager/services/appearance_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/widgets/file_types_manager_dialog.dart';
 import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -531,6 +532,57 @@ class _SettingsPageState extends State<SettingsPage>
                     const SizedBox(height: 12),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
+                      title: const Text('Pro Mode (Advanced Controls)'),
+                      subtitle: Text(
+                        widget.controller.proMode
+                            ? 'Showing advanced rules, scheduler & diagnostics'
+                            : 'Standard mode: clean interface with smart defaults',
+                      ),
+                      value: widget.controller.proMode,
+                      onChanged: (v) {
+                        widget.controller.setProMode(v);
+                        setState(() {});
+                      },
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Show Completion Notifications'),
+                      value: widget.controller.soundPolicy.showNotifications,
+                      onChanged: (v) {
+                        widget.controller.updateSoundPolicy(
+                          widget.controller.soundPolicy
+                              .copyWith(showNotifications: v),
+                        );
+                        setState(() {});
+                      },
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Play Completion Sound'),
+                      subtitle: const Text('Off by default'),
+                      value: widget.controller.soundPolicy.completionSound,
+                      onChanged: (v) {
+                        widget.controller.updateSoundPolicy(
+                          widget.controller.soundPolicy
+                              .copyWith(completionSound: v),
+                        );
+                        setState(() {});
+                      },
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Play Error Sound'),
+                      value: widget.controller.soundPolicy.errorSound,
+                      onChanged: (v) {
+                        widget.controller.updateSoundPolicy(
+                          widget.controller.soundPolicy.copyWith(errorSound: v),
+                        );
+                        setState(() {});
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
                       title: const Text(
                         'Show IDM Capture Popup on browser downloads',
                       ),
@@ -539,6 +591,28 @@ class _SettingsPageState extends State<SettingsPage>
                       ),
                       value: _showCapturePopup,
                       onChanged: (v) => setState(() => _showCapturePopup = v),
+                    ),
+                    const SizedBox(height: 8),
+                    FilledButton.tonalIcon(
+                      onPressed: () {
+                        FileTypesManagerDialog.show(
+                          context,
+                          initialRules: widget.controller.captureRules,
+                          onSave: (next) {
+                            widget.controller.updateCaptureRules(next);
+                            setState(() {
+                              _captureExtsCtrl.text =
+                                  widget.controller.browserCaptureExts;
+                              _excludePatternsCtrl.text =
+                                  widget.controller.browserExcludePatterns;
+                            });
+                          },
+                        );
+                      },
+                      icon: const Icon(Icons.rule_folder_outlined),
+                      label: Text(
+                        'Manage File Types & Exclusions (${widget.controller.captureRules.enabledExtensions.length} active)',
+                      ),
                     ),
                     const SizedBox(height: 8),
                     TextField(

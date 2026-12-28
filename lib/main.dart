@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:pak_download_manager/models/capture_rules.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/appearance_service.dart';
@@ -184,18 +185,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _extensionConnected.value = true;
         }
       },
-      getConfig: () => {
-        'captureExts': _controller.browserCaptureExts
-            .split(RegExp(r'[\s,;]+'))
-            .map((e) => e.trim().replaceFirst('.', '').toLowerCase())
-            .where((e) => e.isNotEmpty)
-            .toList(),
-        'excludePatterns': _controller.browserExcludePatterns
-            .split(RegExp(r'[\r\n,;]+'))
-            .map((e) => e.trim())
-            .where((e) => e.isNotEmpty)
-            .toList(),
-      },
+      getConfig: () => _controller.captureRules.toExtensionConfigPayload(),
       getProgress: _controller.taskProgress,
       getTasks: () => _controller.items
           .map((it) => {
@@ -850,6 +840,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     _lastClipboardUrl = url;
     _suppressClipboardUntil = DateTime.now().add(const Duration(seconds: 4));
+
+    if (payload['confirmed'] != true &&
+        payload['kind'] == 'browser_download') {
+      final fname = payload['filename']?.toString();
+      final stage1 = _controller.captureRules.evaluateStage1(
+        url,
+        filename: fname,
+      );
+      final sizeBytes = (payload['totalBytes'] as num?)?.toInt();
+      final stage2Ok = _controller.captureRules
+          .evaluateStage2Metadata(contentLengthBytes: sizeBytes);
+      if (stage1 != CaptureStage1Decision.capture || !stage2Ok) {
+        _markPendingCapture(captureId, 'DISMISSED');
+        return {
+          'ok': false,
+          'skipped': true,
+          'reason': !stage2Ok ? 'below_min_size' : stage1.name,
+        };
+      }
+    }
 
     // Confirmed downloads coming back from the separate popup window.
     // Persist durably BEFORE returning ok & transitioning captureId -> COMMITTED.

@@ -129,6 +129,7 @@ bool FlutterWindow::OnCreate() {
           std::string title = "Pak Download Manager";
           std::string body = "";
           bool is_error = false;
+          bool play_sound = false;
           if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
             auto it_t = args->find(flutter::EncodableValue("title"));
             if (it_t != args->end()) {
@@ -141,6 +142,10 @@ bool FlutterWindow::OnCreate() {
             auto it_e = args->find(flutter::EncodableValue("isError"));
             if (it_e != args->end()) {
               if (const auto* b = std::get_if<bool>(&it_e->second)) is_error = *b;
+            }
+            auto it_s = args->find(flutter::EncodableValue("playSound"));
+            if (it_s != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it_s->second)) play_sound = *b;
             }
           }
           auto to_wide = [](const std::string& s) -> std::wstring {
@@ -156,10 +161,15 @@ bool FlutterWindow::OnCreate() {
           nid.uID = kTrayId;
           nid.uFlags = NIF_INFO;
           nid.dwInfoFlags = is_error ? NIIF_ERROR : NIIF_INFO;
+          if (!play_sound) {
+            nid.dwInfoFlags |= NIIF_NOSOUND;
+          }
           wcsncpy_s(nid.szInfoTitle, to_wide(title).c_str(), _TRUNCATE);
           wcsncpy_s(nid.szInfo, to_wide(body).c_str(), _TRUNCATE);
           Shell_NotifyIconW(NIM_MODIFY, &nid);
-          MessageBeep(is_error ? MB_ICONHAND : MB_ICONASTERISK);
+          if (play_sound) {
+            MessageBeep(is_error ? MB_ICONHAND : MB_ICONASTERISK);
+          }
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "focusWindowByTitle") {
           std::string target_title;

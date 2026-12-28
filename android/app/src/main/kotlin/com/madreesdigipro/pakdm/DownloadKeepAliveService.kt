@@ -223,6 +223,7 @@ class DownloadKeepAliveService : Service() {
     companion object {
         private const val CHANNEL_ID = "pakdm_bg_downloads"
         private const val EVENTS_CHANNEL_ID = "pakdm_download_events"
+        private const val EVENTS_SILENT_CHANNEL_ID = "pakdm_download_events_silent"
         private const val NOTIFICATION_ID = 41788
         private const val WAKE_LOCK_TIMEOUT_MS = 55 * 60 * 1000L
         private const val LOCK_RENEW_INTERVAL_MS = 45 * 60 * 1000L
@@ -403,6 +404,16 @@ class DownloadKeepAliveService : Service() {
                     )
                     nm.createNotificationChannel(ev)
                 }
+                if (nm.getNotificationChannel(EVENTS_SILENT_CHANNEL_ID) == null) {
+                    val evSilent = NotificationChannel(
+                        EVENTS_SILENT_CHANNEL_ID,
+                        "Download Complete & Errors (Silent)",
+                        NotificationManager.IMPORTANCE_LOW
+                    ).apply {
+                        setSound(null, null)
+                    }
+                    nm.createNotificationChannel(evSilent)
+                }
             }
         }
 
@@ -411,7 +422,8 @@ class DownloadKeepAliveService : Service() {
             notifId: Int,
             title: String,
             body: String,
-            isError: Boolean
+            isError: Boolean,
+            playSound: Boolean = false
         ) {
             ensureChannels(ctx)
             val openIntent = Intent(ctx, MainActivity::class.java).apply {
@@ -423,8 +435,9 @@ class DownloadKeepAliveService : Service() {
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            val targetChannel = if (playSound) EVENTS_CHANNEL_ID else EVENTS_SILENT_CHANNEL_ID
             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Notification.Builder(ctx, EVENTS_CHANNEL_ID)
+                Notification.Builder(ctx, targetChannel)
             } else {
                 @Suppress("DEPRECATION")
                 Notification.Builder(ctx)
