@@ -282,6 +282,9 @@ class DownloadItem {
   String? playlistId;
   String? playlistTitle;
   String? videoId;
+  bool embedSubtitles;
+  bool embedAudioTags;
+  bool convertToMp3;
   TaskKind taskKind;
   String? etag;
   String? lastModified;
@@ -345,6 +348,9 @@ class DownloadItem {
     this.playlistId,
     this.playlistTitle,
     this.videoId,
+    this.embedSubtitles = false,
+    this.embedAudioTags = false,
+    this.convertToMp3 = false,
     this.taskKind = TaskKind.http,
     this.etag,
     this.lastModified,
@@ -469,6 +475,9 @@ class DownloadItem {
       'playlistId': playlistId,
       'playlistTitle': playlistTitle,
       'videoId': videoId,
+      if (embedSubtitles) 'embedSubtitles': true,
+      if (embedAudioTags) 'embedAudioTags': true,
+      if (convertToMp3) 'convertToMp3': true,
       'taskKind': taskKind.name,
       'etag': etag,
       'lastModified': lastModified,
@@ -544,6 +553,9 @@ class DownloadItem {
       playlistId: json['playlistId']?.toString(),
       playlistTitle: json['playlistTitle']?.toString(),
       videoId: json['videoId']?.toString(),
+      embedSubtitles: json['embedSubtitles'] as bool? ?? false,
+      embedAudioTags: json['embedAudioTags'] as bool? ?? false,
+      convertToMp3: json['convertToMp3'] as bool? ?? false,
       taskKind: _parseTaskKind(json),
       etag: json['etag']?.toString(),
       lastModified: json['lastModified']?.toString(),

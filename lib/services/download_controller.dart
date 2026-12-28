@@ -1175,7 +1175,11 @@ class DownloadController extends ChangeNotifier {
     required List<Map<String, dynamic>> entries,
     String? saveDir,
     bool startPaused = false,
+    int? maxParallelOverride,
   }) async {
+    if (maxParallelOverride != null) {
+      maxParallelDownloads = maxParallelOverride.clamp(1, 8);
+    }
     if (batchKey != null && batchKey.isNotEmpty) {
       final existingId = _acceptedTasks[batchKey];
       if (existingId != null) {
@@ -1250,6 +1254,9 @@ class DownloadController extends ChangeNotifier {
         playlistId: entry['playlistId']?.toString(),
         playlistTitle: entry['playlistTitle']?.toString(),
         videoId: entry['videoId']?.toString(),
+        embedSubtitles: entry['embedSubtitles'] == true,
+        embedAudioTags: entry['embedAudioTags'] == true,
+        convertToMp3: entry['convertToMp3'] == true,
         taskKind: TaskKind.media,
         status: startPaused ? DownloadItemStatus.paused : DownloadItemStatus.queued,
       );
@@ -4495,6 +4502,22 @@ class DownloadController extends ChangeNotifier {
             item.cookies!.isNotEmpty) ...[
           '--add-header',
           'Cookie:${item.cookies!}',
+        ],
+        if (item.convertToMp3) ...[
+          '-x',
+          '--audio-format',
+          'mp3',
+          '--audio-quality',
+          '0',
+        ],
+        if (item.embedSubtitles && !isAudioOnly) ...[
+          '--write-subs',
+          '--write-auto-subs',
+          '--embed-subs',
+        ],
+        if (item.embedAudioTags) ...[
+          '--embed-metadata',
+          '--embed-thumbnail',
         ],
         if (!isAudioOnly) ...['--merge-output-format', 'mp4'],
         if (tools.ffmpegPath != null) ...['--ffmpeg-location', tools.ffmpegPath!],
