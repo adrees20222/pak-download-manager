@@ -7,10 +7,14 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'package:pak_download_manager/models/capture_rules.dart';
 import 'package:pak_download_manager/models/download_item.dart';
+import 'package:pak_download_manager/models/sound_policy.dart';
 import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
+import 'package:pak_download_manager/services/category_router.dart';
 import 'package:pak_download_manager/services/hls_pipeline_service.dart';
+import 'package:pak_download_manager/services/hls_remux_service.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/media_stream_ranker.dart';
 import 'package:pak_download_manager/services/desktop_window_service.dart';
@@ -19,6 +23,7 @@ import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 import 'package:pak_download_manager/services/pixeldrain_service.dart';
 import 'package:pak_download_manager/services/safe_redirect_http.dart';
 import 'package:pak_download_manager/services/secret_vault_service.dart';
+import 'package:pak_download_manager/services/torrent_status_formatter.dart';
 import 'package:pak_download_manager/services/url_sanitizer.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -175,7 +180,11 @@ class DownloadController extends ChangeNotifier {
   Timer? _schedulerTimer;
   int _nextUiId = 1;
 
-  bool proMode = true;
+  bool proMode = false;
+  CaptureRules captureRules = CaptureRules.defaults();
+  SoundPolicy soundPolicy = const SoundPolicy();
+  CategoryRouter categoryRouter = const CategoryRouter();
+  bool autoRouteCategories = true;
   bool wifiOnlyMode = false;
   bool batteryGuardEnabled = true;
   bool clipboardAutoDetect = true;
@@ -431,14 +440,17 @@ class DownloadController extends ChangeNotifier {
           !_notifiedTerminalIds.contains(item.uiId)) {
         _notifiedTerminalIds.add(item.uiId);
         final isError = item.status == DownloadItemStatus.failed;
-        ch.invokeMethod('showDownloadResult', {
-          'id': item.uiId,
-          'title': item.filename,
-          'body': isError
-              ? (item.error ?? 'Download failed')
-              : '${DownloadItem.formatBytes(item.downloadedBytes)} saved',
-          'isError': isError,
-        }).catchError((_) {});
+        if (soundPolicy.showNotifications) {
+          ch.invokeMethod('showDownloadResult', {
+            'id': item.uiId,
+            'title': item.filename,
+            'body': isError
+                ? (item.error ?? 'Download failed')
+                : '${DownloadItem.formatBytes(item.downloadedBytes)} saved',
+            'isError': isError,
+            'playSound': soundPolicy.shouldPlaySound(isError: isError),
+          }).catchError((_) {});
+        }
       }
     }
 
@@ -765,9 +777,22 @@ class DownloadController extends ChangeNotifier {
             }
           }
         }
-        // Detailed download controls are always enabled. Keep reading legacy
-        // state files, but ignore their removed Normal/Pro preference.
-        proMode = true;
+        // Preserve existing user's mode on upgrade; new installs default to Standard.
+        proMode = raw['proMode'] as bool? ?? true;
+        if (raw['captureRules'] is Map) {
+          captureRules = CaptureRules.fromJsonSafe(raw['captureRules']);
+        } else if (raw['browserCaptureExts'] is String ||
+            raw['browserExcludePatterns'] is String) {
+          captureRules = CaptureRules.fromLegacyStrings(
+            captureExtsStr: raw['browserCaptureExts']?.toString() ?? '',
+            excludePatternsStr:
+                raw['browserExcludePatterns']?.toString() ?? '',
+          );
+          needsMigrationSave = true;
+        }
+        browserCaptureExts = captureRules.enabledExtensions.join(',');
+        browserExcludePatterns =
+            captureRules.excludedAddressPatterns.join(', ');
         welcomeShown = raw['welcomeDismissedV2'] as bool? ?? false;
         customSaveDirSet = raw['customSaveDirSet'] as bool? ?? false;
         defaultMaxConnections =
@@ -878,6 +903,17 @@ class DownloadController extends ChangeNotifier {
             orElse: () => OnFinishAction.none,
           );
         }
+        if (raw['soundPolicy'] is Map) {
+          soundPolicy = SoundPolicy.fromJson(
+            Map<String, dynamic>.from(raw['soundPolicy'] as Map),
+          );
+        } else {
+          soundPolicy = SoundPolicy.fromJson(
+            null,
+            legacySound: raw['soundAlertsEnabled'] as bool?,
+          );
+        }
+        DesktopWindowService.soundPolicy = soundPolicy;
         notifyListeners();
         if (needsMigrationSave) {
           await flushStateNow();
@@ -904,6 +940,8 @@ class DownloadController extends ChangeNotifier {
     return {
       'acceptedTasks': {..._acceptedTasks, if (key != null && keyId != null) key: keyId},
       'schemaVersion': 2,
+      'proMode': proMode,
+      'captureRules': captureRules.toJson(),
       'welcomeDismissedV2': welcomeShown,
       'customSaveDirSet': customSaveDirSet,
       'duplicateRule': duplicateRule,
@@ -929,6 +967,7 @@ class DownloadController extends ChangeNotifier {
       'scheduleStopHour': scheduleStopHour,
       'scheduleStopMinute': scheduleStopMinute,
       'onFinishAction': onFinishAction.name,
+      'soundPolicy': soundPolicy.toJson(),
       'globalSpeedLimitKbps': globalSpeedLimitKbps,
       'defaultSaveDir': defaultSaveDir,
       'browserCaptureExts': browserCaptureExts,
@@ -1136,7 +1175,11 @@ class DownloadController extends ChangeNotifier {
     required List<Map<String, dynamic>> entries,
     String? saveDir,
     bool startPaused = false,
+    int? maxParallelOverride,
   }) async {
+    if (maxParallelOverride != null) {
+      maxParallelDownloads = maxParallelOverride.clamp(1, 8);
+    }
     if (batchKey != null && batchKey.isNotEmpty) {
       final existingId = _acceptedTasks[batchKey];
       if (existingId != null) {
@@ -1159,7 +1202,14 @@ class DownloadController extends ChangeNotifier {
 
     final dir = (saveDir?.trim().isNotEmpty == true)
         ? saveDir!.trim()
-        : (defaultSaveDir.isNotEmpty ? defaultSaveDir : Directory.current.path);
+        : (autoRouteCategories && entries.isNotEmpty
+            ? categoryRouter.resolveSaveDirectory(
+                defaultRootDir:
+                    defaultSaveDir.isNotEmpty ? defaultSaveDir : Directory.current.path,
+                filename: entries.first['filename']?.toString() ?? 'download.bin',
+                sourceUrl: entries.first['url']?.toString(),
+              )
+            : (defaultSaveDir.isNotEmpty ? defaultSaveDir : Directory.current.path));
     try {
       await Directory(dir).create(recursive: true);
     } catch (_) {}
@@ -1204,6 +1254,9 @@ class DownloadController extends ChangeNotifier {
         playlistId: entry['playlistId']?.toString(),
         playlistTitle: entry['playlistTitle']?.toString(),
         videoId: entry['videoId']?.toString(),
+        embedSubtitles: entry['embedSubtitles'] == true,
+        embedAudioTags: entry['embedAudioTags'] == true,
+        convertToMp3: entry['convertToMp3'] == true,
         taskKind: TaskKind.media,
         status: startPaused ? DownloadItemStatus.paused : DownloadItemStatus.queued,
       );
@@ -1314,14 +1367,6 @@ class DownloadController extends ChangeNotifier {
     final stripMirrorAuth = PixeldrainService.isThirdPartyMirrorUrl(trimmed);
     final safeCookies = stripMirrorAuth ? null : effectiveCookies;
 
-    final dir = (saveDir?.trim().isNotEmpty == true)
-        ? saveDir!.trim()
-        : (defaultSaveDir.isNotEmpty ? defaultSaveDir : Directory.current.path);
-    final conns = (maxConnections ?? defaultMaxConnections).clamp(1, 32);
-    // Keep per-job speedLimitBps independent from the process-wide shared
-    // aggregate global speed cap managed inside pak-ffi.
-    final limitBps = (speedLimitBps ?? 0).clamp(0, 1 << 30);
-
     final explicitName = effectiveFilename?.trim().isNotEmpty == true
         ? effectiveFilename!.trim()
         : null;
@@ -1329,6 +1374,23 @@ class DownloadController extends ChangeNotifier {
     final lowerUrl = trimmed.toLowerCase();
     final isTorrent =
         lowerUrl.startsWith('magnet:') || lowerUrl.endsWith('.torrent');
+    final rootDir =
+        defaultSaveDir.isNotEmpty ? defaultSaveDir : Directory.current.path;
+    final dir = (saveDir?.trim().isNotEmpty == true &&
+            saveDir!.trim() != rootDir.trim())
+        ? saveDir.trim()
+        : (autoRouteCategories
+            ? categoryRouter.resolveSaveDirectory(
+                defaultRootDir: rootDir,
+                filename: baseName,
+                sourceUrl: sourcePageUrl ?? trimmed,
+                isTorrent: isTorrent,
+              )
+            : rootDir);
+    final conns = (maxConnections ?? defaultMaxConnections).clamp(1, 32);
+    // Keep per-job speedLimitBps independent from the process-wide shared
+    // aggregate global speed cap managed inside pak-ffi.
+    final limitBps = (speedLimitBps ?? 0).clamp(0, 1 << 30);
 
     if (!isTorrent) {
       final exactExists = _items.followedBy(_pendingWrites).any(
@@ -1457,9 +1519,20 @@ class DownloadController extends ChangeNotifier {
     final explicitName =
         (filename != null && filename.trim().isNotEmpty) ? filename.trim() : null;
     final baseName = explicitName ?? _guessFilename(trimmedUrl);
-    final dir = (saveDir != null && saveDir.trim().isNotEmpty)
+    final isTorrentUrl = trimmedUrl.toLowerCase().startsWith('magnet:') ||
+        trimmedUrl.toLowerCase().endsWith('.torrent');
+    final dir = (saveDir != null &&
+            saveDir.trim().isNotEmpty &&
+            saveDir.trim() != defaultSaveDir.trim())
         ? saveDir.trim()
-        : defaultSaveDir;
+        : (autoRouteCategories
+            ? categoryRouter.resolveSaveDirectory(
+                defaultRootDir: defaultSaveDir,
+                filename: baseName,
+                sourceUrl: sourcePageUrl ?? trimmedUrl,
+                isTorrent: isTorrentUrl,
+              )
+            : defaultSaveDir);
     try {
       Directory(dir).createSync(recursive: true);
     } catch (_) {}
@@ -1595,9 +1668,17 @@ class DownloadController extends ChangeNotifier {
     String? cookies,
     bool startPaused = false,
   }) async {
+    final rootDir =
+        defaultSaveDir.isNotEmpty ? defaultSaveDir : Directory.current.path;
     final dir = (saveDir?.trim().isNotEmpty == true)
         ? saveDir!.trim()
-        : (defaultSaveDir.isNotEmpty ? defaultSaveDir : Directory.current.path);
+        : (autoRouteCategories
+            ? categoryRouter.resolveSaveDirectory(
+                defaultRootDir: rootDir,
+                filename: '$pageTitle.html',
+                sourceUrl: pageUrl,
+              )
+            : rootDir);
     try {
       await Directory(dir).create(recursive: true);
     } catch (_) {}
@@ -2140,7 +2221,7 @@ class DownloadController extends ChangeNotifier {
       _saveState();
       _startYtDlpDownload(
         item,
-        isHlsOrDash ? item.url : ytPage!,
+        isHlsOrDash ? item.url : ytPage,
         isHlsOrDash
             ? (item.ytDlpFormat ?? 'bestvideo+bestaudio/best')
             : (item.ytDlpFormat ?? 'bv*+ba/b'),
@@ -3033,6 +3114,28 @@ class DownloadController extends ChangeNotifier {
           if (remuxOk && await m4aTmp.exists()) {
             readyFile = m4aTmp;
           }
+        } else if (!isAudioOnly) {
+          final tools = await MediaService.detectTools();
+          final mp4TmpPath =
+              '${tmpDir.path}${Platform.pathSeparator}pak_hls_remux_${item.uiId}.mp4';
+          final remuxRes = await HlsRemuxService.remuxToMp4OrFallback(
+            kind: HlsContainerKind.mpegTs,
+            segmentPaths: [primaryTmp.path],
+            targetMp4Path: mp4TmpPath,
+            fallbackTsPath: primaryTmp.path,
+            ffmpegPath: tools.ffmpegPath,
+          );
+          if (remuxRes.isMp4) {
+            final mp4File = File(remuxRes.outputPath);
+            tempCleanup.add(mp4File);
+            readyFile = mp4File;
+            if (item.filename.toLowerCase().endsWith('.ts')) {
+              item.filename =
+                  '${item.filename.substring(0, item.filename.length - 3)}.mp4';
+            } else if (!item.filename.toLowerCase().endsWith('.mp4')) {
+              item.filename = '${item.filename}.mp4';
+            }
+          }
         }
 
         final finalOutPath =
@@ -3435,6 +3538,7 @@ class DownloadController extends ChangeNotifier {
   Future<String?> executeFinishActionIfReady({
     bool installerIdle = true,
     bool userConfirmedBatch = true,
+    bool userConfirmedShutdown = false,
   }) async {
     if (!userConfirmedBatch || onFinishAction == OnFinishAction.none) {
       return null;
@@ -3444,19 +3548,24 @@ class DownloadController extends ChangeNotifier {
     }
     final flushed = await flushStateNow();
     if (!flushed) return null;
+    final isNonProd = kDebugMode ||
+        kProfileMode ||
+        AppProfile.isIsolatedTestProfile ||
+        Platform.environment.containsKey('FLUTTER_TEST');
     if (onFinishAction == OnFinishAction.exitApp) {
-      if (AppProfile.isIsolatedTestProfile ||
-          Platform.environment.containsKey('FLUTTER_TEST')) {
+      if (isNonProd) {
         lastMockFinishAction = 'mock_exit_app';
         return lastMockFinishAction;
       }
       exit(0);
     }
     if (onFinishAction == OnFinishAction.shutdownPc) {
-      if (AppProfile.isIsolatedTestProfile ||
-          Platform.environment.containsKey('FLUTTER_TEST')) {
+      if (isNonProd) {
         lastMockFinishAction = 'mock_shutdown_pc';
         return lastMockFinishAction;
+      }
+      if (!userConfirmedShutdown) {
+        return 'shutdown_requires_confirmation';
       }
       if (Platform.isWindows) {
         await Process.run('shutdown', ['/s', '/t', '30']);
@@ -3464,6 +3573,13 @@ class DownloadController extends ChangeNotifier {
       }
     }
     return null;
+  }
+
+  void updateSoundPolicy(SoundPolicy next) {
+    soundPolicy = next;
+    DesktopWindowService.soundPolicy = next;
+    _saveState();
+    notifyListeners();
   }
 
   void resumeOrRetry(DownloadItem item) {
@@ -3820,8 +3936,44 @@ class DownloadController extends ChangeNotifier {
   }
 
   void toggleProMode() {
-    // Backward-compatible no-op for old internal call sites.
-    proMode = true;
+    proMode = !proMode;
+    _saveState();
+    notifyListeners();
+  }
+
+  void setProMode(bool enabled) {
+    if (proMode == enabled) return;
+    proMode = enabled;
+    _saveState();
+    notifyListeners();
+  }
+
+  void updateCaptureRules(CaptureRules next) {
+    captureRules = next;
+    browserCaptureExts = next.enabledExtensions.join(',');
+    browserExcludePatterns = next.excludedAddressPatterns.join(', ');
+    _saveState();
+    notifyListeners();
+  }
+
+  void togglePausedSite(String hostOrUrl) {
+    final host = CaptureRules.normalizeHost(hostOrUrl);
+    if (host.isEmpty) return;
+    final nextPaused = Set<String>.from(captureRules.pausedSites);
+    if (!nextPaused.add(host)) {
+      nextPaused.remove(host);
+    }
+    updateCaptureRules(captureRules.copyWith(pausedSites: nextPaused));
+  }
+
+  void excludeSite(String hostOrUrl) {
+    final host = CaptureRules.normalizeHost(hostOrUrl);
+    if (host.isEmpty) return;
+    final nextExcluded = List<String>.from(captureRules.excludedSites);
+    if (!nextExcluded.contains(host)) {
+      nextExcluded.add(host);
+      updateCaptureRules(captureRules.copyWith(excludedSites: nextExcluded));
+    }
   }
 
   void updateSettings({
@@ -4063,11 +4215,22 @@ class DownloadController extends ChangeNotifier {
             item.recoveryState = 'auth_required';
             item.error =
                 'Authentication required (HTTP 401). Sign in via Refresh download address to continue.';
-          } else if (reasonKind == 'forbidden_or_expired') {
+          } else if (reasonKind == 'forbidden_or_expired' &&
+              item.taskKind != TaskKind.torrent) {
             item.recoveryState = 'needs_refresh';
             item.error = item.downloadedBytes > 0
                 ? 'Address may have expired · ${DownloadItem.formatBytes(item.downloadedBytes)} saved. Use Refresh download address.'
                 : 'Access denied or temporary link expired (HTTP 403/410).';
+          } else if (item.taskKind == TaskKind.torrent) {
+            item.recoveryState = null;
+            item.error = TorrentStatusFormatter.formatError(
+              rawError: UrlSanitizer.redactUrlsInText(
+                ev['error']?.toString() ?? 'Waiting for active seeds',
+              ),
+              peers: (ev['peers'] as num?)?.toInt() ?? 0,
+              seeds: (ev['seeds'] as num?)?.toInt(),
+              isPrivate: ev['is_private'] as bool? ?? false,
+            );
           } else if (reasonKind == 'disk_full') {
             item.error = 'Disk full — free up storage space and retry.';
           } else if (reasonKind == 'storage_permission_denied') {
@@ -4339,6 +4502,22 @@ class DownloadController extends ChangeNotifier {
             item.cookies!.isNotEmpty) ...[
           '--add-header',
           'Cookie:${item.cookies!}',
+        ],
+        if (item.convertToMp3) ...[
+          '-x',
+          '--audio-format',
+          'mp3',
+          '--audio-quality',
+          '0',
+        ],
+        if (item.embedSubtitles && !isAudioOnly) ...[
+          '--write-subs',
+          '--write-auto-subs',
+          '--embed-subs',
+        ],
+        if (item.embedAudioTags) ...[
+          '--embed-metadata',
+          '--embed-thumbnail',
         ],
         if (!isAudioOnly) ...['--merge-output-format', 'mp4'],
         if (tools.ffmpegPath != null) ...['--ffmpeg-location', tools.ffmpegPath!],

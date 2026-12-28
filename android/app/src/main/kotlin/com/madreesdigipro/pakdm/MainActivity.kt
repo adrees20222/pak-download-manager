@@ -153,7 +153,8 @@ class MainActivity : FlutterActivity() {
                     val title = args?.get("title") as? String ?: "Download"
                     val body = args?.get("body") as? String ?: ""
                     val isError = args?.get("isError") as? Boolean ?: false
-                    DownloadKeepAliveService.showResultNotification(this, id, title, body, isError)
+                    val playSound = args?.get("playSound") as? Boolean ?: false
+                    DownloadKeepAliveService.showResultNotification(this, id, title, body, isError, playSound)
                     result.success(true)
                 }
                 "getDeviceNetworkAndBattery" -> {

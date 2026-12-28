@@ -14,7 +14,7 @@
 
 **One open-source, lightweight app combining multi-segment acceleration, social video & playlist downloading, an ad-blocking built-in browser, and BitTorrent/Magnet support — 100% Free, Ad-Free, Offline-First.**
 
-[⬇️ Download Latest Release (v1.6.4)](https://github.com/adrees20222/pak-download-manager/releases/latest) • [🌐 Website](https://adrees20222.github.io/pak-download-manager/) • [🦊 Firefox Add-on](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) • [🧩 Chrome Web Store](https://chromewebstore.google.com/detail/bcpicljackaecniooofmfemkpndmodkb) • [🎬 Watch Demo Video](#-demo--walkthrough-video) • [🤝 Support](https://madreesdigipro.blogspot.com/p/support.html) • [☕ Donate](https://madreesdigipro.blogspot.com/p/donate.html)
+[⬇️ Download Latest Release (v1.7.0)](https://github.com/adrees20222/pak-download-manager/releases/latest) • [🌐 Website](https://adrees20222.github.io/pak-download-manager/) • [🦊 Firefox Add-on](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) • [🧩 Chrome Web Store](https://chromewebstore.google.com/detail/bcpicljackaecniooofmfemkpndmodkb) • [🎬 Watch Demo Video](#-demo--walkthrough-video) • [🤝 Support](https://madreesdigipro.blogspot.com/p/support.html) • [☕ Donate](https://madreesdigipro.blogspot.com/p/donate.html)
 
 </div>
 
@@ -44,18 +44,18 @@ Whether you want to accelerate large files with up to **32 parallel connections*
 
 ## ⬇️ Download Installers
 
-Choose the installer for your device from the **[Latest Release (v1.6.4)](https://github.com/adrees20222/pak-download-manager/releases/latest)**:
+Choose the installer for your device from the **[Latest Release (v1.7.0)](https://github.com/adrees20222/pak-download-manager/releases/latest)**:
 
 | Platform | File / Store Link | Best For |
 | :--- | :--- | :--- |
-| **🪟 Windows (64-bit)** | `PakDownloadManager-Setup-v1.6.4.exe` | Full Windows installer (Rust engine, pre-authorized Store + Full Native Host, VC++/WebView2 checks, System Tray & Full Extension) |
-| **🤖 Android (Recommended)** | `pakdm-android-arm64-v8a-v1.6.4.apk` | Most modern 64-bit Android phones |
-| **🤖 Android (Universal)** | `pakdm-android-universal-v1.6.4.apk` | All-in-one APK compatible with every Android CPU architecture |
-| **🤖 Android (32-bit)** | `pakdm-android-armeabi-v7a-v1.6.4.apk` | Older 32-bit Android smartphones |
-| **🤖 Android (x86_64)** | `pakdm-android-x86_64-v1.6.4.apk` | Android tablets, Chromebooks & emulators |
-| **🦊 Firefox Add-on** | [Firefox Add-ons Store (approved v1.6.3)](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) / `pakdm-firefox-v1.6.4.zip` | Store listing remains the signed install; GitHub ZIP is the v1.6.4 package |
-| **🛒 Chrome Web Store** | [Chrome Web Store](https://chromewebstore.google.com/detail/bcpicljackaecniooofmfemkpndmodkb) / `pakdm-extension-chrome-store-v1.6.4.zip` | Lightweight Companion Bridge (pre-authorized ID `bcpicljackaecniooofmfemkpndmodkb`, generic downloads & HTML5 streams) |
-| **🧩 Browser Extension (Full Edition)** | `pakdm-extension-v1.6.4.zip` | Full Power Chromium Companion for Chrome, Edge & Brave (auto-connect fixed ID, Capture Popup, video player pill, TikTok/IG/Pixeldrain & stream sniffer) |
+| **🪟 Windows (64-bit)** | `PakDownloadManager-Setup-v1.7.0.exe` | Full Windows installer (Rust engine, pre-authorized Store + Full Native Host, VC++/WebView2 checks, System Tray & Full Extension) |
+| **🤖 Android (Recommended)** | `pakdm-android-arm64-v8a-v1.7.0.apk` | Most modern 64-bit Android phones |
+| **🤖 Android (Universal)** | `pakdm-android-universal-v1.7.0.apk` | All-in-one APK compatible with every Android CPU architecture |
+| **🤖 Android (32-bit)** | `pakdm-android-armeabi-v7a-v1.7.0.apk` | Older 32-bit Android smartphones |
+| **🤖 Android (x86_64)** | `pakdm-android-x86_64-v1.7.0.apk` | Android tablets, Chromebooks & emulators |
+| **🦊 Firefox Add-on** | [Firefox Add-ons Store (approved v1.6.3)](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) / `pakdm-firefox-v1.7.0.zip` | Store listing remains the signed install; GitHub ZIP is the v1.7.0 package |
+| **🛒 Chrome Web Store** | [Chrome Web Store](https://chromewebstore.google.com/detail/bcpicljackaecniooofmfemkpndmodkb) / `pakdm-extension-chrome-store-v1.7.0.zip` | Lightweight Companion Bridge (pre-authorized ID `bcpicljackaecniooofmfemkpndmodkb`, generic downloads & HTML5 streams) |
+| **🧩 Browser Extension (Full Edition)** | `pakdm-extension-v1.7.0.zip` | Full Power Chromium Companion for Chrome, Edge & Brave (auto-connect fixed ID, Capture Popup, video player pill, TikTok/IG/Pixeldrain & stream sniffer) |
 
 > **Platform Focus:** Active development and OTA updates focus on **Windows (64-bit)** and **Android**. Historical desktop archives from earlier releases remain available on the [Releases page](https://github.com/adrees20222/pak-download-manager/releases).
 >
@@ -78,17 +78,17 @@ Choose the installer for your device from the **[Latest Release (v1.6.4)](https:
 - **Managed Offline Study Bundles:** Save full documentation/tutorial pages offline with live **Pause / Resume / Stop / Retry Failed** controls in the Downloads tab, shared storage budgets, immediate oversized-resource cancellation, and atomic manifest backup recovery.
 - **1st-Click Magnet & Torrent Capture + SPA Detection:** Clicking any `magnet:` or `.torrent` link bypasses site click-hijack layers immediately, while automatic SPA URL watchers detect active videos on single-page apps without refreshing.
 
-### 🎬 All-in-One Social Video, Shorts, Reels & Smart Playlist Downloader
-- **YouTube Playlist Preview & Video Selector (Windows & Android):** Inspects playlists before downloading — shows channel name, per-video checkboxes, duration & `Approx.` size estimates, availability badges (`Private`, `Deleted`, `Unavailable`), **Subfolder & `01 - Numbering`**, **Skip Already Downloaded**, atomic batch queueing, and **Sequential (1) / Parallel (2)** concurrency.
-- **Resilient Active Media Detection & Pixeldrain Verification:** Single-video active viewport detection for **TikTok (No Watermark)** & **Instagram Reels** (only captures the currently visible video/reel), plus **Pixeldrain** pre-download metadata inspection, strict header/cookie isolation on optional mirrors, and official **SHA-256 verification**.
-- **Cross-Platform Extraction Pipelines:** Desktop playlists route through `yt-dlp + FFmpeg` (with automatic Node/Deno JS runtime detection), while Android routes through `VISIONOS` HLS + native `MediaMuxer` with `YoutubeExplode` + HTML fallback.
+### 🎬 Dedicated Playlist Downloader & Smart Media Engine
+- **Full-Screen Playlist Downloader (Windows & Android):** Dedicated sidebar screen with fast metadata inspection, keyword search, **`From # – To #` range selection**, `Select All / New / Invert`, **Video (`MP4`)** / **Audio (`M4A` fast default, optional `MP3`)**, `Subfolder`, `01 - Numbering`, `Skip downloaded`, optional Subtitles & Audio Cover/Tags, and durable session restore across restarts.
+- **Universal Media Detection & Safe HLS Remux:** Multi-signal ad-vs-content stream ranker, explicit DRM classification, and fast `-c copy` HLS `.ts` → `.mp4` stream-copy remuxing with safe `.ts` fallback.
+- **Resilient Active Media Detection & Pixeldrain Verification:** Single-video active viewport detection for **TikTok (No Watermark)** & **Instagram Reels**, plus **Pixeldrain** pre-download metadata inspection and official **SHA-256 verification**.
 
 ### 🧲 Built-in BitTorrent & Magnet Client (Rust `librqbit`)
 - **BEP-27 Compliant Fast Metadata & Persistent DHT:** Downloads torrents and `magnet:` links with persistent DHT state caching, strict BEP-27 private-torrent compliance (no public tracker/DHT leaks on private torrents), live metadata retry timer, selective file picking preserved across restarts, sequential streaming mode, configurable seeding ratio (`0.0`–`2.0` / unlimited), and **Wi-Fi Only** protection on Android.
 
 ### 🪟 Clean Windows Desktop UX, Instant Popups & Official Browser Extensions
 - **Instant Non-Blocking Capture & Progress Popup:** Capture dialogs dismiss immediately upon durable task commit and transition into a lightweight standalone progress popup (`GET /tasks/{id}/progress`) with **Run in Background**, **Open Main Window**, **Pause**, and **Cancel** controls — responsive even with 10,000+ download history items.
-- **Startup Minimized to Tray & Native Multi-Window:** Launches cleanly into the Windows System Tray (`--minimized`) with separate OS windows for Capture Popups and the Drop Bubble.
+- **Clean Desktop UX, Silent Notifications & IDM/Mister File Types Manager:** Launches cleanly into the Windows System Tray (`--minimized`) with a left-aligned live speed indicator, silent completion notifications by default, automatic category subfolders (`Videos`, `Music`, `Compressed`, `Documents`, `Programs`, `Torrents`), and a visual File Types & Exclusions Manager (`200+` extensions, `Min KB`, `Excluded Sites`, `URL Patterns`).
 - **Zero-Setup Official Browser Extensions (Firefox Approved v1.6.3 + Chrome Web Store + Full Edition):** Lightweight Manifest V3 bridge with **zero ad-blocking bloat** in the extension (all ad-blocking lives in PakDM Browser), automatic reconnect after Windows sleep/wake, durable browser-restart recovery, and pre-authorized Native Messaging for **Firefox Add-ons (`pakdm@madreesdigipro.com`)**, **Chrome Web Store (`bcpicljackaecniooofmfemkpndmodkb`)**, and the bundled **Full Edition (`kcjjckkgkokekimlblhlkkenahlifnpk`)**.
 
 ### 🛡️ Verification, Security & Pro Power Tools

@@ -9,10 +9,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:pak_download_manager/models/capture_rules.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/appearance_service.dart';
-import 'package:pak_download_manager/services/desktop_window_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/ipc_server.dart';
 import 'package:pak_download_manager/services/media_service.dart';
@@ -29,10 +29,10 @@ import 'package:pak_download_manager/widgets/app_sidebar.dart';
 import 'package:pak_download_manager/widgets/batch_grabber_dialog.dart';
 import 'package:pak_download_manager/widgets/browser_tab_view.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
-import 'package:pak_download_manager/widgets/drop_bubble_window.dart';
 import 'package:pak_download_manager/widgets/import_export_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
+import 'package:pak_download_manager/widgets/playlist_downloader_page.dart';
 import 'package:pak_download_manager/widgets/popup_window_app.dart';
 import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 import 'package:pak_download_manager/widgets/settings_page.dart';
@@ -64,15 +64,8 @@ Future<void> main(List<String> args) async {
         final decoded = jsonDecode(controller.arguments);
         if (decoded is Map<String, dynamic>) {
           final tool = decoded['tool'] as String?;
-          if (tool == 'drop_bubble') {
-            runApp(DropBubbleWindowApp(
-              windowController: controller,
-              title: decoded['title'] as String? ?? 'PakDM Drop Bubble',
-            ));
-            return;
-          }
-          // Safely ignore obsolete removed pooled progress window requests.
-          if (tool == 'progress') {
+          // Safely ignore obsolete removed secondary window requests.
+          if (tool != null && tool.isNotEmpty) {
             await controller.hide();
             return;
           }
@@ -184,18 +177,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _extensionConnected.value = true;
         }
       },
-      getConfig: () => {
-        'captureExts': _controller.browserCaptureExts
-            .split(RegExp(r'[\s,;]+'))
-            .map((e) => e.trim().replaceFirst('.', '').toLowerCase())
-            .where((e) => e.isNotEmpty)
-            .toList(),
-        'excludePatterns': _controller.browserExcludePatterns
-            .split(RegExp(r'[\r\n,;]+'))
-            .map((e) => e.trim())
-            .where((e) => e.isNotEmpty)
-            .toList(),
-      },
+      getConfig: () => _controller.captureRules.toExtensionConfigPayload(),
       getProgress: _controller.taskProgress,
       getTasks: () => _controller.items
           .map((it) => {
@@ -850,6 +832,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     _lastClipboardUrl = url;
     _suppressClipboardUntil = DateTime.now().add(const Duration(seconds: 4));
+
+    if (payload['confirmed'] != true &&
+        payload['kind'] == 'browser_download') {
+      final fname = payload['filename']?.toString();
+      final stage1 = _controller.captureRules.evaluateStage1(
+        url,
+        filename: fname,
+      );
+      final sizeBytes = (payload['totalBytes'] as num?)?.toInt();
+      final stage2Ok = _controller.captureRules
+          .evaluateStage2Metadata(contentLengthBytes: sizeBytes);
+      if (stage1 != CaptureStage1Decision.capture || !stage2Ok) {
+        _markPendingCapture(captureId, 'DISMISSED');
+        return {
+          'ok': false,
+          'skipped': true,
+          'reason': !stage2Ok ? 'below_min_size' : stage1.name,
+        };
+      }
+    }
 
     // Confirmed downloads coming back from the separate popup window.
     // Persist durably BEFORE returning ok & transitioning captureId -> COMMITTED.
@@ -1541,7 +1543,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       categoryCounts: categoryCounts,
                       onOpenMediaDownloader: () {
                         Navigator.of(context).pop();
-                        MediaDownloadDialog.show(context, controller: _controller);
+                        PlaylistDownloaderPage.open(
+                          context,
+                          controller: _controller,
+                          onOpenMainWindow: _openMainWindowForTask,
+                        );
                       },
                       onOpenSniffer: () {
                         Navigator.of(context).pop();
@@ -1588,6 +1594,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               overflow: TextOverflow.ellipsis,
             ),
             actions: [
+              if (_controller.totalSpeedBps > 0)
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 136),
+                    child: Chip(
+                      visualDensity: VisualDensity.compact,
+                      avatar: const Icon(Icons.speed, size: 16),
+                      label: Text(
+                        '${DownloadItem.formatBytes(_controller.totalSpeedBps)}/s',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ),
               if (isWide) ...[
                 if (showNavLabels) ...[
                   Padding(
@@ -1656,16 +1678,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ),
                 ],
               ],
-              if (_controller.totalSpeedBps > 0)
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                  child: Chip(
-                    avatar: const Icon(Icons.speed, size: 16),
-                    label: Text(
-                      '${DownloadItem.formatBytes(_controller.totalSpeedBps)}/s',
-                    ),
-                  ),
-                ),
               if (!isWide)
                 IconButton(
                   tooltip: 'Downloads',
@@ -1688,24 +1700,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ),
                 ),
               if (isWide && showInlineTools) ...[
-                if (Platform.isWindows) ...[
-                  IconButton(
-                    tooltip: 'Floating Drop Bubble',
-                    onPressed: () => DesktopWindowService.openToolWindow(
-                      toolKey: 'drop_bubble',
-                      title: 'PakDM Drop Bubble',
-                    ),
-                    icon: const Icon(Icons.bubble_chart_outlined),
-                  ),
-                ],
-                IconButton(
-                  tooltip: 'Social & Video Downloader',
-                  onPressed: () => MediaDownloadDialog.show(
-                    context,
-                    controller: _controller,
-                  ),
-                  icon: const Icon(Icons.video_library_outlined),
-                ),
                 IconButton(
                   tooltip: 'Start Guide & Browser Extension Setup',
                   onPressed: _openWelcomeGuide,
@@ -1728,16 +1722,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   icon: const Icon(Icons.apps_rounded),
                   onSelected: (choice) {
                     switch (choice) {
-                      case 'bubble':
-                        DesktopWindowService.openToolWindow(
-                          toolKey: 'drop_bubble',
-                          title: 'PakDM Drop Bubble',
-                        );
-                      case 'media':
-                        MediaDownloadDialog.show(
-                          context,
-                          controller: _controller,
-                        );
                       case 'guide':
                         _openWelcomeGuide();
                       case 'updates':
@@ -1745,17 +1729,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     }
                   },
                   itemBuilder: (_) => [
-                    if (Platform.isWindows) ...[
-                      const PopupMenuItem(
-                        value: 'bubble',
-                        child: Text('Floating Drop Bubble'),
-                      ),
-                      const PopupMenuDivider(),
-                    ],
-                    const PopupMenuItem(
-                      value: 'media',
-                      child: Text('Social & Video Downloader'),
-                    ),
                     const PopupMenuItem(
                       value: 'guide',
                       child: Text('Start Guide & Browser Extension'),
@@ -1791,9 +1764,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     });
                   },
                   categoryCounts: categoryCounts,
-                  onOpenMediaDownloader: () => MediaDownloadDialog.show(
+                  onOpenMediaDownloader: () => PlaylistDownloaderPage.open(
                     context,
                     controller: _controller,
+                    onOpenMainWindow: _openMainWindowForTask,
                   ),
                   onOpenSniffer: () =>
                       MiniBrowserDialog.show(context, _controller),

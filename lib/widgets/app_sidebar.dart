@@ -92,8 +92,8 @@ class AppSidebar extends StatelessWidget {
               ),
             ),
           _SidebarItem(
-            icon: Icons.video_library_outlined,
-            label: 'Video & Playlists',
+            icon: Icons.playlist_play_rounded,
+            label: 'Playlist Downloader',
             compact: compact,
             onTap: onOpenMediaDownloader,
           ),
