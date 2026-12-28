@@ -112,6 +112,22 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     await s.saveToFile(file);
   }
 
+  Future<void> _clearSession() async {
+    _urlCtrl.clear();
+    setState(() {
+      _session = null;
+      _error = null;
+      _batchBanner = null;
+      _estimatedSelectedBytes = 0;
+      _probedItemBytes.clear();
+      _toCtrl.clear();
+    });
+    try {
+      final file = await _sessionFile();
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
+  }
+
   bool _isAlreadyDownloaded(PlaylistSessionItem item) {
     final vid = item.identity.sourceVideoId;
     if (vid.isEmpty) return false;
@@ -444,11 +460,19 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                   child: TextField(
                     controller: _urlCtrl,
                     enabled: !_loading,
-                    decoration: const InputDecoration(
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
                       labelText: 'Paste YouTube Playlist or Channel URL',
                       hintText: 'https://www.youtube.com/playlist?list=...',
                       isDense: true,
-                      border: OutlineInputBorder(),
+                      border: const OutlineInputBorder(),
+                      suffixIcon: (_urlCtrl.text.isNotEmpty || _session != null)
+                          ? IconButton(
+                              tooltip: 'Clear playlist',
+                              icon: const Icon(Icons.clear_rounded),
+                              onPressed: _loading ? null : _clearSession,
+                            )
+                          : null,
                     ),
                     onSubmitted: (_) => _inspect(),
                   ),

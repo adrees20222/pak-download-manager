@@ -1624,7 +1624,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ? (showFullTitle ? 'PakDM - Pak Download Manager' : 'PakDM')
                   : (_mobileTabIndex == 0 && _showMobileDownloads)
                       ? 'Downloads'
-                      : const ['Home', 'Browser', 'Settings'][_mobileTabIndex],
+                      : const [
+                          'Home',
+                          'Browser',
+                          'Settings',
+                          'Playlist Downloader',
+                        ][_mobileTabIndex.clamp(0, 3)],
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
@@ -2340,7 +2345,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           bottomNavigationBar: isWide
               ? null
               : NavigationBar(
-                  selectedIndex: _mobileTabIndex,
+                  selectedIndex: _mobileTabIndex.clamp(0, 2),
                   onDestinationSelected: (i) => setState(() {
                     _mobileTabIndex = i;
                     if (i == 0) _showMobileDownloads = false;
