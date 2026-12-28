@@ -607,78 +607,130 @@ chrome.storage.onChanged.addListener((changes) => {
   }
 });
 
+const activeCaptureIds = new Set();
+const cdFilenameCache = new Map();
+
+function parseCdHeader(value) {
+  if (!value) return "";
+  const star = /filename\*\s*=\s*(?:UTF-8'')?([^;\r\n]+)/i.exec(value);
+  if (star) {
+    try {
+      return decodeURIComponent(star[1].trim().replace(/^["']|["']$/g, ""));
+    } catch (_) {}
+  }
+  const plain = /filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\r\n]+))/i.exec(value);
+  if (plain) {
+    const raw = (plain[1] || plain[2] || plain[3] || "").trim();
+    try {
+      return decodeURIComponent(raw);
+    } catch (_) {
+      return raw;
+    }
+  }
+  return "";
+}
+
+if (chrome.webRequest?.onHeadersReceived) {
+  chrome.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      if (!details?.url || !Array.isArray(details.responseHeaders)) return;
+      for (const h of details.responseHeaders) {
+        if ((h.name || "").toLowerCase() === "content-disposition") {
+          const parsed = parseCdHeader(h.value || "");
+          if (parsed) {
+            cdFilenameCache.set(details.url, { name: parsed, at: Date.now() });
+            if (cdFilenameCache.size > 200) {
+              const oldest = cdFilenameCache.keys().next().value;
+              cdFilenameCache.delete(oldest);
+            }
+          }
+          break;
+        }
+      }
+    },
+    { urls: ["http://*/*", "https://*/*"] },
+    ["responseHeaders"]
+  );
+}
+
 if (chrome.downloads?.onCreated) {
   chrome.downloads.onCreated.addListener(async (item) => {
     if (!autoCaptureEnabled) return;
     if (item.state === "complete") return; // Never duplicate an already-finished download.
+    if (activeCaptureIds.has(item.id)) return;
     const targetUrl = item?.finalUrl || item?.url || "";
     if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
       return; // Never intercept blob:, data:, or file: downloads
     }
     if (isExcludedUrl(targetUrl)) return;
 
-    const ext = extractExtension(targetUrl, item.filename);
+    const cachedCd = cdFilenameCache.get(targetUrl)?.name || "";
+    const rawItemName = item.filename ? item.filename.split(/[/\\]/).pop() || "" : "";
+    const cleanName = rawItemName || cachedCd;
+    const ext = extractExtension(targetUrl, cleanName);
     const largeFile = typeof item.fileSize === "number" && item.fileSize >= 5 * 1024 * 1024;
-    if (!captureExts.has(ext) && !largeFile) {
+    if (!captureExts.has(ext) && !largeFile && !cachedCd) {
       return;
     }
 
-    const cleanName = item.filename
-      ? item.filename.split(/[/\\]/).pop() || ""
-      : "";
-    const cookies = await getScopedCookieHeader(targetUrl);
-
-    // Pause browser download while PakDM handles durable persistence / popup confirmation.
+    // Pause IMMEDIATELY before any async cookie/RPC await to minimize native Save As race.
     if (item.paused) return;
+    activeCaptureIds.add(item.id);
     const requestId = generateRequestId();
     const intent = {requestId, createdAt: Date.now(), state: 'HANDING_OFF'};
     await savePendingCapture(requestId, item.id, intent);
     const pausedByUs = await safePauseBrowserDownload(item.id);
     if (!pausedByUs) {
+      activeCaptureIds.delete(item.id);
       await removePendingCapture(requestId);
       return;
     }
+    const cookies = await getScopedCookieHeader(targetUrl);
 
-    const resp = await sendNativeRpc("enqueueDownload", {
-      url: targetUrl,
-      kind: ext === "torrent" ? "torrent" : "download",
-      filename: cleanName || null,
-      fileSize: typeof item.fileSize === "number" && item.fileSize > 0 ? item.fileSize : null,
-      referer: item.referrer || "",
-      userAgent: navigator.userAgent || "",
-      cookies,
-      source: "auto_capture", expiresAt: intent.createdAt + PENDING_TTL_MS
-    }, RPC_TIMEOUT_MS, requestId);
+    try {
+      const resp = await sendNativeRpc("enqueueDownload", {
+        url: targetUrl,
+        kind: ext === "torrent" ? "torrent" : "download",
+        filename: cleanName || null,
+        fileSize: typeof item.fileSize === "number" && item.fileSize > 0 ? item.fileSize : null,
+        referer: item.referrer || "",
+        userAgent: navigator.userAgent || "",
+        cookies,
+        source: "auto_capture", expiresAt: intent.createdAt + PENDING_TTL_MS
+      }, RPC_TIMEOUT_MS, requestId);
 
-    // 1. Silent auto-capture mode: durably persisted with real numeric taskId.
-    if (
-      resp &&
-      resp.ok === true &&
-      ['TASK_ACCEPTED','DUPLICATE_REQUEST'].includes(resp.status) &&
-      isValidCommittedTaskId(resp.taskId)
-    ) {
-      if (await safeCancelBrowserDownload(item.id)) await removePendingCapture(requestId);
-      return;
-    }
+      // 1. Silent auto-capture mode: durably persisted with real numeric taskId.
+      if (
+        resp &&
+        resp.ok === true &&
+        ['TASK_ACCEPTED','DUPLICATE_REQUEST'].includes(resp.status) &&
+        isValidCommittedTaskId(resp.taskId)
+      ) {
+        if (await safeCancelBrowserDownload(item.id)) await removePendingCapture(requestId);
+        return;
+      }
 
-    // 2. Capture Popup mode: wait for explicit user decision & durable commit.
-    if (
-      resp &&
-      resp.ok === true &&
-      resp.status === "PENDING_CAPTURE" &&
-      typeof resp.captureId === "string" &&
-      resp.captureId.length > 0
-    ) {
-      await savePendingCapture(resp.captureId, item.id,
-        {...intent, state:'PENDING_CAPTURE'}, requestId);
-      await awaitPendingCapture(resp.captureId, item.id, intent.createdAt + PENDING_TTL_MS);
-      return;
-    }
+      // 2. Capture Popup mode: wait for explicit user decision & durable commit.
+      if (
+        resp &&
+        resp.ok === true &&
+        resp.status === "PENDING_CAPTURE" &&
+        typeof resp.captureId === "string" &&
+        resp.captureId.length > 0
+      ) {
+        await savePendingCapture(resp.captureId, item.id,
+          {...intent, state:'PENDING_CAPTURE'}, requestId);
+        await awaitPendingCapture(resp.captureId, item.id, intent.createdAt + PENDING_TTL_MS);
+        return;
+      }
 
-    // 3. Any error, timeout, desktop closed, or legacy synthetic `capture_*` ID:
-    // keep/resume the original browser download so zero downloads are ever lost!
-    if (pausedByUs) {
-      if (await safeResumeBrowserDownload(item.id)) await removePendingCapture(requestId);
+      // 3. Any error, timeout, desktop closed, or legacy synthetic `capture_*` ID:
+      // keep/resume the original browser download so zero downloads are ever lost!
+      if (pausedByUs) {
+        if (await safeResumeBrowserDownload(item.id)) await removePendingCapture(requestId);
+      }
+    } finally {
+      activeCaptureIds.delete(item.id);
     }
   });
 }

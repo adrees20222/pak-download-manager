@@ -3459,8 +3459,21 @@ class DownloadController extends ChangeNotifier {
     _saveState();
   }
 
+  void _killYtDlpProcessTree(int uiId) {
+    final proc = _ytDlpProcs.remove(uiId);
+    if (proc == null) return;
+    if (Platform.isWindows) {
+      unawaited(Process.run('taskkill', ['/F', '/T', '/PID', '${proc.pid}'])
+          .catchError((_) => ProcessResult(0, 0, '', '')));
+    }
+    try {
+      proc.kill(ProcessSignal.sigkill);
+    } catch (_) {}
+  }
+
   void pauseOrCancel(DownloadItem item, {String policyReason = 'user_paused'}) {
     _dartCancelFlags[item.uiId] = true;
+    item.generation += 1;
     _closeDartClientsFor(item.taskUuid);
     releaseRefreshSlot(item.taskUuid);
     if (item.taskKind == TaskKind.bundle) {
@@ -3469,20 +3482,45 @@ class DownloadController extends ChangeNotifier {
     } else {
       _bundleTokens.remove(item.uiId)?.pause();
     }
-    _ytDlpProcs.remove(item.uiId)?.kill();
+    _killYtDlpProcessTree(item.uiId);
     item.speedBps = 0;
     item.activeConnections = 0;
     item.recoveryState = policyReason;
     if (item.engineId != null &&
         _ffi.isAvailable &&
         item.status == DownloadItemStatus.running) {
-      item.isPausing = true;
-      _ffi.cancelDownload(item.engineId!);
-      notifyListeners();
-      return;
+      final cancelled = _ffi.cancelDownload(item.engineId!);
+      if (cancelled) {
+        item.isPausing = true;
+        final pauseGen = item.generation;
+        notifyListeners();
+        Timer(const Duration(milliseconds: 1500), () {
+          if (item.generation == pauseGen &&
+              item.isPausing &&
+              item.status == DownloadItemStatus.running) {
+            item.isPausing = false;
+            item.status = DownloadItemStatus.paused;
+            item.speedBps = 0;
+            item.activeConnections = 0;
+            notifyListeners();
+            _saveState();
+          }
+        });
+        return;
+      }
     }
     item.isPausing = false;
     item.status = DownloadItemStatus.paused;
+    notifyListeners();
+    _saveState();
+  }
+
+  void stopItem(DownloadItem item) {
+    pauseOrCancel(item, policyReason: 'user_stopped');
+    item.isPausing = false;
+    item.status = DownloadItemStatus.failed;
+    item.interruptionReason = 'Stopped by user';
+    item.error = 'Stopped by user';
     notifyListeners();
     _saveState();
   }
@@ -3781,7 +3819,7 @@ class DownloadController extends ChangeNotifier {
         unawaited(OfflineBundleRunner.deleteOwnedBundle(item.bundleDir!));
       }
     }
-    _ytDlpProcs.remove(item.uiId)?.kill();
+    _killYtDlpProcessTree(item.uiId);
     if (item.status == DownloadItemStatus.running && item.engineId != null) {
       _ffi.cancelDownload(item.engineId!);
     }
@@ -3792,6 +3830,7 @@ class DownloadController extends ChangeNotifier {
       item.protectedUrlRef = null;
     }
     if (deleteFileFromDisk) {
+      final ownedRoot = Directory(item.saveDir).absolute.path.toLowerCase();
       final targets = <String>{
         if (item.finalPath != null && item.finalPath!.isNotEmpty)
           item.finalPath!,
@@ -3802,7 +3841,13 @@ class DownloadController extends ChangeNotifier {
       for (final p in targets) {
         try {
           final f = File(p);
-          if (f.existsSync()) f.deleteSync();
+          if (!f.existsSync()) continue;
+          if (FileSystemEntity.isLinkSync(p)) continue;
+          final absParent = f.parent.absolute.path.toLowerCase();
+          if (absParent == ownedRoot ||
+              absParent.startsWith('$ownedRoot${Platform.pathSeparator}')) {
+            f.deleteSync();
+          }
         } catch (_) {}
       }
     }
@@ -3861,11 +3906,17 @@ class DownloadController extends ChangeNotifier {
   }
 
   void stopAll() {
-    for (final item in _items) {
+    for (final item in _items.toList()) {
       if (item.status == DownloadItemStatus.running ||
           item.status == DownloadItemStatus.queued) {
         pauseOrCancel(item);
       }
+    }
+  }
+
+  void deleteAll({bool deleteFiles = false}) {
+    for (final item in _items.toList()) {
+      removeItem(item, deleteFileFromDisk: deleteFiles);
     }
   }
 
@@ -4411,8 +4462,16 @@ class DownloadController extends ChangeNotifier {
   }) async {
     File? tmpCookieFile;
     Directory? mediaStage;
+    final startGen = item.generation;
+    bool isAborted() =>
+        _dartCancelFlags[item.uiId] == true ||
+        item.status == DownloadItemStatus.paused ||
+        item.generation != startGen ||
+        _removedTaskUuids.contains(item.taskUuid);
     try {
+      if (isAborted()) return;
       var tools = await MediaService.detectTools();
+      if (isAborted()) return;
       if (!tools.hasYtDlp && Platform.isWindows) {
         await MediaService.installOrUpdateYtDlp();
         tools = await MediaService.detectTools();
@@ -4527,12 +4586,17 @@ class DownloadController extends ChangeNotifier {
         pageUrl,
       ];
 
+      if (isAborted()) return;
       final proc = await Process.start(
         ytDlp,
         args,
         environment: {'PYTHONIOENCODING': 'utf-8'},
       );
       _ytDlpProcs[item.uiId] = proc;
+      if (isAborted()) {
+        _killYtDlpProcessTree(item.uiId);
+        return;
+      }
       item.activeConnections = 1;
 
       final progressRe = RegExp(
@@ -4555,6 +4619,7 @@ class DownloadController extends ChangeNotifier {
           .transform(utf8Safe)
           .transform(const LineSplitter())
           .listen((line) {
+        if (isAborted()) return;
         final pm = progressRe.firstMatch(line);
         if (pm != null) {
           final pct = double.tryParse(pm.group(1)!) ?? 0;
@@ -4580,7 +4645,7 @@ class DownloadController extends ChangeNotifier {
       final code = await proc.exitCode;
       await Future.wait([stderrDone, stdoutDone]);
       _ytDlpProcs.remove(item.uiId);
-      if (item.status == DownloadItemStatus.paused) return;
+      if (isAborted()) return;
 
       if (code == 0 && await File(stagedOutput).exists() &&
           await File(stagedOutput).length() > 0) {

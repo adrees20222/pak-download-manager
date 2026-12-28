@@ -14,6 +14,7 @@ import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/appearance_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/filename_resolver.dart';
 import 'package:pak_download_manager/services/ipc_server.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/native_host_service.dart';
@@ -946,6 +947,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (Platform.isWindows) {
       try {
         final normalized = Map<String, dynamic>.from(payload);
+        final currentFname = normalized['filename']?.toString() ?? '';
+        if (currentFname.isEmpty ||
+            FilenameResolver.isHashLikeWithoutExtension(currentFname)) {
+          final resolved = await FilenameResolver.resolveRemoteFilename(
+            url,
+            currentName: currentFname.isNotEmpty ? currentFname : null,
+            headers: {
+              if (payload['referer']?.toString().isNotEmpty == true)
+                'Referer': payload['referer'].toString(),
+              if (payload['cookies']?.toString().isNotEmpty == true)
+                'Cookie': payload['cookies'].toString(),
+            },
+          );
+          if (resolved != null && resolved.isNotEmpty) {
+            normalized['filename'] = resolved;
+          }
+        }
         normalized['saveDir'] ??= _controller.defaultSaveDir;
         if (!normalized.containsKey('kind')) {
           if (url.startsWith('magnet:') || url.toLowerCase().contains('.torrent')) {
@@ -1543,12 +1561,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       categoryCounts: categoryCounts,
                       onOpenMediaDownloader: () {
                         Navigator.of(context).pop();
-                        PlaylistDownloaderPage.open(
-                          context,
-                          controller: _controller,
-                          onOpenMainWindow: _openMainWindowForTask,
-                        );
+                        setState(() => _mobileTabIndex = 3);
                       },
+                      onOpenBrowser: () {
+                        Navigator.of(context).pop();
+                        setState(() => _mobileTabIndex = 1);
+                      },
+                      onOpenImportExport: () {
+                        Navigator.of(context).pop();
+                        ImportExportDialog.show(context, _controller);
+                      },
+                      onOpenBatchWildcard: () {
+                        Navigator.of(context).pop();
+                        BatchGrabberDialog.show(context, _controller);
+                      },
+                      onOpenScheduler: () {
+                        Navigator.of(context).pop();
+                        SchedulerDialog.show(context, _controller);
+                      },
+                      onCycleSpeed: _cycleSpeedLimit,
+                      speedLabel: limitLabel,
+                      schedulerEnabled: _controller.schedulerEnabled,
+                      isBrowserSelected: _mobileTabIndex == 1,
+                      isPlaylistSelected: _mobileTabIndex == 3,
                       onOpenSniffer: () {
                         Navigator.of(context).pop();
                         MiniBrowserDialog.show(context, _controller);
@@ -1638,16 +1673,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       label: Text('Downloads (${_controller.items.length})'),
                     ),
                   ),
-                  Padding(
-                    padding: const EdgeInsets.only(right: 4),
-                    child: FilledButton.tonalIcon(
-                      onPressed: () => setState(
-                        () => _mobileTabIndex = _mobileTabIndex == 1 ? 0 : 1,
-                      ),
-                      icon: const Icon(Icons.public_rounded, size: 18),
-                      label: const Text('Browser'),
-                    ),
-                  ),
                 ] else ...[
                   IconButton(
                     tooltip: 'Home',
@@ -1668,13 +1693,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       label: Text('${_controller.activeCount}'),
                       child: const Icon(Icons.download_rounded),
                     ),
-                  ),
-                  IconButton(
-                    tooltip: 'Browser',
-                    onPressed: () => setState(
-                      () => _mobileTabIndex = _mobileTabIndex == 1 ? 0 : 1,
-                    ),
-                    icon: const Icon(Icons.public_rounded),
                   ),
                 ],
               ],
@@ -1764,11 +1782,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     });
                   },
                   categoryCounts: categoryCounts,
-                  onOpenMediaDownloader: () => PlaylistDownloaderPage.open(
-                    context,
-                    controller: _controller,
-                    onOpenMainWindow: _openMainWindowForTask,
-                  ),
+                  onOpenMediaDownloader: () => setState(() => _mobileTabIndex = 3),
+                  onOpenBrowser: () => setState(() => _mobileTabIndex = 1),
+                  onOpenImportExport: () =>
+                      ImportExportDialog.show(context, _controller),
+                  onOpenBatchWildcard: () =>
+                      BatchGrabberDialog.show(context, _controller),
+                  onOpenScheduler: () =>
+                      SchedulerDialog.show(context, _controller),
+                  onCycleSpeed: _cycleSpeedLimit,
+                  speedLabel: limitLabel,
+                  schedulerEnabled: _controller.schedulerEnabled,
+                  isBrowserSelected: _mobileTabIndex == 1,
+                  isPlaylistSelected: _mobileTabIndex == 3,
                   onOpenSniffer: () =>
                       MiniBrowserDialog.show(context, _controller),
                   onOpenSettings: () => setState(() => _mobileTabIndex = 2),
@@ -1776,11 +1802,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               Expanded(
                 child: IndexedStack(
-                  index: isWide
-                      ? (_mobileTabIndex == 1
-                          ? 1
-                          : (_mobileTabIndex == 2 ? 2 : 0))
-                      : _mobileTabIndex,
+                  index: _mobileTabIndex.clamp(0, 3),
                   children: [
                     Column(
                       children: [
@@ -1979,53 +2001,90 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           FilledButton.tonalIcon(
                             onPressed: _controller.startAll,
                             icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                            label: const Text('Start All'),
+                            label: const Text('Resume All'),
                           ),
                           const SizedBox(width: 6),
                           FilledButton.tonalIcon(
                             onPressed: _controller.stopAll,
-                            icon: const Icon(Icons.stop_rounded, size: 18),
+                            icon: const Icon(Icons.pause_rounded, size: 18),
+                            label: const Text('Pause All'),
+                          ),
+                          const SizedBox(width: 6),
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              for (final it in _controller.items.toList()) {
+                                if (it.status == DownloadItemStatus.running ||
+                                    it.status == DownloadItemStatus.queued) {
+                                  _controller.stopItem(it);
+                                }
+                              }
+                            },
+                            icon: const Icon(Icons.stop_rounded, size: 16),
                             label: const Text('Stop All'),
                           ),
                           const SizedBox(width: 6),
                           OutlinedButton.icon(
                             onPressed: _controller.clearCompleted,
                             icon: const Icon(Icons.cleaning_services_outlined, size: 16),
-                            label: const Text('Clear Done'),
+                            label: const Text('Delete Completed'),
                           ),
                           const SizedBox(width: 6),
                           OutlinedButton.icon(
-                            onPressed: () =>
-                                ImportExportDialog.show(context, _controller),
-                            icon: const Icon(Icons.import_export, size: 16),
-                            label: const Text('Import / Export'),
-                          ),
-                          const SizedBox(width: 6),
-                          OutlinedButton.icon(
-                            onPressed: () =>
-                                BatchGrabberDialog.show(context, _controller),
-                            icon: const Icon(Icons.dynamic_feed_rounded, size: 16),
-                            label: const Text('Batch Wildcard'),
-                          ),
-                          const SizedBox(width: 6),
-                          OutlinedButton.icon(
-                            onPressed: () =>
-                                SchedulerDialog.show(context, _controller),
-                            icon: Icon(
-                              _controller.schedulerEnabled
-                                  ? Icons.schedule_send
-                                  : Icons.schedule,
-                              size: 16,
-                            ),
-                            label: Text(_controller.schedulerEnabled
-                                ? 'Scheduler ON'
-                                : 'Scheduler'),
-                          ),
-                          const SizedBox(width: 6),
-                          ActionChip(
-                            avatar: const Icon(Icons.speed, size: 16),
-                            label: Text(limitLabel),
-                            onPressed: _cycleSpeedLimit,
+                            onPressed: _controller.items.isEmpty
+                                ? null
+                                : () async {
+                                    final count = _controller.items.length;
+                                    var deleteFiles = false;
+                                    final ok = await showDialog<bool>(
+                                      context: context,
+                                      builder: (ctx) => StatefulBuilder(
+                                        builder: (ctx, setDlg) => AlertDialog(
+                                          title: const Text('Delete All Downloads?'),
+                                          content: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                'Remove all $count task(s) from the list?',
+                                              ),
+                                              const SizedBox(height: 8),
+                                              CheckboxListTile(
+                                                contentPadding: EdgeInsets.zero,
+                                                dense: true,
+                                                value: deleteFiles,
+                                                title: const Text(
+                                                  'Also delete files from disk',
+                                                ),
+                                                onChanged: (v) => setDlg(
+                                                  () => deleteFiles = v == true,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                          actions: [
+                                            TextButton(
+                                              onPressed: () =>
+                                                  Navigator.of(ctx).pop(false),
+                                              child: const Text('Cancel'),
+                                            ),
+                                            FilledButton(
+                                              onPressed: () =>
+                                                  Navigator.of(ctx).pop(true),
+                                              child: const Text('Delete All'),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                    if (ok == true) {
+                                      _controller.deleteAll(
+                                        deleteFiles: deleteFiles,
+                                      );
+                                    }
+                                  },
+                            icon: const Icon(Icons.delete_sweep_outlined, size: 16),
+                            label: const Text('Delete All'),
                           ),
                         ],
                       ),
@@ -2264,6 +2323,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       )
                     else
                       const SizedBox.shrink(),
+                    PlaylistDownloaderPage(
+                      controller: _controller,
+                      embedded: true,
+                      onOpenMainWindow: _openMainWindowForTask,
+                      onViewDownloads: () => setState(() {
+                        _mobileTabIndex = 0;
+                        _showMobileDownloads = true;
+                      }),
+                    ),
                   ],
                 ),
               ),

@@ -11,6 +11,15 @@ class AppSidebar extends StatelessWidget {
     required this.onOpenSniffer,
     required this.onOpenSettings,
     required this.onOpenAbout,
+    this.onOpenBrowser,
+    this.onOpenImportExport,
+    this.onOpenBatchWildcard,
+    this.onOpenScheduler,
+    this.onCycleSpeed,
+    this.speedLabel = 'Speed: Max',
+    this.schedulerEnabled = false,
+    this.isBrowserSelected = false,
+    this.isPlaylistSelected = false,
     this.compact = false,
   });
 
@@ -21,6 +30,15 @@ class AppSidebar extends StatelessWidget {
   final VoidCallback onOpenSniffer;
   final VoidCallback onOpenSettings;
   final VoidCallback onOpenAbout;
+  final VoidCallback? onOpenBrowser;
+  final VoidCallback? onOpenImportExport;
+  final VoidCallback? onOpenBatchWildcard;
+  final VoidCallback? onOpenScheduler;
+  final VoidCallback? onCycleSpeed;
+  final String speedLabel;
+  final bool schedulerEnabled;
+  final bool isBrowserSelected;
+  final bool isPlaylistSelected;
   final bool compact;
 
   IconData _categoryIcon(DownloadCategory c) => switch (c) {
@@ -92,11 +110,47 @@ class AppSidebar extends StatelessWidget {
               ),
             ),
           _SidebarItem(
+            icon: Icons.public_rounded,
+            label: 'Browser',
+            selected: isBrowserSelected,
+            compact: compact,
+            onTap: onOpenBrowser ?? onOpenSniffer,
+          ),
+          _SidebarItem(
             icon: Icons.playlist_play_rounded,
             label: 'Playlist Downloader',
+            selected: isPlaylistSelected,
             compact: compact,
             onTap: onOpenMediaDownloader,
           ),
+          if (onOpenImportExport != null)
+            _SidebarItem(
+              icon: Icons.import_export,
+              label: 'Import / Export',
+              compact: compact,
+              onTap: onOpenImportExport!,
+            ),
+          if (onOpenBatchWildcard != null)
+            _SidebarItem(
+              icon: Icons.dynamic_feed_rounded,
+              label: 'Batch Wildcard',
+              compact: compact,
+              onTap: onOpenBatchWildcard!,
+            ),
+          if (onOpenScheduler != null)
+            _SidebarItem(
+              icon: schedulerEnabled ? Icons.schedule_send : Icons.schedule,
+              label: schedulerEnabled ? 'Scheduler (ON)' : 'Scheduler',
+              compact: compact,
+              onTap: onOpenScheduler!,
+            ),
+          if (onCycleSpeed != null)
+            _SidebarItem(
+              icon: Icons.speed,
+              label: speedLabel,
+              compact: compact,
+              onTap: onCycleSpeed!,
+            ),
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 8),
             child: Divider(height: 1),

@@ -158,15 +158,19 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 "getDeviceNetworkAndBattery" -> {
-                    val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
                     var isWifi = false
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        val net = cm.activeNetwork
-                        val caps = if (net != null) cm.getNetworkCapabilities(net) else null
-                        isWifi = caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
-                    } else {
-                        @Suppress("DEPRECATION")
-                        isWifi = cm.activeNetworkInfo?.type == android.net.ConnectivityManager.TYPE_WIFI
+                    try {
+                        val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            val net = cm.activeNetwork
+                            val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+                            isWifi = caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+                        } else {
+                            @Suppress("DEPRECATION")
+                            isWifi = cm.activeNetworkInfo?.type == android.net.ConnectivityManager.TYPE_WIFI
+                        }
+                    } catch (_: SecurityException) {
+                        isWifi = false
                     }
                     val bm = getSystemService(android.content.Context.BATTERY_SERVICE) as android.os.BatteryManager
                     val batteryPercent = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)

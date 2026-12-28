@@ -7,20 +7,25 @@ import 'package:pak_download_manager/models/playlist_session.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
 import 'package:pak_download_manager/services/media_service.dart';
+import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 
-/// Dedicated full-screen Playlist Downloader with clean default UI,
+/// Dedicated Playlist Downloader with clean default UI,
 /// expandable "More options" (Pro engine always active), lazy list rendering,
 /// chunked durable batch enqueue, and session persistence.
 class PlaylistDownloaderPage extends StatefulWidget {
   final DownloadController controller;
   final String? initialUrl;
   final ValueChanged<int>? onOpenMainWindow;
+  final bool embedded;
+  final VoidCallback? onViewDownloads;
 
   const PlaylistDownloaderPage({
     super.key,
     required this.controller,
     this.initialUrl,
     this.onOpenMainWindow,
+    this.embedded = false,
+    this.onViewDownloads,
   });
 
   static Future<void> open(
@@ -57,6 +62,9 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
   String _search = '';
   bool _moreOptionsExpanded = false;
   bool _enqueuing = false;
+  bool _probingSizes = false;
+  int _estimatedSelectedBytes = 0;
+  final Map<String, int> _probedItemBytes = {};
   String? _batchBanner;
 
   @override
@@ -271,7 +279,51 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     };
   }
 
-  Future<void> _downloadSelected() async {
+  Future<void> _probeSelectedSizes() async {
+    final s = _session;
+    if (s == null || _probingSizes) return;
+    final selected = s.items
+        .where((it) => it.selected && !it.availability.isBlocked)
+        .toList();
+    if (selected.isEmpty) return;
+
+    setState(() {
+      _probingSizes = true;
+      _estimatedSelectedBytes = 0;
+    });
+
+    const maxConcurrent = 3;
+    var idx = 0;
+    Future<void> worker() async {
+      while (idx < selected.length && mounted) {
+        final item = selected[idx++];
+        final cached = _probedItemBytes[item.url];
+        if (cached != null) {
+          if (mounted) {
+            setState(() => _estimatedSelectedBytes += cached);
+          }
+          continue;
+        }
+        try {
+          final res = await MediaService.inspectUrl(item.url);
+          final int bytes = res.formats.isNotEmpty
+              ? (res.formats.first.sizeBytes ?? 0)
+              : 0;
+          if (bytes > 0) {
+            _probedItemBytes[item.url] = bytes;
+            if (mounted) {
+              setState(() => _estimatedSelectedBytes += bytes);
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    await Future.wait(List.generate(maxConcurrent, (_) => worker()));
+    if (mounted) setState(() => _probingSizes = false);
+  }
+
+  Future<void> _downloadSelected({bool schedulePaused = false}) async {
     final s = _session;
     if (s == null || _enqueuing) return;
     final candidates = s.items.where((it) {
@@ -327,6 +379,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
         batchKey: 'pl_${s.playlistId}_${DateTime.now().millisecondsSinceEpoch}_$c',
         entries: chunks[c],
         saveDir: targetDir,
+        startPaused: schedulePaused,
         maxParallelOverride: s.concurrency,
       );
       acceptedTotal += res.acceptedIds.length;
@@ -335,9 +388,14 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     if (!mounted) return;
     setState(() {
       _enqueuing = false;
-      _batchBanner = 'Queued $acceptedTotal video(s) into PakDM Downloads.';
+      _batchBanner = schedulePaused
+          ? 'Scheduled $acceptedTotal video(s) (paused until Scheduler runs).'
+          : 'Queued $acceptedTotal video(s) into PakDM Downloads.';
     });
     await _persistSession();
+    if (schedulePaused && mounted) {
+      await SchedulerDialog.show(context, widget.controller);
+    }
   }
 
   @override
@@ -352,26 +410,34 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
             .length ??
         0;
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Playlist Downloader'),
-        actions: [
-          if (s != null && s.items.isNotEmpty)
-            TextButton.icon(
-              onPressed: () {
-                final dir = widget.controller.defaultSaveDir;
-                if (dir.isNotEmpty) OpenFilex.open(dir);
-              },
-              icon: const Icon(Icons.folder_open_outlined),
-              label: const Text('Open Folder'),
+    final content = Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (widget.embedded) ...[
+            Row(
+              children: [
+                const Icon(Icons.playlist_play_rounded),
+                const SizedBox(width: 8),
+                Text(
+                  'Playlist Downloader',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const Spacer(),
+                if (s != null && s.items.isNotEmpty)
+                  TextButton.icon(
+                    onPressed: () {
+                      final dir = widget.controller.defaultSaveDir;
+                      if (dir.isNotEmpty) OpenFilex.open(dir);
+                    },
+                    icon: const Icon(Icons.folder_open_outlined),
+                    label: const Text('Open Folder'),
+                  ),
+              ],
             ),
-        ],
-      ),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
+            const SizedBox(height: 10),
+          ],
             Row(
               children: [
                 Expanded(
@@ -417,7 +483,13 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                 content: Text(_batchBanner!),
                 actions: [
                   TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
+                    onPressed: () {
+                      if (widget.embedded) {
+                        widget.onViewDownloads?.call();
+                      } else {
+                        Navigator.of(context).pop();
+                      }
+                    },
                     child: const Text('View Downloads'),
                   ),
                 ],
@@ -756,26 +828,83 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                 ),
               ),
               const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  FilledButton.icon(
-                    onPressed: (selectedCount == 0 || _enqueuing)
-                        ? null
-                        : _downloadSelected,
-                    icon: const Icon(Icons.download_rounded),
-                    label: Text(
-                      _enqueuing
-                          ? 'Adding...'
-                          : 'Download Selected ($selectedCount videos)',
-                    ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: (selectedCount == 0 || _probingSizes)
+                            ? null
+                            : _probeSelectedSizes,
+                        icon: _probingSizes
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.data_usage_rounded, size: 16),
+                        label: Text(
+                          _probingSizes
+                              ? 'Checking sizes...'
+                              : _estimatedSelectedBytes > 0
+                                  ? 'Est. ${DownloadItem.formatBytes(_estimatedSelectedBytes)}'
+                                  : 'Estimate Size',
+                        ),
+                      ),
+                    ],
+                  ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: (selectedCount == 0 || _enqueuing)
+                            ? null
+                            : () => _downloadSelected(schedulePaused: true),
+                        icon: const Icon(Icons.schedule, size: 18),
+                        label: const Text('Add to Scheduler'),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                        onPressed: (selectedCount == 0 || _enqueuing)
+                            ? null
+                            : () => _downloadSelected(schedulePaused: false),
+                        icon: const Icon(Icons.download_rounded),
+                        label: Text(
+                          _enqueuing
+                              ? 'Adding...'
+                              : 'Start Download ($selectedCount)',
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
             ],
           ],
         ),
+      );
+    if (widget.embedded) return content;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Playlist Downloader'),
+        actions: [
+          if (s != null && s.items.isNotEmpty)
+            TextButton.icon(
+              onPressed: () {
+                final dir = widget.controller.defaultSaveDir;
+                if (dir.isNotEmpty) OpenFilex.open(dir);
+              },
+              icon: const Icon(Icons.folder_open_outlined),
+              label: const Text('Open Folder'),
+            ),
+        ],
       ),
+      body: content,
     );
   }
 }
