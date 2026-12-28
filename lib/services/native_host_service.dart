@@ -14,15 +14,19 @@ class NativeHostService {
   /// RSA public key in `extension/manifest.json`) + official Store IDs.
   static const String bundledChromiumExtId = 'kcjjckkgkokekimlblhlkkenahlifnpk';
   static const String chromeStoreExtId = 'bcpicljackaecniooofmfemkpndmodkb';
+  static const String edgeStoreExtId = 'nfedpliaohoipmcjbbfmokdbkjljgckl';
 
   static const String chromeStoreUrl =
       'https://chromewebstore.google.com/detail/$chromeStoreExtId';
+  static const String edgeStoreUrl =
+      'https://microsoftedge.microsoft.com/addons/detail/$edgeStoreExtId';
   static const String firefoxAddonUrl =
       'https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/';
 
   static const List<String> officialChromiumStoreIds = <String>[
     bundledChromiumExtId,
     chromeStoreExtId,
+    edgeStoreExtId,
   ];
 
   static final RegExp _chromiumIdRe = RegExp(r'^[a-p]{32}$');

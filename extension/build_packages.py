@@ -41,7 +41,7 @@ def build_store_manifest(base_manifest: dict, *, debug_variant: bool = False) ->
     cws_manifest["name"] = (
         "PakDM Companion [STORE DEBUG]"
         if debug_variant
-        else "PakDM Companion — Pak Download Manager Bridge"
+        else "PakDM Companion"
     )
     cws_manifest["description"] = (
         "Connects browser file downloads and HTML5 media streams to the locally installed "
@@ -50,12 +50,6 @@ def build_store_manifest(base_manifest: dict, *, debug_variant: bool = False) ->
     cws_manifest["content_scripts"] = [
         {
             "matches": ["http://*/*", "https://*/*"],
-            "exclude_matches": [
-                "*://*.youtube.com/*",
-                "*://youtube.com/*",
-                "*://youtu.be/*",
-                "*://*.pixeldrain.com/*",
-            ],
             "js": ["active_media_detector.js", "player_button.js"],
             "css": ["styles.css"],
             "run_at": "document_idle",

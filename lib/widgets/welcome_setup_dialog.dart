@@ -143,11 +143,6 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
     }
     if (extDir != null) {
       await Clipboard.setData(ClipboardData(text: extDir));
-      if (Platform.isWindows && Directory(extDir).existsSync()) {
-        await Process.run('explorer', [extDir]).catchError(
-          (_) => ProcessResult(0, 1, '', ''),
-        );
-      }
     }
     var launched = false;
     if (Platform.isWindows) {
@@ -311,19 +306,13 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                 _stepRow(
                   cs,
                   '1',
-                  'Recommended: Install PakDM Companion directly from Chrome Web Store or Firefox Add-ons (auto-connects with zero manual setup).',
+                  'Install PakDM Companion in 1 click from the Chrome Web Store or Firefox Add-ons — it connects automatically via Native Messaging.',
                 ),
                 const SizedBox(height: 6),
                 _stepRow(
                   cs,
                   '2',
-                  'For the Full Power bundled extension in Chrome / Edge / Brave, click a browser button below — PakDM opens the extensions page and copies the folder path.',
-                ),
-                const SizedBox(height: 6),
-                _stepRow(
-                  cs,
-                  '3',
-                  'Enable "Developer mode" → "Load unpacked" → press Ctrl + V → Select Folder. Both Store and bundled builds auto-connect via Native Messaging!',
+                  'Need advanced unpacked testing? Click a browser button below to open chrome://extensions/ and copy the exact extension folder path.',
                 ),
                 const SizedBox(height: 12),
                 Wrap(
@@ -337,6 +326,14 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                       ),
                       icon: const Icon(Icons.storefront_rounded, size: 18),
                       label: const Text('Chrome Web Store'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: () => DeveloperAboutDialog.openUrl(
+                        context,
+                        NativeHostService.edgeStoreUrl,
+                      ),
+                      icon: const Icon(Icons.public_rounded, size: 18),
+                      label: const Text('Edge Add-ons'),
                     ),
                     FilledButton.tonalIcon(
                       onPressed: () => DeveloperAboutDialog.openUrl(
