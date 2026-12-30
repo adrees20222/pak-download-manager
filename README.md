@@ -48,15 +48,14 @@ Choose the installer for your device from the **[Latest Release (v1.7.3)](https:
 
 | Platform | File / Store Link | Best For |
 | :--- | :--- | :--- |
-| **🪟 Windows (64-bit)** | `PakDownloadManager-Setup-v1.7.3.exe` | Full Windows installer (Rust engine, pre-authorized Store + Full Native Host, VC++/WebView2 checks, System Tray & Full Extension) |
+| **🪟 Windows (64-bit)** | `PakDownloadManager-Setup-v1.7.3.exe` | Full Windows installer (Rust engine, pre-authorized Store Native Host, VC++/WebView2 checks & System Tray) |
 | **🤖 Android (Recommended)** | `pakdm-android-arm64-v8a-v1.7.3.apk` | Most modern 64-bit Android phones |
 | **🤖 Android (Universal)** | `pakdm-android-universal-v1.7.3.apk` | All-in-one APK compatible with every Android CPU architecture |
 | **🤖 Android (32-bit)** | `pakdm-android-armeabi-v7a-v1.7.3.apk` | Older 32-bit Android smartphones |
 | **🤖 Android (x86_64)** | `pakdm-android-x86_64-v1.7.3.apk` | Android tablets, Chromebooks & emulators |
-| **🦊 Firefox Add-on** | [Firefox Add-ons Store (approved v1.7.1)](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) / `pakdm-firefox-v1.7.3.zip` | Official signed Mozilla Firefox Companion (auto-connect) |
-| **🛒 Chrome Web Store** | [Chrome Web Store](https://chromewebstore.google.com/detail/bcpicljackaecniooofmfemkpndmodkb) / `pakdm-extension-chrome-store-v1.7.3.zip` | Official Companion Bridge (pre-authorized ID `bcpicljackaecniooofmfemkpndmodkb`) |
-| **🌀 Microsoft Edge Add-ons** | [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/nfedpliaohoipmcjbbfmokdbkjljgckl) / `pakdm-extension-edge-store-v1.7.3.zip` | Official Edge Companion Bridge (pre-authorized ID `nfedpliaohoipmcjbbfmokdbkjljgckl`) |
-| **🧩 Browser Extension (Full Edition)** | `pakdm-extension-v1.7.3.zip` | Full Power Chromium Companion for Chrome, Edge & Brave (auto-connect fixed ID, Capture Popup, video player pill, TikTok/IG/Pixeldrain & stream sniffer) |
+| **🦊 Firefox Add-on** | [Firefox Add-ons Store](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) | Official signed Mozilla Firefox Companion (auto-connect) |
+| **🛒 Chrome Web Store** | [Chrome Web Store](https://chromewebstore.google.com/detail/bcpicljackaecniooofmfemkpndmodkb) | Official Chrome & Brave Companion (pre-authorized ID `bcpicljackaecniooofmfemkpndmodkb`) |
+| **🌀 Microsoft Edge Add-ons** | [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/nfedpliaohoipmcjbbfmokdbkjljgckl) | Official Edge Companion (pre-authorized ID `nfedpliaohoipmcjbbfmokdbkjljgckl`) |
 
 > **Platform Focus:** Active development and OTA updates focus on **Windows (64-bit)** and **Android**. Historical desktop archives from earlier releases remain available on the [Releases page](https://github.com/adrees20222/pak-download-manager/releases).
 >
@@ -154,14 +153,12 @@ flutter build apk --release --split-per-abi
 
 ## 🧩 Browser Extension Setup (Chrome / Edge / Brave / Firefox)
 
-1. Install and launch **Pak Download Manager v1.7.3** on Windows — the installer automatically registers Native Messaging and 1-click store auto-prompt for **Chrome, Edge, Brave, and Firefox** with pre-authorized official IDs.
-2. **Option A — Official Store Install (Recommended, 1-Click Auto-Connect):**
-   - **Firefox (Approved v1.7.1):** Install directly from **[Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/)**.
+1. Install and launch **Pak Download Manager v1.7.3** on Windows — the installer automatically registers Native Messaging for **Chrome, Edge, Brave, and Firefox** with pre-authorized official store IDs.
+2. **Official Store Install (1-Click Auto-Connect):**
+   - **Firefox:** Install directly from **[Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/)**.
    - **Chrome / Brave:** Install from **[Chrome Web Store](https://chromewebstore.google.com/detail/bcpicljackaecniooofmfemkpndmodkb)** *(pre-authorized ID `bcpicljackaecniooofmfemkpndmodkb`)*.
    - **Microsoft Edge:** Install from **[Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/nfedpliaohoipmcjbbfmokdbkjljgckl)** *(pre-authorized ID `nfedpliaohoipmcjbbfmokdbkjljgckl`)*.
-3. **Option B — Bundled Full Power Edition (Chrome / Edge / Brave):**
-   - Open the **Welcome & Extension Setup Guide** (top-bar Extension icon) → click **Chrome (Full)**, **Edge (Full)**, or **Brave (Full)** → enable **Developer mode** → **Load unpacked** → press **`Ctrl + V`** → **Select Folder**.
-4. Done! PakDM Companion auto-connects immediately via Native Messaging (**`Connected`**) with zero manual pairing and automatically reconnects after browser restarts or system sleep/wake. *(See [Extension Privacy Policy](docs/EXTENSION_PRIVACY_POLICY.md) for full local-only disclosure.)*
+3. Done! PakDM Companion auto-connects immediately via Native Messaging (**`Connected`**) with zero manual pairing and automatically reconnects after browser restarts or system sleep/wake. *(See [Extension Privacy Policy](docs/EXTENSION_PRIVACY_POLICY.md) for full local-only disclosure.)*
 
 ---
 
