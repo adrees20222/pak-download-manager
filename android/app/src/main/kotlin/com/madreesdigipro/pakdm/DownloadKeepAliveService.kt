@@ -200,7 +200,7 @@ class DownloadKeepAliveService : Service() {
             val notif = builder
                 .setContentTitle("Downloads paused (Android background limit)")
                 .setContentText("6-hour background transfer limit reached. Open PakDM to resume safely.")
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .build()
@@ -343,7 +343,7 @@ class DownloadKeepAliveService : Service() {
             builder
                 .setContentTitle(notifTitle)
                 .setContentText(notifBody)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
@@ -445,7 +445,7 @@ class DownloadKeepAliveService : Service() {
             val notif = builder
                 .setContentTitle(if (isError) "Download Failed: $title" else "Download Complete: $title")
                 .setContentText(body)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .build()

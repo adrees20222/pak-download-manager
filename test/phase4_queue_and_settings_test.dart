@@ -14,7 +14,9 @@ void main() {
   test('All settings and scheduler options persist across controller restart', () async {
     final tmp = await Directory.systemTemp.createTemp('pakdm_p4_set_');
     addTearDown(() async {
-      if (await tmp.exists()) await tmp.delete(recursive: true);
+      try {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      } catch (_) {}
     });
     AppProfile.setOverridesForTest(
       profile: AppRunProfile.debug,
@@ -82,7 +84,9 @@ void main() {
   test('resumeOrRetry enforces maxParallelDownloads cap and exportUrlsText skips signed URLs', () async {
     final tmp = await Directory.systemTemp.createTemp('pakdm_p4_q_');
     addTearDown(() async {
-      if (await tmp.exists()) await tmp.delete(recursive: true);
+      try {
+        if (await tmp.exists()) await tmp.delete(recursive: true);
+      } catch (_) {}
     });
     AppProfile.setOverridesForTest(
       profile: AppRunProfile.debug,

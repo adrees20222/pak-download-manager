@@ -14,6 +14,7 @@ import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/address_refresh_session.dart';
 import 'package:pak_download_manager/services/appearance_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/download_launch_policy.dart';
 import 'package:pak_download_manager/services/filename_resolver.dart';
 import 'package:pak_download_manager/services/ipc_server.dart';
 import 'package:pak_download_manager/services/media_service.dart';
@@ -38,6 +39,7 @@ import 'package:pak_download_manager/widgets/popup_window_app.dart';
 import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 import 'package:pak_download_manager/widgets/settings_page.dart';
 import 'package:pak_download_manager/widgets/tool_window_app.dart';
+import 'package:pak_download_manager/widgets/torrent_downloader_page.dart';
 import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 import 'package:pak_download_manager/widgets/update_dialog.dart';
 import 'package:pak_download_manager/widgets/welcome_setup_dialog.dart';
@@ -142,10 +144,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _mobileTabIndex = 0; // 0 = Home, 1 = Browser, 2 = Settings
   bool _showMobileDownloads = false;
   bool _shareOverlayMode = false;
+  bool _openedPlaylistFromShare = false;
+  VoidCallback? _playlistShareFinishCallback;
   int? _highlightedUiId;
   Timer? _highlightTimer;
   String _appVersion = '...${AppProfile.debugLabel}';
   String? _browserUrl;
+  String? _pendingPlaylistUrl;
+  int _playlistInspectNonce = 0;
   final TextEditingController _homeQuickUrlCtrl = TextEditingController();
   final FocusNode _desktopSearchFocus = FocusNode();
 
@@ -506,6 +512,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  void _openPlaylistDownloaderWithUrl(
+    String url, {
+    bool fromShare = false,
+    VoidCallback? onFlowFinished,
+  }) {
+    if (!mounted) return;
+    setState(() {
+      _shareOverlayMode = false;
+      _showMobileDownloads = false;
+      _openedPlaylistFromShare = fromShare;
+      _playlistShareFinishCallback = onFlowFinished;
+      _pendingPlaylistUrl = url.trim();
+      _playlistInspectNonce++;
+      _mobileTabIndex = 3;
+    });
+  }
+
   void _openMainWindowForTask(int uiId) {
     if (!mounted) return;
     if (Platform.isWindows) {
@@ -535,6 +558,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _scheduleProgressDialog(int uiId, {bool fromShare = false}) {
+    if (!DownloadLaunchPolicy.shouldShowProgressDialogAfterStart) return;
     if (uiId <= 0 || !mounted) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -655,6 +679,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           context,
           controller: _controller,
           initialUrl: raw,
+          onOpenPlaylistDownloader: _openPlaylistDownloaderWithUrl,
         );
       } else if (localDecision.kind == UrlRouteKind.magnetOrTorrent) {
         TorrentPickerDialog.show(
@@ -739,6 +764,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           context,
           _controller,
           onOpenMainWindow: _openMainWindowForTask,
+          onOpenPlaylistDownloader: _openPlaylistDownloaderWithUrl,
           initialUrl: decision.normalizedInput,
           initialFilename: decision.suggestedFilename,
         );
@@ -752,6 +778,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           fromShare: fromShare,
           onOpenMainWindow: _openMainWindowForTask,
           onFlowFinished: onFlowFinished,
+          onOpenPlaylistDownloader: (u) => _openPlaylistDownloaderWithUrl(
+            u,
+            fromShare: fromShare,
+            onFlowFinished: onFlowFinished,
+          ),
         );
       case UrlRouteKind.webPage:
       case UrlRouteKind.webSearch:
@@ -781,6 +812,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     context,
                     _controller,
                     onOpenMainWindow: _openMainWindowForTask,
+                    onOpenPlaylistDownloader: _openPlaylistDownloaderWithUrl,
                     initialUrl: decision.normalizedInput,
                   );
                 }
@@ -812,6 +844,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         onFlowFinished: () {
           if (mounted) {
             setState(() => _shareOverlayMode = false);
+            if (Platform.isAndroid) {
+              _shareChannel.invokeMethod('moveToBack').catchError((_) {});
+            }
           }
         },
       ));
@@ -1017,6 +1052,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         context,
         controller: _controller,
         initialUrl: url,
+        onOpenPlaylistDownloader: _openPlaylistDownloaderWithUrl,
       );
       if (_pendingCaptures[captureId]?['status'] == 'PENDING_CAPTURE') {
         _markPendingCapture(captureId, 'DISMISSED');
@@ -1485,7 +1521,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       spacing: 10,
                       children: [
                         FilledButton.icon(
-                          onPressed: () => AddDownloadDialog.show(context, _controller),
+                          onPressed: () => AddDownloadDialog.show(
+                            context,
+                            _controller,
+                            onOpenMainWindow: _openMainWindowForTask,
+                            onOpenPlaylistDownloader:
+                                _openPlaylistDownloaderWithUrl,
+                          ),
                           icon: const Icon(Icons.add),
                           label: const Text('Add URL'),
                         ),
@@ -1543,7 +1585,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return CallbackShortcuts(
           bindings: <ShortcutActivator, VoidCallback>{
             const SingleActivator(LogicalKeyboardKey.keyN, control: true): () =>
-                AddDownloadDialog.show(context, _controller),
+                AddDownloadDialog.show(
+                  context,
+                  _controller,
+                  onOpenMainWindow: _openMainWindowForTask,
+                  onOpenPlaylistDownloader: _openPlaylistDownloaderWithUrl,
+                ),
             const SingleActivator(LogicalKeyboardKey.keyF, control: true): () =>
                 _desktopSearchFocus.requestFocus(),
           },
@@ -1562,6 +1609,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       onOpenMediaDownloader: () {
                         Navigator.of(context).pop();
                         setState(() => _mobileTabIndex = 3);
+                      },
+                      onOpenTorrentDownloader: () {
+                        Navigator.of(context).pop();
+                        setState(() => _mobileTabIndex = 4);
                       },
                       onOpenBrowser: () {
                         Navigator.of(context).pop();
@@ -1584,6 +1635,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       schedulerEnabled: _controller.schedulerEnabled,
                       isBrowserSelected: _mobileTabIndex == 1,
                       isPlaylistSelected: _mobileTabIndex == 3,
+                      isTorrentSelected: _mobileTabIndex == 4,
                       onOpenSniffer: () {
                         Navigator.of(context).pop();
                         MiniBrowserDialog.show(context, _controller);
@@ -1629,7 +1681,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           'Browser',
                           'Settings',
                           'Playlist Downloader',
-                        ][_mobileTabIndex.clamp(0, 3)],
+                          'Torrent Downloader',
+                        ][_mobileTabIndex.clamp(0, 4)],
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
@@ -1788,6 +1841,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   },
                   categoryCounts: categoryCounts,
                   onOpenMediaDownloader: () => setState(() => _mobileTabIndex = 3),
+                  onOpenTorrentDownloader: () =>
+                      setState(() => _mobileTabIndex = 4),
                   onOpenBrowser: () => setState(() => _mobileTabIndex = 1),
                   onOpenImportExport: () =>
                       ImportExportDialog.show(context, _controller),
@@ -1800,6 +1855,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   schedulerEnabled: _controller.schedulerEnabled,
                   isBrowserSelected: _mobileTabIndex == 1,
                   isPlaylistSelected: _mobileTabIndex == 3,
+                  isTorrentSelected: _mobileTabIndex == 4,
                   onOpenSniffer: () =>
                       MiniBrowserDialog.show(context, _controller),
                   onOpenSettings: () => setState(() => _mobileTabIndex = 2),
@@ -1807,7 +1863,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               Expanded(
                 child: IndexedStack(
-                  index: _mobileTabIndex.clamp(0, 3),
+                  index: _mobileTabIndex.clamp(0, 4),
                   children: [
                     Column(
                       children: [
@@ -1942,7 +1998,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                         FilledButton.icon(
                                           onPressed: () =>
                                               AddDownloadDialog.show(
-                                                  context, _controller),
+                                            context,
+                                            _controller,
+                                            onOpenMainWindow:
+                                                _openMainWindowForTask,
+                                            onOpenPlaylistDownloader:
+                                                _openPlaylistDownloaderWithUrl,
+                                          ),
                                           icon: const Icon(Icons.add, size: 18),
                                           label: const Text('Add URL'),
                                         ),
@@ -2004,37 +2066,239 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       child: Row(
                         children: [
                           FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 8),
+                            ),
                             onPressed: _controller.startAll,
-                            icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                            label: const Text('Resume All'),
+                            icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                            label: const Text('Resume All',
+                                style: TextStyle(fontSize: 12.5)),
                           ),
                           const SizedBox(width: 6),
                           FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 8),
+                            ),
                             onPressed: _controller.stopAll,
-                            icon: const Icon(Icons.pause_rounded, size: 18),
-                            label: const Text('Pause All'),
+                            icon: const Icon(Icons.pause_rounded, size: 16),
+                            label: const Text('Pause All',
+                                style: TextStyle(fontSize: 12.5)),
                           ),
                           const SizedBox(width: 6),
                           OutlinedButton.icon(
-                            onPressed: () {
-                              for (final it in _controller.items.toList()) {
-                                if (it.status == DownloadItemStatus.running ||
-                                    it.status == DownloadItemStatus.queued) {
-                                  _controller.stopItem(it);
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 8),
+                            ),
+                            onPressed: _controller.failedCount == 0
+                                ? null
+                                : () async {
+                                    final failed = _controller.items
+                                        .where((i) =>
+                                            i.status ==
+                                            DownloadItemStatus.failed)
+                                        .toList();
+                                    final selectedIds =
+                                        failed.map((e) => e.uiId).toSet();
+                                    final choice = await showDialog<String>(
+                                      context: context,
+                                      builder: (ctx) => StatefulBuilder(
+                                        builder: (ctx, setDlg) => AlertDialog(
+                                          title: Text(
+                                            'Retry Failed (${failed.length})',
+                                          ),
+                                          content: SizedBox(
+                                            width: 480,
+                                            height: 300,
+                                            child: Column(
+                                              children: [
+                                                Row(
+                                                  children: [
+                                                    TextButton(
+                                                      onPressed: () => setDlg(
+                                                        () => selectedIds.addAll(
+                                                          failed.map(
+                                                            (e) => e.uiId,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      child: const Text(
+                                                        'Select All',
+                                                      ),
+                                                    ),
+                                                    TextButton(
+                                                      onPressed: () => setDlg(
+                                                        selectedIds.clear,
+                                                      ),
+                                                      child: const Text(
+                                                        'Deselect All',
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                                Expanded(
+                                                  child: ListView.builder(
+                                                    itemCount: failed.length,
+                                                    itemBuilder: (_, idx) {
+                                                      final f = failed[idx];
+                                                      final checked =
+                                                          selectedIds.contains(
+                                                        f.uiId,
+                                                      );
+                                                      return CheckboxListTile(
+                                                        dense: true,
+                                                        value: checked,
+                                                        title: Text(
+                                                          f.filename,
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                        ),
+                                                        subtitle: Text(
+                                                          f.error ?? 'Failed',
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                        ),
+                                                        onChanged: (v) =>
+                                                            setDlg(() {
+                                                          if (v == true) {
+                                                            selectedIds
+                                                                .add(f.uiId);
+                                                          } else {
+                                                            selectedIds
+                                                                .remove(f.uiId);
+                                                          }
+                                                        }),
+                                                      );
+                                                    },
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          actions: [
+                                            TextButton(
+                                              onPressed: () =>
+                                                  Navigator.of(ctx).pop(),
+                                              child: const Text('Cancel'),
+                                            ),
+                                            OutlinedButton(
+                                              onPressed: selectedIds.isEmpty
+                                                  ? null
+                                                  : () => Navigator.of(ctx)
+                                                      .pop('selected'),
+                                              child: Text(
+                                                'Retry Selected (${selectedIds.length})',
+                                              ),
+                                            ),
+                                            FilledButton(
+                                              onPressed: () =>
+                                                  Navigator.of(ctx).pop('all'),
+                                              child: const Text('Retry All'),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                    if (choice == 'all') {
+                                      _controller.retryFailedItems();
+                                    } else if (choice == 'selected') {
+                                      final chosen = failed
+                                          .where(
+                                            (e) => selectedIds.contains(e.uiId),
+                                          )
+                                          .toList();
+                                      _controller.retryFailedItems(chosen);
+                                    }
+                                  },
+                            icon: const Icon(Icons.refresh_rounded, size: 15),
+                            label: Text(
+                              'Retry Failed (${_controller.failedCount})',
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 8),
+                            ),
+                            onPressed: () async {
+                              final completedCount = _controller.items
+                                  .where((i) =>
+                                      i.status == DownloadItemStatus.completed)
+                                  .length;
+                              if (completedCount == 0) return;
+                              var deleteFiles = false;
+                              final ok = await showDialog<bool>(
+                                context: context,
+                                builder: (ctx) => StatefulBuilder(
+                                  builder: (ctx, setDlg) => AlertDialog(
+                                    title: const Text('Delete Completed?'),
+                                    content: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'Clear $completedCount completed item(s) from history?',
+                                        ),
+                                        const SizedBox(height: 8),
+                                        CheckboxListTile(
+                                          contentPadding: EdgeInsets.zero,
+                                          dense: true,
+                                          value: deleteFiles,
+                                          title: const Text(
+                                            'Also delete completed files from disk',
+                                          ),
+                                          onChanged: (v) => setDlg(
+                                            () => deleteFiles = v == true,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.of(ctx).pop(false),
+                                        child: const Text('Cancel'),
+                                      ),
+                                      FilledButton(
+                                        onPressed: () =>
+                                            Navigator.of(ctx).pop(true),
+                                        child: const Text('Clear'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                              if (ok == true) {
+                                if (deleteFiles) {
+                                  _controller.deleteCompleted(deleteFiles: true);
+                                } else {
+                                  _controller.clearCompleted();
                                 }
                               }
                             },
-                            icon: const Icon(Icons.stop_rounded, size: 16),
-                            label: const Text('Stop All'),
+                            icon: const Icon(Icons.cleaning_services_outlined,
+                                size: 15),
+                            label: const Text('Delete Completed',
+                                style: TextStyle(fontSize: 12.5)),
                           ),
                           const SizedBox(width: 6),
                           OutlinedButton.icon(
-                            onPressed: _controller.clearCompleted,
-                            icon: const Icon(Icons.cleaning_services_outlined, size: 16),
-                            label: const Text('Delete Completed'),
-                          ),
-                          const SizedBox(width: 6),
-                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 8),
+                            ),
                             onPressed: _controller.items.isEmpty
                                 ? null
                                 : () async {
@@ -2158,8 +2422,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       child: items.isEmpty
                           ? _EmptyState(
                               engineReady: _controller.engineReady,
-                              onAdd: () =>
-                                  AddDownloadDialog.show(context, _controller),
+                              onAdd: () => AddDownloadDialog.show(
+                                context,
+                                _controller,
+                                onOpenMainWindow: _openMainWindowForTask,
+                                onOpenPlaylistDownloader:
+                                    _openPlaylistDownloaderWithUrl,
+                              ),
                             )
                           : isWide
                               ? _DesktopDownloadTable(
@@ -2185,6 +2454,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                         controller: _controller,
                                         initialUrl: mediaPage,
                                         replaceItem: item,
+                                        onOpenMainWindow: _openMainWindowForTask,
+                                        onOpenPlaylistDownloader:
+                                            _openPlaylistDownloaderWithUrl,
                                       );
                                     } else {
                                       _controller.resumeOrRetry(item);
@@ -2240,6 +2512,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       controller: _controller,
                                       initialUrl: mediaPage,
                                       replaceItem: item,
+                                      onOpenMainWindow: _openMainWindowForTask,
+                                      onOpenPlaylistDownloader:
+                                          _openPlaylistDownloaderWithUrl,
                                     );
                                   } else {
                                     _controller.resumeOrRetry(item);
@@ -2331,7 +2606,31 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     PlaylistDownloaderPage(
                       controller: _controller,
                       embedded: true,
+                      initialUrl: _pendingPlaylistUrl,
+                      inspectNonce: _playlistInspectNonce,
                       onOpenMainWindow: _openMainWindowForTask,
+                      onViewDownloads: () => setState(() {
+                        _mobileTabIndex = 0;
+                        _showMobileDownloads = true;
+                      }),
+                      onFlowFinished: () {
+                        if (_openedPlaylistFromShare && Platform.isAndroid) {
+                          final cb = _playlistShareFinishCallback;
+                          _openedPlaylistFromShare = false;
+                          _playlistShareFinishCallback = null;
+                          if (cb != null) {
+                            cb();
+                          } else {
+                            _windowChannel
+                                .invokeMethod('moveTaskToBack')
+                                .catchError((_) {});
+                          }
+                        }
+                      },
+                    ),
+                    TorrentDownloaderPage(
+                      controller: _controller,
+                      embedded: true,
                       onViewDownloads: () => setState(() {
                         _mobileTabIndex = 0;
                         _showMobileDownloads = true;
@@ -2384,7 +2683,7 @@ class _EmptyState extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,

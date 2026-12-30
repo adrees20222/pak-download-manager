@@ -20,6 +20,8 @@ class AppSidebar extends StatelessWidget {
     this.schedulerEnabled = false,
     this.isBrowserSelected = false,
     this.isPlaylistSelected = false,
+    this.onOpenTorrentDownloader,
+    this.isTorrentSelected = false,
     this.compact = false,
   });
 
@@ -39,6 +41,8 @@ class AppSidebar extends StatelessWidget {
   final bool schedulerEnabled;
   final bool isBrowserSelected;
   final bool isPlaylistSelected;
+  final VoidCallback? onOpenTorrentDownloader;
+  final bool isTorrentSelected;
   final bool compact;
 
   IconData _categoryIcon(DownloadCategory c) => switch (c) {
@@ -123,6 +127,14 @@ class AppSidebar extends StatelessWidget {
             compact: compact,
             onTap: onOpenMediaDownloader,
           ),
+          if (onOpenTorrentDownloader != null)
+            _SidebarItem(
+              icon: Icons.hub_outlined,
+              label: 'Torrent Downloader',
+              selected: isTorrentSelected,
+              compact: compact,
+              onTap: onOpenTorrentDownloader!,
+            ),
           if (onOpenImportExport != null)
             _SidebarItem(
               icon: Icons.import_export,

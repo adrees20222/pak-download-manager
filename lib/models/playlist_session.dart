@@ -113,6 +113,7 @@ class PlaylistSessionItem {
   });
 
   PlaylistSessionItem copyWith({
+    int? durationSeconds,
     bool? selected,
     PlaylistAvailabilityState? availability,
     String? availabilityDetail,
@@ -123,7 +124,7 @@ class PlaylistSessionItem {
       index: index,
       title: title,
       url: url,
-      durationSeconds: durationSeconds,
+      durationSeconds: durationSeconds ?? this.durationSeconds,
       thumbnailUrl: thumbnailUrl,
       identity: identity,
       availability: availability ?? this.availability,

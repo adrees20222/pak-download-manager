@@ -117,6 +117,44 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
   bool get _isPixeldrain =>
       PixeldrainService.isPixeldrainFileUrl(_urlCtrl.text.trim());
 
+  static bool _isHlsOrDashUrl(String url) {
+    final lower = url.toLowerCase();
+    return lower.contains('.m3u8') ||
+        lower.contains('.mpd') ||
+        lower.contains('mpegurl') ||
+        lower.contains('/hls/');
+  }
+
+  static String resolveInitialFilename({
+    required String url,
+    required String filename,
+    String? pageTitle,
+  }) {
+    final trimmedName = filename.trim();
+    if (!_isHlsOrDashUrl(url)) {
+      return trimmedName;
+    }
+    final lowerName = trimmedName.toLowerCase();
+    final isGenericHls = lowerName.isEmpty ||
+        lowerName == 'playlist.m3u8' ||
+        lowerName == 'index.m3u8' ||
+        lowerName == 'master.m3u8' ||
+        lowerName == 'chunklist.m3u8' ||
+        lowerName.endsWith('.m3u8') ||
+        lowerName.endsWith('.mpd');
+    if (isGenericHls) {
+      final safeTitle = MediaService.sanitizeTitle(pageTitle ?? '');
+      if (safeTitle.isNotEmpty) return '$safeTitle.mp4';
+      if (lowerName.endsWith('.m3u8')) {
+        return '${trimmedName.substring(0, trimmedName.length - 5)}.mp4';
+      }
+      if (lowerName.endsWith('.mpd')) {
+        return '${trimmedName.substring(0, trimmedName.length - 4)}.mp4';
+      }
+    }
+    return trimmedName;
+  }
+
   String _formatSize(int bytes) {
     if (bytes <= 0) return 'Unknown';
     if (bytes >= 1024 * 1024 * 1024) {
@@ -135,11 +173,22 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
   void initState() {
     super.initState();
     final url = (widget.payload['url'] ?? '').toString();
-    final filename = (widget.payload['filename'] ?? '').toString();
+    final rawFilename = (widget.payload['filename'] ?? '').toString();
+    final pageTitle =
+        (widget.payload['pageTitle'] ?? widget.payload['title'])?.toString();
+    final isHlsStream = _isHlsOrDashUrl(url);
+    final filename = resolveInitialFilename(
+      url: url,
+      filename: rawFilename,
+      pageTitle: pageTitle,
+    );
     final saveDir = (widget.payload['saveDir'] ?? '').toString();
     final rawSize = widget.payload['fileSize'];
-    if (rawSize is num && rawSize > 0) {
+    if (rawSize is num && rawSize > 0 && !(isHlsStream && rawSize < 512 * 1024)) {
       _fileSizeBytes = rawSize.toInt();
+    }
+    if (isHlsStream && _fileTypeLabel == null) {
+      _fileTypeLabel = 'HLS Stream (.mp4)';
     }
     _urlCtrl = TextEditingController(text: url);
     _nameCtrl = TextEditingController(
@@ -158,6 +207,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     } else if (_isPixeldrain && url.isNotEmpty) {
       _inspectPixeldrain(url);
     } else if (_kind == 'download' &&
+        !isHlsStream &&
         _fileSizeBytes == null &&
         url.startsWith('http')) {
       _probeDirectSize(url);
@@ -852,7 +902,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                     visualDensity: VisualDensity.compact,
                     avatar: const Icon(Icons.data_usage_rounded, size: 16),
                     label: Text(
-                      'Size: ${_fileSizeBytes != null ? _formatSize(_fileSizeBytes!) : 'Unknown'}',
+                      'Size: ${_fileSizeBytes != null ? _formatSize(_fileSizeBytes!) : (_isHlsOrDashUrl(_urlCtrl.text.trim()) ? 'HLS Stream (Auto)' : 'Unknown')}',
                     ),
                   ),
                   if (_isPixeldrain)

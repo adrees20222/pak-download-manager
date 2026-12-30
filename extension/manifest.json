@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PakDM Companion",
-  "version": "1.7.1",
+  "version": "1.7.4",
   "description": "Automatic high-speed download capture, video player download buttons, and media stream handoff for Pak Download Manager.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3tzE6H5r0UbjK+Njb8IDmmQlknsACGMiM7VQ54QJpHt1sbsIyOFNAqXMOIqigOmfwwWHHcsAI1pbbD2hwGbS84rprqSWSon8npzdEJNiOFS/UoImStck+Lvy4uVbM6U5Nbp/uxFdXHAOhy7K4qVLMuFkfKyNC3Huslv/Xq0mZVVSjvTU3ds0XnPATilroynw0OVqhUfcGfVhQraLCWnRklMC+DLtTPIqrztq2KSK0MASXhCpD7RobDR4WjCCQWp8PBPs+rtrq8E7xwSyXHcIotQH7gRC6U/uyaDG+T9whhemCtyq93/laCMKHqeVVzhJL+1qvbcr/7Zao4iDFOyIdwIDAQAB",
   "icons": {
@@ -39,9 +39,19 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
+      "js": ["page_hook.js"],
+      "world": "MAIN",
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
       "js": ["active_media_detector.js", "player_button.js", "site_adapters.js"],
       "css": ["styles.css"],
-      "run_at": "document_idle"
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_start"
     }
   ]
 }

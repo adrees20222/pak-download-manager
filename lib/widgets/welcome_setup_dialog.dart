@@ -2,12 +2,11 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:pak_download_manager/services/native_host_service.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 
-/// First-launch Welcome & Thank You dialog with a 1-click Browser Extension
-/// Setup Guide (and live connection badge) on Desktop, or quickstart tips on Android.
+/// First-launch Welcome & Thank You dialog with 1-click Browser Extension
+/// Store links (and live connection badge) on Desktop, or quickstart tips on Android.
 class WelcomeSetupDialog extends StatefulWidget {
   const WelcomeSetupDialog({
     super.key,
@@ -37,50 +36,12 @@ class WelcomeSetupDialog extends StatefulWidget {
     );
   }
 
-  static String? resolveBundledExtensionDir() {
-    if (!Platform.isWindows) {
-      return null;
-    }
-    final exeDir = File(Platform.resolvedExecutable).parent.path;
-    final candidates = [
-      '$exeDir${Platform.pathSeparator}extension',
-      '${Directory.current.path}${Platform.pathSeparator}extension',
-    ];
-    for (final p in candidates) {
-      if (Directory(p).existsSync()) return p;
-    }
-    return candidates.first;
-  }
-
   @override
   State<WelcomeSetupDialog> createState() => _WelcomeSetupDialogState();
 }
 
 class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
   String? _statusMsg;
-  final TextEditingController _extIdCtrl = TextEditingController();
-  bool _pairing = false;
-
-  @override
-  void dispose() {
-    _extIdCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _pairExtensionId() async {
-    final id = _extIdCtrl.text.trim();
-    if (id.isEmpty) return;
-    setState(() => _pairing = true);
-    final res = await NativeHostService.syncManifestsAndRegistry(
-      addChromiumExtensionId: id,
-    );
-    if (!mounted) return;
-    setState(() {
-      _pairing = false;
-      _statusMsg = res.message;
-      if (res.ok) _extIdCtrl.clear();
-    });
-  }
 
   Future<String?> _findWindowsBrowserExe(String exeName) async {
     final pf = Platform.environment['ProgramFiles'] ?? r'C:\Program Files';
@@ -96,11 +57,6 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
       ] else if (exeName == 'msedge.exe') ...[
         '$pf86\\Microsoft\\Edge\\Application\\msedge.exe',
         '$pf\\Microsoft\\Edge\\Application\\msedge.exe',
-      ] else if (exeName == 'brave.exe') ...[
-        '$pf\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
-        '$pf86\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
-        if (local.isNotEmpty)
-          '$local\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
       ] else if (exeName == 'firefox.exe') ...[
         '$pf\\Mozilla Firefox\\firefox.exe',
         '$pf86\\Mozilla Firefox\\firefox.exe',
@@ -128,52 +84,37 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
     return null;
   }
 
-  Future<void> _openBrowserExtensions(
-    String exeName,
-    String browserUrl,
-    String label,
-  ) async {
-    var extDir = WelcomeSetupDialog.resolveBundledExtensionDir();
-    if (exeName == 'firefox.exe') {
-      final ffDir =
-          '${Directory.current.path}${Platform.pathSeparator}build${Platform.pathSeparator}pakdm-extension-firefox';
-      if (Directory(ffDir).existsSync()) {
-        extDir = ffDir;
-      }
-    }
-    if (extDir != null) {
-      await Clipboard.setData(ClipboardData(text: extDir));
-    }
-    var launched = false;
+  Future<void> _openStoreInBrowser({
+    required String exeName,
+    required String storeUrl,
+    required String browserLabel,
+  }) async {
     if (Platform.isWindows) {
       final exePath = await _findWindowsBrowserExe(exeName);
       if (exePath != null) {
-        final args = <String>[browserUrl];
-        if (extDir != null) {
-          final guideFile = File('$extDir${Platform.pathSeparator}guide.html');
-          if (guideFile.existsSync()) {
-            args.add(Uri.file(guideFile.path).toString());
+        try {
+          await Process.start(
+            exePath,
+            [storeUrl],
+            mode: ProcessStartMode.detached,
+          );
+          if (mounted) {
+            setState(
+              () => _statusMsg = 'Opened in $browserLabel.',
+            );
           }
-        }
-        await Process.start(exePath, args, mode: ProcessStartMode.detached)
-            .catchError((_) => throw StateError('launch failed'));
-        launched = true;
+          return;
+        } catch (_) {}
       }
+      if (!mounted) return;
+      setState(
+        () => _statusMsg =
+            '$browserLabel is not installed — opened in your default browser.',
+      );
     }
-    if (!mounted) return;
-    setState(() {
-      _statusMsg = launched
-          ? 'Opened $label + Visual Guide & copied extension path. Follow the 3 steps (Ctrl+V → Select Folder).'
-          : '$label browser executable not found — copied extension folder path to clipboard.';
-    });
-  }
-
-  Future<void> _copyPathOnly() async {
-    final extDir = WelcomeSetupDialog.resolveBundledExtensionDir();
-    if (extDir == null) return;
-    await Clipboard.setData(ClipboardData(text: extDir));
-    if (!mounted) return;
-    setState(() => _statusMsg = 'Copied extension folder path: $extDir');
+    if (mounted) {
+      await DeveloperAboutDialog.openUrl(context, storeUrl);
+    }
   }
 
   void _dismissForNow() {
@@ -189,7 +130,6 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final isDesktop = Platform.isWindows;
-    final extDir = WelcomeSetupDialog.resolveBundledExtensionDir();
 
     return AlertDialog(
       titlePadding: const EdgeInsets.fromLTRB(22, 20, 22, 8),
@@ -306,13 +246,7 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                 _stepRow(
                   cs,
                   '1',
-                  'Install PakDM Companion in 1 click from the Chrome Web Store or Firefox Add-ons — it connects automatically via Native Messaging.',
-                ),
-                const SizedBox(height: 6),
-                _stepRow(
-                  cs,
-                  '2',
-                  'Need advanced unpacked testing? Click a browser button below to open chrome://extensions/ and copy the exact extension folder path.',
+                  'Install PakDM Companion in 1 click from your browser store — it connects automatically via Native Messaging.',
                 ),
                 const SizedBox(height: 12),
                 Wrap(
@@ -320,92 +254,37 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                   runSpacing: 8,
                   children: [
                     FilledButton.icon(
-                      onPressed: () => DeveloperAboutDialog.openUrl(
-                        context,
-                        NativeHostService.chromeStoreUrl,
+                      onPressed: () => _openStoreInBrowser(
+                        exeName: 'chrome.exe',
+                        storeUrl: NativeHostService.chromeStoreUrl,
+                        browserLabel: 'Google Chrome',
                       ),
                       icon: const Icon(Icons.storefront_rounded, size: 18),
                       label: const Text('Chrome Web Store'),
                     ),
                     FilledButton.tonalIcon(
-                      onPressed: () => DeveloperAboutDialog.openUrl(
-                        context,
-                        NativeHostService.edgeStoreUrl,
-                      ),
-                      icon: const Icon(Icons.public_rounded, size: 18),
-                      label: const Text('Edge Add-ons'),
-                    ),
-                    FilledButton.tonalIcon(
-                      onPressed: () => DeveloperAboutDialog.openUrl(
-                        context,
-                        NativeHostService.firefoxAddonUrl,
+                      onPressed: () => _openStoreInBrowser(
+                        exeName: 'firefox.exe',
+                        storeUrl: NativeHostService.firefoxAddonUrl,
+                        browserLabel: 'Mozilla Firefox',
                       ),
                       icon: const Icon(Icons.local_fire_department_outlined,
                           size: 18),
                       label: const Text('Firefox Add-on'),
                     ),
-                    OutlinedButton.icon(
-                      onPressed: () => _openBrowserExtensions(
-                        'chrome.exe',
-                        'chrome://extensions/',
-                        'Chrome Extensions',
-                      ),
-                      icon: const Icon(Icons.open_in_browser_rounded, size: 18),
-                      label: const Text('Chrome (Full)'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: () => _openBrowserExtensions(
-                        'msedge.exe',
-                        'edge://extensions/',
-                        'Microsoft Edge Extensions',
+                    FilledButton.tonalIcon(
+                      onPressed: () => _openStoreInBrowser(
+                        exeName: 'msedge.exe',
+                        storeUrl: NativeHostService.edgeStoreUrl,
+                        browserLabel: 'Microsoft Edge',
                       ),
                       icon: const Icon(Icons.public_rounded, size: 18),
-                      label: const Text('Edge (Full)'),
+                      label: const Text('Edge Add-ons'),
                     ),
-                    OutlinedButton.icon(
-                      onPressed: () => _openBrowserExtensions(
-                        'brave.exe',
-                        'brave://extensions/',
-                        'Brave Extensions',
-                      ),
-                      icon: const Icon(Icons.shield_outlined, size: 18),
-                      label: const Text('Brave (Full)'),
-                    ),
-                    if (extDir != null)
-                      OutlinedButton.icon(
-                        onPressed: _copyPathOnly,
-                        icon: const Icon(Icons.copy_rounded, size: 16),
-                        label: const Text('Copy Folder Path'),
-                      ),
                   ],
                 ),
-                if (Platform.isWindows) ...[
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _extIdCtrl,
-                          enabled: !_pairing,
-                          decoration: const InputDecoration(
-                            labelText: 'Pair Unpacked Chrome / Edge Extension ID',
-                            hintText: '32-char ID copied from PakDM Companion popup',
-                            isDense: true,
-                            border: OutlineInputBorder(),
-                          ),
-                          onSubmitted: (_) => _pairExtensionId(),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton.tonal(
-                        onPressed: _pairing ? null : _pairExtensionId,
-                        child: const Text('Pair'),
-                      ),
-                    ],
-                  ),
-                ],
                 if (_statusMsg != null) ...[
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
                   Text(
                     _statusMsg!,
                     style: TextStyle(
@@ -417,7 +296,7 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                 ],
                 const SizedBox(height: 10),
                 Text(
-                  'Chrome Web Store (bcpicljackaecniooofmfemkpndmodkb), bundled Chrome/Edge/Brave (fixed ID), and Firefox Add-ons (pakdm@madreesdigipro.com) are pre-authorized and auto-connect automatically. Use Pair above only for custom dev builds.',
+                  'Chrome Web Store (also works on Brave), Firefox Add-ons, and Microsoft Edge Add-ons auto-connect with zero manual setup.',
                   style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
                 ),
               ] else ...[
@@ -471,6 +350,14 @@ class _WelcomeSetupDialogState extends State<WelcomeSetupDialog> {
                     onPressed: () => DeveloperAboutDialog.openUrl(
                       context,
                       'https://madreesdigipro.blogspot.com/p/donate.html',
+                    ),
+                  ),
+                  ActionChip(
+                    avatar: const Icon(Icons.code_rounded, size: 16),
+                    label: const Text('GitHub'),
+                    onPressed: () => DeveloperAboutDialog.openUrl(
+                      context,
+                      'https://github.com/adrees20222/pak-download-manager',
                     ),
                   ),
                 ],

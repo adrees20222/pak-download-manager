@@ -853,6 +853,29 @@ pub extern "C" fn pak_adblock_check_kind(
     adblock_engine::check_block_kind(url.as_ref(), source_url.as_ref(), req_type.as_ref()) as i32
 }
 
+#[no_mangle]
+pub extern "C" fn pak_adblock_check_detail(
+    url_ptr: *const c_char,
+    source_url_ptr: *const c_char,
+    req_type_ptr: *const c_char,
+) -> i32 {
+    if url_ptr.is_null() {
+        return 0;
+    }
+    let url = unsafe { CStr::from_ptr(url_ptr) }.to_string_lossy();
+    let source = if source_url_ptr.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        unsafe { CStr::from_ptr(source_url_ptr) }.to_string_lossy()
+    };
+    let req_type = if req_type_ptr.is_null() {
+        std::borrow::Cow::Borrowed("other")
+    } else {
+        unsafe { CStr::from_ptr(req_type_ptr) }.to_string_lossy()
+    };
+    adblock_engine::check_network_detail(url.as_ref(), source.as_ref(), req_type.as_ref())
+}
+
 /// Initializes versioned `.dat` adblock cache with `.bak` corruption recovery.
 /// Caller must free with `pak_free_string`.
 #[no_mangle]
@@ -869,8 +892,10 @@ pub extern "C" fn pak_adblock_init_cache(
         } else {
             unsafe { CStr::from_ptr(extra_rules_ptr) }.to_string_lossy().into_owned()
         };
-        let status = adblock_engine::init_cache_dir(&dir, &extra);
-        serde_json::json!({ "ok": true, "status": status }).to_string()
+        match adblock_engine::init_cache_dir_checked(&dir, &extra) {
+            Ok(status) => serde_json::json!({ "ok": true, "status": status }).to_string(),
+            Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        }
     };
     CString::new(json)
         .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
@@ -914,6 +939,65 @@ pub extern "C" fn pak_adblock_cosmetic_css(url_ptr: *const c_char) -> *mut c_cha
         adblock_engine::cosmetic_css(url.as_ref())
     };
     CString::new(css)
+        .unwrap_or_else(|_| CString::new("").unwrap())
+        .into_raw()
+}
+
+/// Returns generic cosmetic CSS hiding rules for observed DOM classes and IDs.
+/// Caller must free with `pak_free_string`.
+#[no_mangle]
+pub extern "C" fn pak_adblock_hidden_class_id_css(
+    url_ptr: *const c_char,
+    classes_json_ptr: *const c_char,
+    ids_json_ptr: *const c_char,
+    exceptions_json_ptr: *const c_char,
+) -> *mut c_char {
+    let css = if url_ptr.is_null() {
+        String::new()
+    } else {
+        let url = unsafe { CStr::from_ptr(url_ptr) }.to_string_lossy();
+        let classes: Vec<String> = if classes_json_ptr.is_null() {
+            Vec::new()
+        } else {
+            serde_json::from_str(
+                unsafe { CStr::from_ptr(classes_json_ptr) }.to_string_lossy().as_ref(),
+            )
+            .unwrap_or_default()
+        };
+        let ids: Vec<String> = if ids_json_ptr.is_null() {
+            Vec::new()
+        } else {
+            serde_json::from_str(
+                unsafe { CStr::from_ptr(ids_json_ptr) }.to_string_lossy().as_ref(),
+            )
+            .unwrap_or_default()
+        };
+        let exceptions: Vec<String> = if exceptions_json_ptr.is_null() {
+            Vec::new()
+        } else {
+            serde_json::from_str(
+                unsafe { CStr::from_ptr(exceptions_json_ptr) }.to_string_lossy().as_ref(),
+            )
+            .unwrap_or_default()
+        };
+        adblock_engine::hidden_class_id_css(url.as_ref(), &classes, &ids, &exceptions)
+    };
+    CString::new(css)
+        .unwrap_or_else(|_| CString::new("").unwrap())
+        .into_raw()
+}
+
+/// Returns uBO-compatible scriptlets JS for the given page URL.
+/// Caller must free with `pak_free_string`.
+#[no_mangle]
+pub extern "C" fn pak_adblock_scriptlet_js(url_ptr: *const c_char) -> *mut c_char {
+    let js = if url_ptr.is_null() {
+        String::new()
+    } else {
+        let url = unsafe { CStr::from_ptr(url_ptr) }.to_string_lossy();
+        adblock_engine::cosmetic_scriptlet_js(url.as_ref())
+    };
+    CString::new(js)
         .unwrap_or_else(|_| CString::new("").unwrap())
         .into_raw()
 }

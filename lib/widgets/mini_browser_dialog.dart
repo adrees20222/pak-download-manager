@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/download_launch_policy.dart';
 import 'package:pak_download_manager/widgets/about_dialog.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/media_download_dialog.dart';
@@ -224,11 +225,14 @@ class _MiniBrowserDialogState extends State<MiniBrowserDialog> {
                               );
                               if (uiId > 0 && mounted) {
                                 Navigator.of(context).pop();
-                                DownloadProgressDialog.show(
-                                  context,
-                                  controller: widget.controller,
-                                  uiId: uiId,
-                                );
+                                if (DownloadLaunchPolicy
+                                    .shouldShowProgressDialogAfterStart) {
+                                  DownloadProgressDialog.show(
+                                    context,
+                                    controller: widget.controller,
+                                    uiId: uiId,
+                                  );
+                                }
                               }
                             },
                           ),

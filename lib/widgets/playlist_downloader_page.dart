@@ -6,6 +6,7 @@ import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/models/playlist_session.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/download_launch_policy.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 
@@ -15,17 +16,21 @@ import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 class PlaylistDownloaderPage extends StatefulWidget {
   final DownloadController controller;
   final String? initialUrl;
+  final int inspectNonce;
   final ValueChanged<int>? onOpenMainWindow;
   final bool embedded;
   final VoidCallback? onViewDownloads;
+  final VoidCallback? onFlowFinished;
 
   const PlaylistDownloaderPage({
     super.key,
     required this.controller,
     this.initialUrl,
+    this.inspectNonce = 0,
     this.onOpenMainWindow,
     this.embedded = false,
     this.onViewDownloads,
+    this.onFlowFinished,
   });
 
   static Future<void> open(
@@ -63,8 +68,10 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
   bool _moreOptionsExpanded = false;
   bool _enqueuing = false;
   bool _probingSizes = false;
+  bool _hasSavedSession = false;
+  int _probeGeneration = 0;
   int _estimatedSelectedBytes = 0;
-  final Map<String, int> _probedItemBytes = {};
+  final Map<String, ({int bytes, bool approx})> _probedItemSizes = {};
   String? _batchBanner;
 
   @override
@@ -74,7 +81,19 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     if (widget.initialUrl != null && widget.initialUrl!.trim().isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _inspect());
     } else {
-      _restoreSession();
+      _checkSavedSession();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant PlaylistDownloaderPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextUrl = widget.initialUrl?.trim() ?? '';
+    if (nextUrl.isNotEmpty &&
+        (widget.inspectNonce != oldWidget.inspectNonce ||
+            nextUrl != (oldWidget.initialUrl?.trim() ?? ''))) {
+      _urlCtrl.text = nextUrl;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _inspect());
     }
   }
 
@@ -93,12 +112,21 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     return File('${base.path}${Platform.pathSeparator}playlist_session.json');
   }
 
+  Future<void> _checkSavedSession() async {
+    final file = await _sessionFile();
+    final exists = await file.exists();
+    if (mounted && exists) {
+      setState(() => _hasSavedSession = true);
+    }
+  }
+
   Future<void> _restoreSession() async {
     final file = await _sessionFile();
     final loaded = await PlaylistSession.loadFromFile(file);
     if (!mounted || loaded == null) return;
     setState(() {
       _session = loaded;
+      _hasSavedSession = false;
       _urlCtrl.text = loaded.playlistUrl;
       _templateCtrl.text = loaded.filenameTemplate;
       _toCtrl.text = loaded.items.isNotEmpty ? '${loaded.items.length}' : '';
@@ -113,13 +141,16 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
   }
 
   Future<void> _clearSession() async {
+    _probeGeneration++;
     _urlCtrl.clear();
     setState(() {
       _session = null;
       _error = null;
       _batchBanner = null;
+      _probingSizes = false;
+      _hasSavedSession = false;
       _estimatedSelectedBytes = 0;
-      _probedItemBytes.clear();
+      _probedItemSizes.clear();
       _toCtrl.clear();
     });
     try {
@@ -167,7 +198,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
       final res = await MediaService.inspectUrl(
         rawUrl,
         forcePlaylist: !singleVideoOnly && rawUrl.contains('list='),
-      );
+      ).timeout(const Duration(seconds: 35));
       if (!mounted) return;
 
       final uri = Uri.tryParse(rawUrl);
@@ -295,6 +326,28 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     };
   }
 
+  String _probeKey(PlaylistSession s, PlaylistSessionItem item) =>
+      '${item.url}|${s.isAudioMode ? s.audioFormat : s.videoQuality}';
+
+  MediaFormatOption? _pickFormatForSession(
+    PlaylistSession s,
+    List<MediaFormatOption> formats,
+  ) {
+    if (formats.isEmpty) return null;
+    if (s.isAudioMode) {
+      return formats.firstWhere(
+        (f) => f.extension == 'm4a' || f.label.toLowerCase().contains('audio'),
+        orElse: () => formats.last,
+      );
+    }
+    final q = s.videoQuality;
+    if (q == 'best') return formats.first;
+    return formats.firstWhere(
+      (f) => f.label.contains('${q}p'),
+      orElse: () => formats.first,
+    );
+  }
+
   Future<void> _probeSelectedSizes() async {
     final s = _session;
     if (s == null || _probingSizes) return;
@@ -303,6 +356,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
         .toList();
     if (selected.isEmpty) return;
 
+    final gen = ++_probeGeneration;
     setState(() {
       _probingSizes = true;
       _estimatedSelectedBytes = 0;
@@ -311,23 +365,25 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     const maxConcurrent = 3;
     var idx = 0;
     Future<void> worker() async {
-      while (idx < selected.length && mounted) {
+      while (idx < selected.length && mounted && gen == _probeGeneration) {
         final item = selected[idx++];
-        final cached = _probedItemBytes[item.url];
+        final key = _probeKey(s, item);
+        final cached = _probedItemSizes[key];
         if (cached != null) {
-          if (mounted) {
-            setState(() => _estimatedSelectedBytes += cached);
+          if (mounted && gen == _probeGeneration) {
+            setState(() => _estimatedSelectedBytes += cached.bytes);
           }
           continue;
         }
         try {
           final res = await MediaService.inspectUrl(item.url);
-          final int bytes = res.formats.isNotEmpty
-              ? (res.formats.first.sizeBytes ?? 0)
-              : 0;
+          if (!mounted || gen != _probeGeneration) return;
+          final picked = _pickFormatForSession(s, res.formats);
+          final bytes = picked?.sizeBytes ?? 0;
+          final approx = picked?.isApproximateSize ?? false;
           if (bytes > 0) {
-            _probedItemBytes[item.url] = bytes;
-            if (mounted) {
+            _probedItemSizes[key] = (bytes: bytes, approx: approx);
+            if (mounted && gen == _probeGeneration) {
               setState(() => _estimatedSelectedBytes += bytes);
             }
           }
@@ -336,7 +392,9 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     }
 
     await Future.wait(List.generate(maxConcurrent, (_) => worker()));
-    if (mounted) setState(() => _probingSizes = false);
+    if (mounted && gen == _probeGeneration) {
+      setState(() => _probingSizes = false);
+    }
   }
 
   Future<void> _downloadSelected({bool schedulePaused = false}) async {
@@ -404,13 +462,26 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     if (!mounted) return;
     setState(() {
       _enqueuing = false;
-      _batchBanner = schedulePaused
-          ? 'Scheduled $acceptedTotal video(s) (paused until Scheduler runs).'
-          : 'Queued $acceptedTotal video(s) into PakDM Downloads.';
     });
-    await _persistSession();
+    final msg = schedulePaused
+        ? 'Scheduled $acceptedTotal video(s) (paused until Scheduler runs).'
+        : 'Queued $acceptedTotal video(s) into PakDM Downloads.';
+    if (DownloadLaunchPolicy.playlistAutoClearEnabled) {
+      await _clearSession();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg), duration: const Duration(seconds: 3)),
+        );
+      }
+    } else {
+      setState(() => _batchBanner = msg);
+      await _persistSession();
+    }
     if (schedulePaused && mounted) {
       await SchedulerDialog.show(context, widget.controller);
+    }
+    if (acceptedTotal > 0 && mounted) {
+      widget.onFlowFinished?.call();
     }
   }
 
@@ -426,11 +497,14 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
             .length ??
         0;
 
-    final content = Padding(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
+    final content = CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
           if (widget.embedded) ...[
             Row(
               children: [
@@ -441,6 +515,12 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                   style: Theme.of(context).textTheme.titleLarge,
                 ),
                 const Spacer(),
+                if (s == null && _hasSavedSession)
+                  TextButton.icon(
+                    onPressed: _loading ? null : _restoreSession,
+                    icon: const Icon(Icons.restore_rounded, size: 18),
+                    label: const Text('Restore last playlist'),
+                  ),
                 if (s != null && s.items.isNotEmpty)
                   TextButton.icon(
                     onPressed: () {
@@ -798,6 +878,19 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                   TextButton(
                     onPressed: () {
                       final updated = s.items
+                          .map((it) => it.copyWith(
+                                selected: it.selected &&
+                                    !it.availability.isBlocked,
+                              ))
+                          .toList();
+                      setState(() => _session = s.copyWith(items: updated));
+                      _persistSession();
+                    },
+                    child: const Text('Unselect Unavailable'),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      final updated = s.items
                           .map((it) => it.copyWith(selected: false))
                           .toList();
                       setState(() => _session = s.copyWith(items: updated));
@@ -808,110 +901,144 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                 ],
               ),
               const SizedBox(height: 8),
-              Expanded(
-                child: ListView.builder(
-                  itemCount: filtered.length,
-                  itemBuilder: (context, idx) {
-                    final item = filtered[idx];
-                    final done = _isAlreadyDownloaded(item);
-                    final queued = _isAlreadyQueued(item);
-                    final blocked = item.availability.isBlocked;
-                    return CheckboxListTile(
-                      dense: true,
-                      value: item.selected && !blocked,
-                      enabled: !blocked,
-                      secondary: Text(
-                        item.index.toString().padLeft(2, '0'),
-                        style: const TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                      title: Text(
-                        item.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: Text(
-                        blocked
-                            ? item.availability.badgeLabel
-                            : done
-                                ? 'Already downloaded · ${_formatDuration(item.durationSeconds)}'
-                                : queued
-                                    ? 'Already queued · ${_formatDuration(item.durationSeconds)}'
-                                    : _formatDuration(item.durationSeconds),
-                      ),
-                      onChanged: (val) {
-                        final updated = s.items
-                            .map((it) => it.index == item.index
-                                ? it.copyWith(selected: val == true)
-                                : it)
-                            .toList();
-                        setState(() => _session = s.copyWith(items: updated));
-                        _persistSession();
-                      },
-                    );
-                  },
-                ),
+            ],
+          ],
+        ),
+      ),
+    ),
+    if (s != null) ...[
+      SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        sliver: SliverList.builder(
+          itemCount: filtered.length,
+          itemBuilder: (context, idx) {
+            final item = filtered[idx];
+            final done = _isAlreadyDownloaded(item);
+            final queued = _isAlreadyQueued(item);
+            final blocked = item.availability.isBlocked;
+            final probed = _probedItemSizes[_probeKey(s, item)];
+            final sizeText = probed != null && probed.bytes > 0
+                ? ' · ${probed.approx ? '~' : ''}${(probed.bytes / (1024 * 1024)).toStringAsFixed(1)} MB${probed.approx ? ' Approx.' : ''}'
+                : '';
+            return CheckboxListTile(
+              dense: true,
+              value: item.selected && !blocked,
+              enabled: !blocked,
+              secondary: Text(
+                item.index.toString().padLeft(2, '0'),
+                style: const TextStyle(fontWeight: FontWeight.w600),
               ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
+              title: Text(
+                item.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(
+                blocked
+                    ? item.availability.badgeLabel
+                    : done
+                        ? 'Already downloaded · ${_formatDuration(item.durationSeconds)}$sizeText'
+                        : queued
+                            ? 'Already queued · ${_formatDuration(item.durationSeconds)}$sizeText'
+                            : '${_formatDuration(item.durationSeconds)}$sizeText',
+              ),
+              onChanged: (val) {
+                final updated = s.items
+                    .map((it) => it.index == item.index
+                        ? it.copyWith(selected: val == true)
+                        : it)
+                    .toList();
+                setState(() => _session = s.copyWith(items: updated));
+                _persistSession();
+              },
+            );
+          },
+        ),
+      ),
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+        sliver: SliverToBoxAdapter(
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      OutlinedButton.icon(
-                        onPressed: (selectedCount == 0 || _probingSizes)
-                            ? null
-                            : _probeSelectedSizes,
-                        icon: _probingSizes
-                            ? const SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              )
-                            : const Icon(Icons.data_usage_rounded, size: 16),
-                        label: Text(
-                          _probingSizes
-                              ? 'Checking sizes...'
-                              : _estimatedSelectedBytes > 0
-                                  ? 'Est. ${DownloadItem.formatBytes(_estimatedSelectedBytes)}'
-                                  : 'Estimate Size',
-                        ),
-                      ),
-                    ],
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 8),
+                    ),
+                    onPressed: (selectedCount == 0 || _probingSizes)
+                        ? null
+                        : _probeSelectedSizes,
+                    icon: _probingSizes
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.data_usage_rounded, size: 15),
+                    label: Text(
+                      _probingSizes
+                          ? 'Checking sizes...'
+                          : _estimatedSelectedBytes > 0
+                              ? 'Est. ${DownloadItem.formatBytes(_estimatedSelectedBytes)}'
+                              : 'Estimate Size',
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
                   ),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      OutlinedButton.icon(
-                        onPressed: (selectedCount == 0 || _enqueuing)
-                            ? null
-                            : () => _downloadSelected(schedulePaused: true),
-                        icon: const Icon(Icons.schedule, size: 18),
-                        label: const Text('Add to Scheduler'),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton.icon(
-                        onPressed: (selectedCount == 0 || _enqueuing)
-                            ? null
-                            : () => _downloadSelected(schedulePaused: false),
-                        icon: const Icon(Icons.download_rounded),
-                        label: Text(
-                          _enqueuing
-                              ? 'Adding...'
-                              : 'Start Download ($selectedCount)',
-                        ),
-                      ),
-                    ],
+                ],
+              ),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 8),
+                    ),
+                    onPressed: (selectedCount == 0 || _enqueuing)
+                        ? null
+                        : () => _downloadSelected(schedulePaused: true),
+                    icon: const Icon(Icons.schedule, size: 16),
+                    label: const Text(
+                      'Add to Scheduler',
+                      style: TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                    ),
+                    onPressed: (selectedCount == 0 || _enqueuing)
+                        ? null
+                        : () => _downloadSelected(schedulePaused: false),
+                    icon: const Icon(Icons.download_rounded, size: 17),
+                    label: Text(
+                      _enqueuing
+                          ? 'Adding...'
+                          : 'Start Download ($selectedCount)',
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
                   ),
                 ],
               ),
             ],
-          ],
+          ),
         ),
-      );
+      ),
+    ],
+  ],
+);
     if (widget.embedded) return content;
     return Scaffold(
       appBar: AppBar(

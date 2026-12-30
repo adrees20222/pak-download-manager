@@ -156,13 +156,15 @@ class BrowserSnifferService {
         return 0;
       }
     }
-    if (PakEngineFfi.shared.isAvailable) {
-      final kind = PakEngineFfi.shared.adblockCheckKind(
+    if (PakEngineFfi.shared.isAvailable &&
+        PakEngineFfi.shared.hasNetworkAdblockSupport) {
+      final detail = PakEngineFfi.shared.adblockCheckDetail(
         rawUrl,
         sourceUrl: sourceUrl,
         requestType: requestType,
       );
-      if (kind != 0) return kind;
+      if (detail == 3) return 0; // Explicit engine exception (@@||...)
+      if (detail != 0) return detail;
     }
     for (final tr in defaultTrackerHosts) {
       if (host == tr || host.endsWith('.$tr')) return 2;
@@ -199,6 +201,145 @@ class BrowserSnifferService {
     return '$engineCss\n$customCss';
   }
 
+  static String hiddenClassIdCss(
+    String pageUrl, {
+    required List<String> classes,
+    required List<String> ids,
+  }) {
+    final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
+    if (host.isNotEmpty &&
+        (allowedExceptions.contains(host) ||
+            ElementRulesService.shared.isHostDisabled(host))) {
+      return '';
+    }
+    return PakEngineFfi.shared.adblockHiddenClassIdCss(
+      pageUrl,
+      classes: classes,
+      ids: ids,
+    );
+  }
+
+  static String scriptletJs(String pageUrl) {
+    final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
+    if (host.isNotEmpty &&
+        (allowedExceptions.contains(host) ||
+            ElementRulesService.shared.isHostDisabled(host))) {
+      return '';
+    }
+    return PakEngineFfi.shared.adblockScriptletJs(pageUrl);
+  }
+
+  /// Multi-signal request type classifier:
+  /// 1. Case-insensitive `Sec-Fetch-Dest` (when exposed by WebView)
+  /// 2. `Accept` MIME header
+  /// 3. Parsed URI path extension
+  /// 4. Conservative `'other'` fallback (never blindly blocks unknown `'other'`).
+  static String classifyRequestType(
+    String rawUrl, {
+    Map<String, String>? headers,
+  }) {
+    String? headerValue(String key) {
+      if (headers == null || headers.isEmpty) return null;
+      for (final entry in headers.entries) {
+        if (entry.key.toLowerCase() == key) return entry.value.toLowerCase();
+      }
+      return null;
+    }
+
+    final dest = headerValue('sec-fetch-dest');
+    if (dest != null && dest.isNotEmpty) {
+      switch (dest) {
+        case 'script':
+          return 'script';
+        case 'iframe':
+        case 'frame':
+          return 'subdocument';
+        case 'style':
+          return 'stylesheet';
+        case 'image':
+          return 'image';
+        case 'video':
+        case 'audio':
+          return 'media';
+        case 'document':
+          return 'document';
+        case 'empty':
+          if (headerValue('x-requested-with') == 'xmlhttprequest') return 'xhr';
+          break;
+      }
+    }
+
+    final accept = headerValue('accept') ?? '';
+    if (accept.contains('text/css')) return 'stylesheet';
+    if (accept.contains('javascript')) return 'script';
+    if (accept.startsWith('image/')) return 'image';
+    if (accept.startsWith('video/') || accept.startsWith('audio/')) {
+      return 'media';
+    }
+    if (accept.contains('text/html') || accept.contains('application/xhtml+xml')) {
+      return 'document';
+    }
+
+    final path = (Uri.tryParse(rawUrl)?.path ?? rawUrl).toLowerCase();
+    if (path.endsWith('.js') || path.endsWith('.mjs')) return 'script';
+    if (path.endsWith('.css')) return 'stylesheet';
+    if (path.endsWith('.png') ||
+        path.endsWith('.jpg') ||
+        path.endsWith('.jpeg') ||
+        path.endsWith('.webp') ||
+        path.endsWith('.gif') ||
+        path.endsWith('.svg') ||
+        path.endsWith('.ico')) {
+      return 'image';
+    }
+    if (path.endsWith('.mp4') ||
+        path.endsWith('.m3u8') ||
+        path.endsWith('.mpd') ||
+        path.endsWith('.ts') ||
+        path.endsWith('.webm')) {
+      return 'media';
+    }
+    return 'other';
+  }
+
+  /// Strict normalized OAuth/auth origin allowlist (rejects lookalike hosts).
+  static bool isApprovedOAuthOrAuthUrl(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null || uri.scheme != 'https' || uri.userInfo.isNotEmpty || uri.port != 443) return false;
+    final host = uri.host.toLowerCase();
+    if (host.isEmpty) return false;
+    const exactHosts = {
+      'accounts.google.com',
+      'login.microsoftonline.com',
+      'login.live.com',
+      'appleid.apple.com',
+      'auth.atlassian.com',
+      'www.paypal.com',
+      'checkout.stripe.com',
+    };
+    if (exactHosts.contains(host)) return true;
+    if (host == 'github.com' &&
+        RegExp(r'^/(login|sessions)(/|$)').hasMatch(uri.path)) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Context-based media guard: never blindly allows `.mp4`/`.ts`/`.m3u8` by
+  /// extension alone; evaluates network rules with source context first.
+  static bool shouldAllowMediaRequest(
+    String rawUrl, {
+    String sourceUrl = '',
+    String requestType = 'media',
+  }) {
+    return classifyBlockKind(
+          rawUrl,
+          sourceUrl: sourceUrl,
+          requestType: requestType,
+        ) ==
+        0;
+  }
+
   /// Layer 2 + 3 + 4: Document-start shield injected via `initialUserScripts`
   /// (`AT_DOCUMENT_START`) before page scripts run.
   ///
@@ -206,19 +347,199 @@ class BrowserSnifferService {
   /// - NEVER performs automatic synthetic click replay.
   /// - Strictly protects login forms, password fields, payment frames, video
   ///   controls, cookie consent notices, and real CAPTCHAs.
-  static String buildDocumentStartShieldJs({String earlyCss = ''}) {
+  static String buildDocumentStartShieldJs({
+    String? pageUrl,
+    String earlyCss = '',
+    String scriptlets = '',
+  }) {
+    final host = pageUrl == null ? null : Uri.tryParse(pageUrl)?.host.toLowerCase();
+    final matches = host == null
+        ? 'true'
+        : 'location.hostname.toLowerCase() === ${jsonEncode(host)}';
     final escapedCss = jsonEncode(earlyCss);
-    return _documentStartShieldJs.replaceAll('__PAKDM_EARLY_CSS__', escapedCss);
+    final base = _documentStartShieldJs.replaceAll(
+      '__PAKDM_EARLY_CSS__',
+      '($matches) ? $escapedCss : ""',
+    );
+    // Registered scripts can run in a different frame or after a redirect.
+    // Never give that document the previous host's custom CSS or scriptlet.
+    final extra = scriptlets.trim().isEmpty ? '' :
+        'if (($matches) && !window.__pakdmAdShieldV3) {\n$scriptlets\n}';
+    return '(() => { if (window === top && !($matches)) return;\n$extra\n$base\n})();';
   }
 
   static String buildAntiPopunderJs({bool strict = true}) =>
       buildDocumentStartShieldJs();
 
+  /// Cross-frame (`forMainFrameOnly: false`, `AT_DOCUMENT_START`) media stream
+  /// sniffer so videos inside cross-origin `<iframe>` players (e.g. HLS `.m3u8`
+  /// or `.mp4` loaded via `fetch`/`XHR`/`<video>`) are detected on both Windows
+  /// WebView2 and Android WebView.
+  static const String documentStartMediaSnifferJs = r'''
+(() => {
+  // Register before page handlers. A full-screen picker surface intercepts
+  // clicks over embedded frames without dispatching a click into the frame.
+  if (!window.__pakdmInputGuard) {
+    window.__pakdmInputGuard = true;
+    for (const name of ['pointerdown','pointerup','mousedown','mouseup','touchstart','touchend','click','auxclick','contextmenu','keydown']) {
+      window.addEventListener(name, e => {
+        if (!window.__pakdmPickerActive) return;
+        const inToolbar = e.composedPath().some(n => n.id === 'pk-toolbar');
+        e.stopImmediatePropagation();
+        if (inToolbar) {
+          if (name === 'click') {
+            const button = e.composedPath().find(n => n.tagName === 'BUTTON');
+            if (button) { e.preventDefault(); button.onclick?.(); }
+          }
+          return;
+        }
+        if (name === 'click') window.__pakdmPickAt?.(e);
+        if (name === 'keydown' && e.key === 'Escape') window.__pakdmPickerCleanup?.();
+        if (!name.startsWith('touch') && name !== 'pointerdown') e.preventDefault();
+      }, {capture:true,passive:false});
+    }
+  }
+  if (window.__pakdmMediaSnifferV1) return;
+  window.__pakdmMediaSnifferV1 = true;
+  const reported = new Set();
+  const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|m4v|mov)(\?|#|$)|videoplayback|\/hls\/|\/manifest(\.|\/|\?|$)/i;
+  const IGNORE_RE = /\.(ts|m4s|aac|vtt|srt|jpg|jpeg|png|webp|gif|css|js)(\?|#|$)/i;
+
+  const report = (raw, mimeType = '') => {
+    try {
+      if (!raw || typeof raw !== 'string') return;
+      const s = raw.trim();
+      if (!s || s.startsWith('blob:') || s.startsWith('data:')) return;
+      const abs = new URL(s, location.href).toString();
+      if (!abs.startsWith('http://') && !abs.startsWith('https://')) return;
+      if (!mimeType) {
+        if (IGNORE_RE.test(abs) && !MEDIA_RE.test(abs)) return;
+        if (!MEDIA_RE.test(abs)) return;
+      }
+      if (reported.has(abs)) return;
+      reported.add(abs);
+      if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
+        window.flutter_inappwebview.callHandler('pakdmMediaSniff', {
+          url: abs,
+          mimeType: mimeType || '',
+          referer: location.href,
+          title: document.title || '',
+        });
+      }
+    } catch (_) {}
+  };
+
+  try {
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function(input) {
+        let reqUrl = '';
+        try {
+          reqUrl = typeof input === 'string' ? input : (input && input.url) || '';
+          if (reqUrl) report(reqUrl);
+        } catch (_) {}
+        const p = origFetch.apply(this, arguments);
+        try {
+          if (p && typeof p.then === 'function') {
+            p.then((res) => {
+              try {
+                if (!res || !res.ok || typeof res.clone !== 'function') return;
+                const finalUrl = res.url || reqUrl;
+                if (!finalUrl || reported.has(finalUrl) || IGNORE_RE.test(finalUrl)) return;
+                const ct = (res.headers && res.headers.get('content-type') || '').toLowerCase();
+                const cl = parseInt((res.headers && res.headers.get('content-length')) || '0', 10) || 0;
+                if (cl > 262144) return;
+                if (ct.includes('mpegurl')) {
+                  report(finalUrl, 'application/vnd.apple.mpegurl');
+                  return;
+                }
+                if (ct === '' || ct.includes('text/plain') || ct.includes('octet-stream')) {
+                  res.clone().text().then((txt) => {
+                    if (txt && txt.length <= 262144 && txt.trimStart().startsWith('#EXTM3U')) {
+                      report(finalUrl, 'application/vnd.apple.mpegurl');
+                    }
+                  }).catch(() => {});
+                }
+              } catch (_) {}
+            }).catch(() => {});
+          }
+        } catch (_) {}
+        return p;
+      };
+    }
+  } catch (_) {}
+
+  try {
+    const origOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function(method, url) {
+      try {
+        if (url) report(String(url));
+        this.addEventListener('load', function() {
+          try {
+            if (this.responseType && this.responseType !== 'text') return;
+            const txt = this.responseText;
+            if (typeof txt === 'string' && txt.length > 0 && txt.length <= 262144 && txt.trimStart().startsWith('#EXTM3U')) {
+              report(this.responseURL || String(url || ''), 'application/vnd.apple.mpegurl');
+            }
+          } catch (_) {}
+        }, { once: true });
+      } catch (_) {}
+      return origOpen.apply(this, arguments);
+    };
+  } catch (_) {}
+
+  try {
+    const desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+    if (desc && desc.set) {
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get: desc.get,
+        set: function(v) {
+          try { report(String(v)); } catch (_) {}
+          return desc.set.call(this, v);
+        },
+      });
+    }
+  } catch (_) {}
+
+  const scanMediaTags = () => {
+    try {
+      document.querySelectorAll('video, source, audio').forEach((el) => {
+        const s = el.currentSrc || el.src || el.getAttribute('src');
+        if (s) report(s);
+      });
+    } catch (_) {}
+  };
+
+  document.addEventListener('play', (e) => {
+    try {
+      const t = e.target;
+      if (t && (t.currentSrc || t.src)) report(t.currentSrc || t.src);
+    } catch (_) {}
+  }, true);
+  document.addEventListener('loadedmetadata', (e) => {
+    try {
+      const t = e.target;
+      if (t && (t.currentSrc || t.src)) report(t.currentSrc || t.src);
+    } catch (_) {}
+  }, true);
+  document.addEventListener('DOMContentLoaded', scanMediaTags, { once: true });
+})();
+''';
+
   static const String _documentStartShieldJs = r'''
 (() => {
   const EARLY_CSS = __PAKDM_EARLY_CSS__;
+  const UNIVERSAL_INLINE_AD_CSS = [
+    'a[href*="boreytt.com"]',
+    'a[href*="gosuge789"]',
+    'a[href*="superkilat.link"]',
+    'a[href*="100prob.com"]',
+  ].join(', ') + ' { display: none !important; }';
+
   function applyEarlyCss(cssText) {
-    if (!cssText) return;
+    const merged = cssText ? (cssText + '\n' + UNIVERSAL_INLINE_AD_CSS) : UNIVERSAL_INLINE_AD_CSS;
     try {
       const mount = () => {
         const parent = document.head || document.documentElement;
@@ -229,38 +550,128 @@ class BrowserSnifferService {
           st.id = 'pakdm-early-cosmetic';
           parent.appendChild(st);
         }
-        st.textContent = cssText;
+        st.textContent = merged;
       };
       if (document.head || document.documentElement) {
         mount();
       } else {
-        document.addEventListener('DOMContentLoaded', mount, { once: true });
+        document.addEventListener('DOMContentLoaded', mount, { once: true, signal:lifetime.signal });
       }
     } catch (_) {}
   }
+  const lifetime = new AbortController();
   applyEarlyCss(EARLY_CSS);
-
   if (window.__pakdmAdShieldV3) return;
   window.__pakdmAdShieldV3 = true;
-  const lifetime = new AbortController();
+  // Bind only when the WebView owning this navigation is ready. Before that,
+  // keep bounded counts, never URLs, DOM contents, or request headers.
+  let generation = -1, sequence = 0, sendTimer, probeTimer;
+  const counts = Object.create(null);
+  const bridge = (name, data) => window.flutter_inappwebview?.callHandler?.(name, data);
+  const frame = String(performance.timeOrigin) + '-' + Math.random().toString(36).slice(2,10);
+  function flushEvents() {
+    clearTimeout(sendTimer);
+    sendTimer = null;
+    if (generation < 0 || lifetime.signal.aborted || !window.flutter_inappwebview?.callHandler) return;
+    for (const kind of Object.keys(counts)) {
+      if (!counts[kind]) continue;
+      try {
+        const promise = bridge('pakdmShieldEvent', {kind, generation, frame, seq: ++sequence, delta:counts[kind]});
+        counts[kind] = 0;
+        promise?.catch?.(()=>{});
+      } catch (_) {}
+    }
+  }
+  function reportShield(kind) {
+    if (lifetime.signal.aborted) return;
+    counts[kind] = Math.min(500, (counts[kind] || 0) + 1);
+    if (!sendTimer) sendTimer = setTimeout(flushEvents, 120);
+  }
+  const notifyPopupBlocked = () => reportShield('popup');
+  const seenNames = new Set(), classes = new Set(), ids = new Set();
+  let batches = 0;
+  function collectNames(el) {
+    if (!el || el.nodeType !== 1 || batches >= 16 || seenNames.size >= 1200 ||
+        el.matches('input,textarea,option,select,form,[contenteditable]') ||
+        el.closest('#pakdm-picker-host,form,header,nav,[role="navigation"]')) return;
+    function add(bucket, name, limit) {
+      if (bucket.size >= limit || !name || !/^[a-zA-Z_-][a-zA-Z0-9_-]{0,39}$/.test(name) ||
+          /\d{6}|[a-f0-9]{12}|token|secret|session|passw|nonce/i.test(name)) return;
+      const key = (bucket === ids ? '#' : '.') + name;
+      if (seenNames.has(key)) return;
+      seenNames.add(key);
+      bucket.add(name);
+    }
+    add(ids, el.id, 80);
+    for (let i = 0; i < Math.min(el.classList.length, 8); i++) add(classes, el.classList[i], 120);
+    scheduleProbe();
+  }
+  function scheduleProbe() {
+    if (generation < 0 || probeTimer || batches >= 16 || (!ids.size && !classes.size)) return;
+    probeTimer = setTimeout(async () => {
+      probeTimer = null;
+      if (lifetime.signal.aborted || !window.flutter_inappwebview?.callHandler) return;
+      const request = {generation, host: location.hostname, classes:[...classes], ids:[...ids]};
+      ids.clear(); classes.clear(); batches++;
+      try {
+        const css = await bridge('pakdmCosmeticProbe', request);
+        if (request.generation !== generation || lifetime.signal.aborted ||
+            typeof css !== 'string' || !css || css.length > 32768) return;
+        let style = document.getElementById('pakdm-generic-cosmetic');
+        if (!style) {
+          style = document.createElement('style'); style.id = 'pakdm-generic-cosmetic';
+          (document.head || document.documentElement).append(style);
+        }
+        if (style.tagName === 'STYLE') {
+          style.appendChild(document.createTextNode(css + '\n'));
+          reportShield('generic');
+        }
+      } catch (_) {}
+    }, 200);
+  }
+  function collectTree(root) {
+    if (!root || root.nodeType !== 1 || batches >= 16) return;
+    collectNames(root);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let i = 0, el; i < 160 && (el = walker.nextNode()); i++) collectNames(el);
+  }
+  function bindShield(id) {
+    if (!Number.isSafeInteger(id) || id < 0 || lifetime.signal.aborted || generation > id) return;
+    generation = id;
+    flushEvents(); scheduleProbe();
+    for (let i=0; i<Math.min(frames.length,32); i++) {
+      try { frames[i].postMessage({pakdmShieldGeneration:id}, '*'); } catch (_) {}
+    }
+  }
+  window.__pakdmBindShield = bindShield;
+  window.addEventListener('message', e => {
+    if (window !== top && e.source === parent) bindShield(e.data?.pakdmShieldGeneration);
+  }, {signal:lifetime.signal});
+  window.addEventListener('flutterInAppWebViewPlatformReady', () => {
+    flushEvents(); scheduleProbe();
+  }, {signal:lifetime.signal});
+  document.addEventListener('load', e => {
+    if (generation >= 0 && e.target?.tagName === 'IFRAME') {
+      e.target.contentWindow?.postMessage({pakdmShieldGeneration:generation}, '*');
+    }
+  }, {capture:true,signal:lifetime.signal});
   const hiddenByShield = new Map();
   const hideAd = el => {
+    if (lifetime.signal.aborted || el.closest('header,nav,footer,form,[role="navigation"],[class*="login"],[class*="auth"],[class*="consent"],[class*="player"]') || el.querySelector('video,audio,input[type="password"]')) return;
     if (!hiddenByShield.has(el)) {
+      reportShield('dom');
       hiddenByShield.set(el, [el.style.display, el.style.getPropertyPriority('display')]);
     }
     el.style.setProperty('display','none','important');
   };
 
-  const notifyPopupBlocked = () => {
-    try {
-      if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
-        window.flutter_inappwebview.callHandler('pakdmShieldEvent', { kind: 'popup' });
-      }
-    } catch (_) {}
-  };
 
   const pageHost = (location.hostname || '').toLowerCase();
   const origOpen = window.open;
+  window.addEventListener('message',e=>{
+    if (window !== top && e.source === parent && e.data?.pakdmShieldOff === true)
+      window.__pakdmShieldCleanup?.();
+  },{signal:lifetime.signal});
   window.open = function(url, target, features) {
     try {
       const s = String(url || '').trim();
@@ -274,15 +685,14 @@ class BrowserSnifferService {
       }
       const u = new URL(s, location.href);
       const h = (u.hostname || '').toLowerCase();
-      const isAuthPopup =
-        h.includes('accounts.google.') ||
-        h.includes('login.microsoftonline.') ||
-        h.includes('appleid.apple.') ||
-        h.includes('paypal.com') ||
-        h.includes('stripe.com') ||
-        s.includes('/oauth') ||
-        s.includes('dialog/oauth') ||
-        (h === 'github.com' && s.includes('/login'));
+      const isAuthPopup = u.protocol === 'https:' && !u.username && !u.password && !u.port &&
+        (['accounts.google.com','login.microsoftonline.com','login.live.com','appleid.apple.com',
+          'www.paypal.com','checkout.stripe.com','auth.atlassian.com'].includes(h) ||
+          (h === 'github.com' && /^\/(login|sessions)(\/|$)/.test(u.pathname)));
+      if (window.__pakdmPickerActive ||
+          (window.__pakdmBlockUnrequestedOpen && !isAuthPopup && !navigator.userActivation?.isActive)) {
+        notifyPopupBlocked(); return null;
+      }
       if (!isAuthPopup && h && h !== pageHost && !h.endsWith('.' + pageHost)) {
         notifyPopupBlocked();
         return null;
@@ -297,6 +707,7 @@ class BrowserSnifferService {
   const isProtectedLegitDialog = (el) => {
     try {
       if (el.id === 'pakdm-picker-host') return true;
+      if (el.closest('header,nav,footer,form,[role="navigation"],[class*="login"],[class*="auth"],[class*="consent"]')) return true;
       if (el.querySelector && el.querySelector(
         'input[type="password"], form[action*="login"], form[action*="signin"], ' +
         'video, audio, [role="dialog"] input, ' +
@@ -349,6 +760,7 @@ class BrowserSnifferService {
     'googlesyndication',
     'adsterra',
     'popads',
+    'popcash',
     'rtmark.net',
     'luugy.com',
     'exoclick',
@@ -359,7 +771,61 @@ class BrowserSnifferService {
     'mgid.com',
     'clickadu',
     'galaksion',
+    'juicyads',
+    'trafficjunky',
+    'effectivegatecpm',
+    'highperformanceformat',
+    'topcreativeformat',
   ];
+
+  const isAdResourceUrl = raw => {
+    if (!raw || lifetime.signal.aborted) return false;
+    try {
+      const host = new URL(raw, location.href).hostname.toLowerCase();
+      return AD_IFRAME_HINTS.some(h => h.includes('.') ?
+        (host === h || host.endsWith('.'+h)) : host.split('.').includes(h));
+    } catch (_) { return false; }
+  };
+
+  // Safe document_start guard for dynamically created ad <script> / <iframe>
+  let origCreateEl = null;
+  let guardedCreateEl = null;
+  try {
+    origCreateEl = document.createElement;
+    guardedCreateEl = function(tagName) {
+      const el = origCreateEl.apply(this, arguments);
+      try {
+        const up = String(tagName || '').toUpperCase();
+        if (up === 'SCRIPT' || up === 'IFRAME') {
+          const origSetAttr = el.setAttribute;
+          el.setAttribute = function(name, value) {
+            if (String(name || '').toLowerCase() === 'src' && isAdResourceUrl(value)) {
+              reportShield('prevented');
+              return;
+            }
+            return origSetAttr.apply(this, arguments);
+          };
+          const proto = up === 'SCRIPT' ? HTMLScriptElement.prototype : HTMLIFrameElement.prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, 'src');
+          if (desc && desc.set) {
+            Object.defineProperty(el, 'src', {
+              configurable: true,
+              get: () => desc.get.call(el),
+              set: (v) => {
+                if (isAdResourceUrl(v)) {
+                  reportShield('prevented');
+                  return;
+                }
+                desc.set.call(el, v);
+              },
+            });
+          }
+        }
+      } catch (_) {}
+      return el;
+    };
+    document.createElement = guardedCreateEl;
+  } catch (_) {}
 
   const inspectCandidate = (el) => {
     if (!el || el.nodeType !== 1 || !el.isConnected) return;
@@ -380,7 +846,10 @@ class BrowserSnifferService {
     if (
       (el.id && el.id.toLowerCase().startsWith('div-gpt-ad')) ||
       idCls.includes('ad-banner') ||
-      idCls.includes('adbanner')
+      idCls.includes('adbanner') ||
+      idCls.includes('iklan') ||
+      idCls.includes('sponsor-banner') ||
+      idCls.includes('promo-banner')
     ) {
       if (!isProtectedLegitDialog(el) && el.offsetHeight > 0 && el.offsetHeight <= 400) {
         hideAd(el);
@@ -388,24 +857,62 @@ class BrowserSnifferService {
       }
     }
 
+    if (tag === 'SCRIPT') {
+      const src = el.getAttribute('src');
+      if (src && isAdResourceUrl(src)) {
+        el.remove();
+        reportShield('script_iframe');
+        return;
+      }
+    }
+
     if (tag === 'IFRAME') {
       const src = (el.getAttribute('src') || '').toLowerCase();
-      for (let i = 0; i < AD_IFRAME_HINTS.length; i++) {
-        if (src.includes(AD_IFRAME_HINTS[i])) {
-          el.remove();
-          return;
-        }
+      if (isAdResourceUrl(src)) {
+        el.remove();
+        reportShield('script_iframe');
+        return;
       }
+
     }
 
     // Neutralize/hide click-hijack anchor overlays or ad-video wrappers inside/over players
     if (tag === 'A' && el.getAttribute('href')) {
       const href = (el.getAttribute('href') || '').toLowerCase();
       const hasVideoChild = !!el.querySelector('video');
-      const isExternalBlank = el.target === '_blank' && href.startsWith('http') && !href.includes(location.hostname);
-      if (hasVideoChild && isExternalBlank) {
-        hideAd(el);
-        return;
+      const isExternal = href.startsWith('http') && !href.includes(location.hostname);
+      const isExternalBlank = el.target === '_blank' && isExternal;
+      if (hasVideoChild) return;
+      if (
+        isExternal &&
+        !el.closest('header, nav, footer, video, [class*="player"], [id*="player"]') &&
+        !isProtectedLegitDialog(el)
+      ) {
+        const img = el.querySelector('img');
+        const labelHint = (
+          (el.getAttribute('aria-label') || '') + ' ' +
+          (el.getAttribute('title') || '') + ' ' +
+          (img?.getAttribute('alt') || '')
+        ).toLowerCase();
+        const isLegitNavAction =
+          /\b(login|sign\s*in|sign\s*up|register|account|profile|menu|home)\b/.test(labelHint);
+        if (img && !isLegitNavAction && (el.innerText || '').trim().length < 24) {
+          const w = img.offsetWidth || img.naturalWidth || 0;
+          const h = img.offsetHeight || img.naturalHeight || 0;
+          const looksLikeBanner = isAdResourceUrl(href) || isAdResourceUrl(img.src) ||
+            (isExternalBlank && w >= 160 && h >= 35 && h <= 260 &&
+             /[?&](?:aff|promo|affiliate)=/i.test(href));
+          if (looksLikeBanner) {
+            hideAd(el);
+            return;
+          }
+          if (!img.complete) {
+            img.addEventListener('load', () => {
+              checkedNodes.delete(el);
+              queueCandidate(el, true);
+            }, { once: true });
+          }
+        }
       }
     }
 
@@ -417,6 +924,27 @@ class BrowserSnifferService {
     const z = parseInt(st.zIndex || '0', 10) || 0;
     const vw = window.innerWidth || 1;
     const vh = window.innerHeight || 1;
+
+    // Signature 3: Fake in-page push/social-bar notification modal over player/page
+    if (pos === 'fixed' || pos === 'absolute') {
+      if (!isProtectedLegitDialog(el)) {
+        const txtLower = (el.innerText || '').toLowerCase();
+        if (
+          txtLower.length > 0 &&
+          txtLower.length < 450 &&
+          (txtLower.includes('your premium account') ||
+            txtLower.includes('account is activated') ||
+            txtLower.includes('follow the instruction') ||
+            (txtLower.includes('new message') &&
+              (txtLower.includes('accept') || txtLower.includes('cancel'))) ||
+            txtLower.includes('click allow') ||
+            txtLower.includes('virus detected'))
+        ) {
+          el.remove(); reportShield('dom');
+          return;
+        }
+      }
+    }
 
     if (z >= 99999 && (pos === 'fixed' || pos === 'absolute')) {
       if (isProtectedLegitDialog(el)) return;
@@ -434,7 +962,7 @@ class BrowserSnifferService {
         el.offsetWidth >= vw * 0.55 &&
         el.offsetHeight >= vh * 0.45
       ) {
-        el.remove();
+        el.remove(); reportShield('dom');
         return;
       }
       // Signature 2: Max-int fixed vignette wrapper with sandboxed srcdoc iframe
@@ -443,7 +971,7 @@ class BrowserSnifferService {
           ? (el.hasAttribute('srcdoc') ? el : null)
           : el.querySelector('iframe[srcdoc]');
         if (sdFrame) {
-          el.remove();
+          el.remove(); reportShield('dom');
           return;
         }
       }
@@ -456,7 +984,37 @@ class BrowserSnifferService {
           idCls.includes('interstitial-ad')) &&
         !isProtectedLegitDialog(el)
       ) {
-        el.remove();
+        el.remove(); reportShield('dom');
+        return;
+      }
+      if (
+        el.offsetHeight > 0 &&
+        el.offsetHeight <= 160 &&
+        !isProtectedLegitDialog(el) &&
+        !el.closest('header, nav, footer, [class*="player"], [id*="player"], [class*="cookie"], [class*="consent"]')
+      ) {
+        const promoAnchor = el.querySelector('a[href^="http"] > img');
+        const adFrame = el.querySelector('iframe');
+        const hasAdClass =
+          idCls.includes('iklan') ||
+          idCls.includes('ad-banner') ||
+          idCls.includes('promo-banner') ||
+          idCls.includes('sticky-ad');
+        const hasPromoAnchor = promoAnchor && (() => {
+          const a = promoAnchor.closest('a');
+          const href = (a?.getAttribute('href') || '').toLowerCase();
+          const imgSrc = (promoAnchor.getAttribute('src') || '').toLowerCase();
+          return (
+            !href.includes(location.hostname) &&
+            (imgSrc.endsWith('.gif') ||
+              (a?.rel || '').toLowerCase().includes('nofollow') ||
+              isAdResourceUrl(href))
+          );
+        })();
+        const hasAdFrame = adFrame && isAdResourceUrl(adFrame.getAttribute('src'));
+        if (hasAdClass || hasPromoAnchor || hasAdFrame) {
+          hideAd(el);
+        }
       }
     }
   };
@@ -464,11 +1022,11 @@ class BrowserSnifferService {
   const enqueueNode = (node) => {
     if (!node || node.nodeType !== 1 || pendingQueue.length >= MAX_QUEUE_SIZE) return;
     const tag = node.tagName;
-    if (tag === 'DIV' || tag === 'A' || tag === 'IFRAME' || tag === 'INS') {
+    if (tag === 'DIV' || tag === 'A' || tag === 'IFRAME' || tag === 'INS' || tag === 'SCRIPT') {
       queueCandidate(node);
     }
     if (node.querySelectorAll && pendingQueue.length < MAX_QUEUE_SIZE) {
-      const sub = node.querySelectorAll('div,a,iframe,ins.adsbygoogle');
+      const sub = node.querySelectorAll('div,a,iframe,ins.adsbygoogle,script[src]');
       const limit = Math.min(sub.length, 48);
       for (let i = 0; i < limit && pendingQueue.length < MAX_QUEUE_SIZE; i++) {
         queueCandidate(sub[i]);
@@ -529,13 +1087,77 @@ class BrowserSnifferService {
     }
   }, {capture:true, signal:lifetime.signal});
 
+  // Monitor Shadow DOM roots (including closed mode used by Social Bar ad scripts)
+  let origAttachShadow = null;
+  let guardedAttachShadow = null;
+  const shadowTimers = [];
+  try {
+    origAttachShadow = Element.prototype.attachShadow;
+    if (typeof origAttachShadow === 'function') {
+      guardedAttachShadow = function(init) {
+        const sr = origAttachShadow.apply(this, arguments);
+        const hostEl = this;
+        if (hostEl && hostEl.id !== 'pakdm-picker-host' && !lifetime.signal.aborted) {
+          const checkShadow = () => {
+            if (lifetime.signal.aborted) return true;
+            try {
+              const txt = (sr.textContent || '').toLowerCase();
+              if (
+                txt.length > 0 &&
+                txt.length < 600 &&
+                (txt.includes('your premium account') ||
+                  txt.includes('account is activated') ||
+                  txt.includes('follow the instruction') ||
+                  (txt.includes('new message') &&
+                    (txt.includes('accept') || txt.includes('cancel'))) ||
+                  txt.includes('click allow') ||
+                  txt.includes('virus detected'))
+              ) {
+                hostEl.remove(); reportShield('dom');
+                return true;
+              }
+            } catch (_) {}
+            return false;
+          };
+          try {
+            const srObs = new MutationObserver(() => {
+              if (checkShadow()) srObs.disconnect();
+            });
+            srObs.observe(sr, { childList: true, subtree: true, characterData: true });
+            lifetime.signal.addEventListener('abort', () => srObs.disconnect(), { once: true });
+            const tid = setTimeout(() => { checkShadow(); }, 250);
+            shadowTimers.push(tid);
+          } catch (_) {}
+        }
+        return sr;
+      };
+      Element.prototype.attachShadow = guardedAttachShadow;
+    }
+  } catch (_) {}
+
   let shieldObserver = null;
   window.__pakdmShieldCleanup = () => {
     lifetime.abort();
+    for (let i=0; i<Math.min(frames.length,32); i++) {
+      try { frames[i].postMessage({pakdmShieldOff:true}, '*'); } catch (_) {}
+    }
+    window.__pakdmPickerCleanup?.();
+    clearTimeout(sendTimer);
+    clearTimeout(probeTimer);
+    delete window.__pakdmBindShield;
+    delete window.__pakdmBlockUnrequestedOpen;
     shieldObserver?.disconnect();
     pendingQueue.length = 0;
+    while (shadowTimers.length) clearTimeout(shadowTimers.pop());
     if (window.open === guardedOpen) window.open = origOpen;
+    if (guardedCreateEl && document.createElement === guardedCreateEl) {
+      document.createElement = origCreateEl;
+    }
+    if (guardedAttachShadow && Element.prototype.attachShadow === guardedAttachShadow) {
+      Element.prototype.attachShadow = origAttachShadow;
+    }
     document.getElementById('pakdm-early-cosmetic')?.remove();
+    document.getElementById('pakdm-generic-cosmetic')?.remove();
     for (const [el, [value, priority]] of hiddenByShield) {
       if (el.isConnected && el.style.display === 'none') {
         el.style.setProperty('display', value, priority);
@@ -547,6 +1169,7 @@ class BrowserSnifferService {
   };
   const attachObserver = () => {
     if (document.body) {
+      collectTree(document.body);
       const initial = document.querySelectorAll(
         'iframe, ins.adsbygoogle, [id^="div-gpt-ad"], [class*="ad-banner"], [class*="adbanner"], [id*="adbanner"], div[style*="z-index"], a[style*="z-index"]'
       );
@@ -573,12 +1196,14 @@ class BrowserSnifferService {
           if (mutations[m].type === 'attributes') {
             const el = mutations[m].target;
             if (el.style && el.style.display !== 'none') queueCandidate(el, true);
+            collectNames(el);
             continue;
           }
           const added = mutations[m].addedNodes;
           if (!added || added.length === 0) continue;
           for (let j = 0; j < added.length; j++) {
             enqueueNode(added[j]);
+            if (j < 8) collectTree(added[j]);
           }
         }
         if (pendingQueue.length > 0) scheduleFlush();
@@ -587,7 +1212,7 @@ class BrowserSnifferService {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['style', 'class', 'hidden'],
+        attributeFilter: ['style', 'class', 'hidden', 'src', 'id'],
       });
     }
     document.addEventListener('visibilitychange', () => {
@@ -615,13 +1240,14 @@ class BrowserSnifferService {
 
   const host = document.createElement('div');
   host.id = 'pakdm-picker-host';
-  host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+  host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:auto;touch-action:manipulation;';
   const shadow = host.attachShadow({ mode: 'open' });
 
   const box = document.createElement('div');
   box.style.cssText = 'position:fixed;pointer-events:none;border:2px solid #ef4444;background:rgba(239,68,68,0.22);border-radius:4px;display:none;transition:all 60ms ease;';
 
   const bar = document.createElement('div');
+  bar.id = 'pk-toolbar';
   bar.style.cssText = [
     'position:fixed;left:12px;right:12px;bottom:14px;pointer-events:auto;',
     'background:#111827;color:#f9fafb;border:1px solid #10b981;border-radius:12px;',
@@ -748,32 +1374,84 @@ class BrowserSnifferService {
     }
   }
 
+  const BROAD_SELECTORS = new Set([
+    'body', 'html', 'main', 'header', 'nav', 'footer',
+    '.container', '.wrapper', '.content', '#content', '#main'
+  ]);
+
+  function isBroadSelector(sel) {
+    if (!sel) return true;
+    const lower = sel.trim().toLowerCase();
+    return BROAD_SELECTORS.has(lower);
+  }
+
+  function promoteAdContainer(el) {
+    if (!el || el === document.body || el === document.documentElement) return el;
+    let target = el;
+    if (target.tagName === 'IMG' && target.parentElement?.tagName === 'A') {
+      target = target.parentElement;
+    }
+    const parent = target.parentElement;
+    if (
+      target.tagName === 'A' &&
+      parent &&
+      (parent.tagName === 'DIV' || parent.tagName === 'ASIDE') &&
+      parent.children.length === 1 &&
+      (parent.innerText || '').trim().length < 40
+    ) {
+      const pSel = buildSelector(parent);
+      if (pSel && !isBroadSelector(pSel)) {
+        return parent;
+      }
+    }
+    return target;
+  }
+
+  function targetAt(e) {
+    return document.elementsFromPoint(e.clientX, e.clientY)
+      .find(node => node !== host && !host.contains(node));
+  }
   function onMove(e) {
     if (locked) return;
-    const t = document.elementFromPoint(e.clientX, e.clientY);
+    const t = targetAt(e);
     if (t && t !== host && !host.contains(t)) {
       childStack = [];
-      highlight(t);
+      highlight(promoteAdContainer(t));
     }
   }
 
   function onClick(e) {
+    if (e.composedPath().includes(bar)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    const t = targetAt(e);
+    if (t && t !== host && !host.contains(t)) {
+      locked = true;
+      childStack = [];
+      highlight(promoteAdContainer(t));
+    }
+  }
+
+  function blockEvent(e) {
     if (e.target === host || host.contains(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
-    const t = document.elementFromPoint(e.clientX, e.clientY);
-    if (t && t !== host && !host.contains(t)) {
-      locked = true;
-      childStack = [];
-      highlight(t);
-    }
   }
 
+  window.__pakdmPickAt = onClick;
   function cleanup() {
+    delete window.__pakdmPickAt;
     clearPreview();
     document.removeEventListener('mousemove', onMove, true);
     document.removeEventListener('click', onClick, true);
+    document.removeEventListener('mousedown', blockEvent, true);
+    document.removeEventListener('mouseup', blockEvent, true);
+    document.removeEventListener('pointerdown', blockEvent, true);
+    document.removeEventListener('pointerup', blockEvent, true);
+    document.removeEventListener('touchstart', blockEvent, true);
+    document.removeEventListener('touchend', blockEvent, true);
     host.remove();
     window.__pakdmPickerActive = false;
     delete window.__pakdmPickerCleanup;
@@ -800,7 +1478,10 @@ class BrowserSnifferService {
       return;
     }
     const sel = selEl.textContent;
-    if (!sel || sel === '(none selected)') return;
+    if (!sel || sel === '(none selected)' || isBroadSelector(sel) ||
+        !currentEl || currentEl.matches('header,nav,footer,main,form,.container,.wrapper') ||
+        currentEl.querySelector('video,form,input,button,nav') ||
+        document.querySelectorAll(sel).length !== 1) return;
     try {
       document.querySelectorAll(sel).forEach(el => {
         if (el !== host && !host.contains(el)) {
@@ -810,25 +1491,30 @@ class BrowserSnifferService {
       });
     } catch (_) {}
   };
-  const submit = (temporary) => {
+  const submit = async (temporary) => {
     const sel = selEl.textContent;
-    if (!sel || sel === '(none selected)') return;
+    if (!sel || sel === '(none selected)' || isBroadSelector(sel) ||
+        !currentEl || currentEl.matches('header,nav,footer,main,form,.container,.wrapper') ||
+        currentEl.querySelector('video,form,input,button,nav') ||
+        document.querySelectorAll(sel).length !== 1) return;
     const netUrl = netCb.checked ? (netCb.dataset.src || '') : '';
+    if (host.dataset.saving === 'yes') return;
+    host.dataset.saving = 'yes';
+    let saved = false;
     try {
-      document.querySelectorAll(sel).forEach(el => {
-        if (el !== host && !host.contains(el)) {
-          el.style.setProperty('display', 'none', 'important');
-        }
-      });
+      saved = (await window.flutter_inappwebview?.callHandler?.('pakdmElementPicked', {
+        host: location.hostname, selector: sel, networkSourceUrl: netUrl, temporary
+      })) === true;
     } catch (_) {}
-    if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
-      window.flutter_inappwebview.callHandler('pakdmElementPicked', {
-        host: location.hostname,
-        selector: sel,
-        networkSourceUrl: netUrl,
-        temporary: temporary,
-      });
+    host.dataset.saving = 'no';
+    if (!saved) {
+      clearPreview();
+      shadow.getElementById('pk-hint').textContent = 'Could not save this selection. Try another element.';
+      return;
     }
+    if (!host.isConnected) return;
+    clearPreview();
+    currentEl.style.setProperty('display', 'none', 'important');
     cleanup();
   };
   shadow.getElementById('pk-temp').onclick = () => submit(true);
@@ -837,6 +1523,12 @@ class BrowserSnifferService {
 
   document.addEventListener('mousemove', onMove, true);
   document.addEventListener('click', onClick, true);
+  document.addEventListener('mousedown', blockEvent, true);
+  document.addEventListener('mouseup', blockEvent, true);
+  document.addEventListener('pointerdown', blockEvent, true);
+  document.addEventListener('pointerup', blockEvent, true);
+  document.addEventListener('touchstart', blockEvent, true);
+  document.addEventListener('touchend', blockEvent, true);
   return 'started';
 })();
 ''';

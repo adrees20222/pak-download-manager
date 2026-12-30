@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
@@ -29,6 +30,7 @@ class MediaFormatOption {
   final String label;
   final String extension;
   final int? sizeBytes;
+  final bool isApproximateSize;
   final String directUrl;
   final String? audioUrl;
   final String? formatSelector;
@@ -40,6 +42,7 @@ class MediaFormatOption {
     required this.label,
     required this.extension,
     this.sizeBytes,
+    this.isApproximateSize = false,
     required this.directUrl,
     this.audioUrl,
     this.formatSelector,
@@ -50,11 +53,13 @@ class MediaFormatOption {
 
   String get sizeLabel {
     if (sizeBytes == null || sizeBytes! <= 0) return 'Unknown size';
+    final prefix = isApproximateSize ? '~' : '';
+    final suffix = isApproximateSize ? ' (Approx.)' : '';
     final mb = sizeBytes! / (1024 * 1024);
     if (mb < 1) {
-      return '${(sizeBytes! / 1024).toStringAsFixed(0)} KB';
+      return '$prefix${(sizeBytes! / 1024).toStringAsFixed(0)} KB$suffix';
     }
-    return '${mb.toStringAsFixed(1)} MB';
+    return '$prefix${mb.toStringAsFixed(1)} MB$suffix';
   }
 }
 
@@ -664,6 +669,23 @@ class MediaService {
           environment: {'PYTHONIOENCODING': 'utf-8'},
         ).timeout(const Duration(seconds: 45));
       }
+      if (proc.exitCode != 0 &&
+          isYt &&
+          classifyYtDlpError(proc.stderr.toString()).kind ==
+              YtDlpErrorKind.botCheck) {
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+        proc = await Process.run(
+          ytDlp,
+          [
+            ...baseArgs,
+            '--extractor-args',
+            'youtube:player_client=tv_embedded',
+            '--',
+            url,
+          ],
+          environment: {'PYTHONIOENCODING': 'utf-8'},
+        ).timeout(const Duration(seconds: 45));
+      }
     } finally {
       if (tmpCookieFile != null) {
         try {
@@ -687,7 +709,9 @@ class MediaService {
       var idx = 1;
       for (final e in (json['entries'] as List).take(500)) {
         if (e is Map<String, dynamic>) {
-          final eTitle = (e['title'] ?? 'Video $idx').toString();
+          final rawTitle = e['title']?.toString().trim();
+          final hasRealTitle = rawTitle != null && rawTitle.isNotEmpty;
+          final eTitle = hasRealTitle ? rawTitle : 'Unavailable Video #$idx';
           final rawId = (e['id'] ?? '').toString();
           final eUrl = (e['webpage_url'] ??
                   e['url'] ??
@@ -697,19 +721,25 @@ class MediaService {
               .toString();
           final availRaw = (e['availability'] ?? '').toString().toLowerCase();
           final lowerTitle = eTitle.toLowerCase();
+          final dur = (e['duration'] as num?)?.round();
           PlaylistItemAvailability avail = PlaylistItemAvailability.available;
-          if (lowerTitle == '[private video]' || availRaw == 'private') {
+          if (lowerTitle == '[private video]' ||
+              lowerTitle == 'private video' ||
+              availRaw == 'private') {
             avail = PlaylistItemAvailability.privateVideo;
-          } else if (lowerTitle == '[deleted video]') {
+          } else if (lowerTitle == '[deleted video]' ||
+              lowerTitle == 'deleted video') {
             avail = PlaylistItemAvailability.deleted;
+          } else if (lowerTitle == '[unavailable video]' ||
+              lowerTitle == 'unavailable video') {
+            avail = PlaylistItemAvailability.unavailable;
           } else if (availRaw == 'needs_auth' || availRaw == 'subscriber_only') {
             avail = PlaylistItemAvailability.loginRequired;
           } else if (availRaw == 'premium_only') {
             avail = PlaylistItemAvailability.unavailable;
-          } else if (!eUrl.startsWith('http')) {
+          } else if (!eUrl.startsWith('http') || (!hasRealTitle && dur == null)) {
             avail = PlaylistItemAvailability.unavailable;
           }
-          final dur = (e['duration'] as num?)?.round();
           final exact = (e['filesize_approx'] as num?)?.toInt() ??
               (e['filesize'] as num?)?.toInt();
           String? thumb;
@@ -745,6 +775,13 @@ class MediaService {
     final videoByHeight = <int, MediaFormatOption>{};
     MediaFormatOption? bestM4a;
     int? bestAudioSize;
+    final durationSec = (json['duration'] as num?)?.toDouble();
+
+    int? parseClen(String rawUrl) {
+      final q = Uri.tryParse(rawUrl)?.queryParameters['clen'];
+      final v = q != null ? int.tryParse(q) : null;
+      return (v != null && v > 0) ? v : null;
+    }
 
     for (final f in formatsRaw.whereType<Map<String, dynamic>>()) {
       final fUrl = (f['url'] ?? '').toString();
@@ -752,8 +789,20 @@ class MediaService {
       final vcodec = (f['vcodec'] ?? 'none').toString();
       final acodec = (f['acodec'] ?? 'none').toString();
       final ext = (f['ext'] ?? 'mp4').toString().toLowerCase();
-      final size = (f['filesize'] as num?)?.toInt() ??
+      var approx = false;
+      var size = (f['filesize'] as num?)?.toInt() ??
           (f['filesize_approx'] as num?)?.toInt();
+      if (size == null && f['filesize_approx'] != null) approx = true;
+      size ??= parseClen(fUrl);
+      if (size == null && durationSec != null && durationSec > 0) {
+        final tbrKbps = (f['tbr'] as num?)?.toDouble() ??
+            (f['vbr'] as num?)?.toDouble() ??
+            (f['abr'] as num?)?.toDouble();
+        if (tbrKbps != null && tbrKbps > 0) {
+          size = ((tbrKbps * 1000.0 / 8.0) * durationSec).round();
+          approx = true;
+        }
+      }
 
       if (vcodec == 'none' && acodec != 'none') {
         final audioExt = ext == 'webm' ? 'm4a' : ext;
@@ -765,6 +814,7 @@ class MediaService {
                 'Audio Only ${acTag.isNotEmpty ? "$acTag " : ""}(${audioExt.toUpperCase()})',
             extension: audioExt,
             sizeBytes: size,
+            isApproximateSize: approx,
             directUrl: fUrl,
             formatSelector: f['format_id'] != null
                 ? '${f['format_id']}/ba/b'
@@ -781,6 +831,7 @@ class MediaService {
                 '${h}p ${vcTag.isNotEmpty ? "$vcTag " : ""}Video + Audio (${ext.toUpperCase()})',
             extension: ext,
             sizeBytes: size,
+            isApproximateSize: approx,
             directUrl: fUrl,
             formatSelector: fid != null
                 ? '$fid/bv*[height<=$h]+ba/b[height<=$h]/b'
@@ -799,6 +850,7 @@ class MediaService {
             sizeBytes: size != null && bestAudioSize != null
                 ? size + bestAudioSize
                 : size,
+            isApproximateSize: approx || (bestM4a?.isApproximateSize ?? false),
             directUrl: fUrl,
             audioUrl: bestM4a?.directUrl,
             formatSelector: fid != null
@@ -809,15 +861,19 @@ class MediaService {
       }
     }
 
-    // Ensure every video-only entry carries the best audio URL (even if audio appeared later in JSON)
+    // Ensure every video-only entry carries the best audio URL and audio size.
     if (bestM4a != null) {
       for (final h in videoByHeight.keys.toList()) {
         final v = videoByHeight[h]!;
         if (v.audioUrl == null) {
+          final combinedSize = (v.sizeBytes != null && bestAudioSize != null)
+              ? v.sizeBytes! + bestAudioSize
+              : v.sizeBytes;
           videoByHeight[h] = MediaFormatOption(
             label: v.label,
             extension: v.extension,
-            sizeBytes: v.sizeBytes,
+            sizeBytes: combinedSize,
+            isApproximateSize: v.isApproximateSize || bestM4a.isApproximateSize,
             directUrl: v.directUrl,
             audioUrl: bestM4a.directUrl,
             formatSelector: v.formatSelector,
@@ -939,16 +995,41 @@ class MediaService {
     final yt = YoutubeExplode();
     try {
       if (isPlaylist) {
-        final playlist = await yt.playlists.get(url);
-        final videos = await yt.playlists.getVideos(url).take(250).toList();
+        final listId =
+            c.playlistId ?? Uri.tryParse(url)?.queryParameters['list'] ?? '';
+        if (listId.isNotEmpty) {
+          final htmlRes = await _fetchYouTubePlaylistViaHtml(listId);
+          if (htmlRes.entries.isNotEmpty) {
+            return MediaInspectionResult(
+              title: htmlRes.title ?? 'YouTube Playlist',
+              channelName: htmlRes.channelName,
+              playlistId: listId,
+              isPlaylist: true,
+              playlistEntries: htmlRes.entries,
+            );
+          }
+        }
+
+        final playlist =
+            await yt.playlists.get(url).timeout(const Duration(seconds: 12));
+        final videos = await yt.playlists
+            .getVideos(url)
+            .take(250)
+            .toList()
+            .timeout(const Duration(seconds: 20));
         var idx = 1;
-        var entries = videos.map((v) {
-          final lowerT = v.title.toLowerCase();
-          final avail = lowerT == '[private video]'
+        final entries = videos.map((v) {
+          final rawT = v.title.trim();
+          final lowerT = rawT.toLowerCase();
+          final avail = lowerT == '[private video]' || lowerT == 'private video'
               ? PlaylistItemAvailability.privateVideo
-              : lowerT == '[deleted video]'
+              : lowerT == '[deleted video]' || lowerT == 'deleted video'
                   ? PlaylistItemAvailability.deleted
-                  : PlaylistItemAvailability.available;
+                  : (lowerT == '[unavailable video]' ||
+                          lowerT == 'unavailable video' ||
+                          (rawT.isEmpty && v.duration == null))
+                      ? PlaylistItemAvailability.unavailable
+                      : PlaylistItemAvailability.available;
           return PlaylistEntry(
             index: idx++,
             videoId: v.id.value,
@@ -959,10 +1040,6 @@ class MediaService {
             availability: avail,
           );
         }).toList();
-
-        if (entries.isEmpty) {
-          entries = await _fetchYouTubePlaylistEntriesViaHtml(playlist.id.value);
-        }
 
         return MediaInspectionResult(
           title: playlist.title,
@@ -2252,26 +2329,84 @@ class MediaService {
     return dir;
   }
 
-  static Future<List<PlaylistEntry>> _fetchYouTubePlaylistEntriesViaHtml(
-    String playlistId,
-  ) async {
+  static Future<({String? title, String? channelName, List<PlaylistEntry> entries})>
+      _fetchYouTubePlaylistViaHtml(String playlistId) async {
+    final client = http.Client();
+    Timer? cancelTimer;
     try {
-      final res = await http.get(
-        Uri.parse('https://www.youtube.com/playlist?list=$playlistId'),
-        headers: const {
-          'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          'Accept-Language': 'en-US,en;q=0.9',
-        },
-      ).timeout(const Duration(seconds: 15));
-      if (res.statusCode != 200) return const [];
+      cancelTimer = Timer(const Duration(seconds: 15), client.close);
+      final res = await client
+          .get(
+            Uri.parse('https://www.youtube.com/playlist?list=$playlistId'),
+            headers: const {
+              'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+          )
+          .timeout(const Duration(seconds: 15));
+      cancelTimer.cancel();
+      const maxHtmlBytes = 6 * 1024 * 1024;
+      if (res.statusCode != 200 || res.bodyBytes.length > maxHtmlBytes) {
+        return (title: null, channelName: null, entries: const <PlaylistEntry>[]);
+      }
+      final body = res.body;
+      return await Isolate.run(() => _parseYouTubePlaylistHtmlIsolate(body));
+    } catch (_) {
+      return (title: null, channelName: null, entries: const <PlaylistEntry>[]);
+    } finally {
+      cancelTimer?.cancel();
+      client.close();
+    }
+  }
 
-      final marker = RegExp(r'var ytInitialData\s*=\s*(\{.+?\});\s*</script>',
-          dotAll: true);
-      final match = marker.firstMatch(res.body);
-      if (match == null) return const [];
+  static ({String? title, String? channelName, List<PlaylistEntry> entries})
+      _parseYouTubePlaylistHtmlIsolate(String body) {
+    try {
+      final keyIdx = body.indexOf('var ytInitialData');
+      if (keyIdx < 0) {
+        return (title: null, channelName: null, entries: const <PlaylistEntry>[]);
+      }
+      final startBrace = body.indexOf('{', keyIdx);
+      if (startBrace < 0) {
+        return (title: null, channelName: null, entries: const <PlaylistEntry>[]);
+      }
+      var depth = 0;
+      var inString = false;
+      var escaped = false;
+      var endBrace = -1;
+      for (var i = startBrace; i < body.length; i++) {
+        final ch = body.codeUnitAt(i);
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch == 92 && inString) {
+          escaped = true;
+          continue;
+        }
+        if (ch == 34) {
+          inString = !inString;
+          continue;
+        }
+        if (inString) continue;
+        if (ch == 123) {
+          depth++;
+        } else if (ch == 125) {
+          depth--;
+          if (depth == 0) {
+            endBrace = i;
+            break;
+          }
+        }
+      }
+      if (endBrace <= startBrace) {
+        return (title: null, channelName: null, entries: const <PlaylistEntry>[]);
+      }
 
-      final root = jsonDecode(match.group(1)!);
+      final root = jsonDecode(body.substring(startBrace, endBrace + 1));
+      String? playlistTitle;
+      String? channelName;
       final entries = <PlaylistEntry>[];
       final seen = <String>{};
 
@@ -2292,12 +2427,14 @@ class MediaService {
         bool? isPlayable,
       }) {
         if (vid.isEmpty || !seen.add(vid)) return;
-        final lowerT = title.toLowerCase();
-        final avail = lowerT == '[private video]'
+        final lowerT = title.trim().toLowerCase();
+        final avail = lowerT == '[private video]' || lowerT == 'private video'
             ? PlaylistItemAvailability.privateVideo
-            : lowerT == '[deleted video]'
+            : lowerT == '[deleted video]' || lowerT == 'deleted video'
                 ? PlaylistItemAvailability.deleted
-                : (isPlayable == false)
+                : (isPlayable == false ||
+                        lowerT == '[unavailable video]' ||
+                        lowerT == 'unavailable video')
                     ? PlaylistItemAvailability.unavailable
                     : PlaylistItemAvailability.available;
         entries.add(PlaylistEntry(
@@ -2314,6 +2451,20 @@ class MediaService {
       void walk(dynamic node) {
         if (entries.length >= 250) return;
         if (node is Map) {
+          if (playlistTitle == null &&
+              node['playlistMetadataRenderer'] is Map) {
+            final t = node['playlistMetadataRenderer']['title']
+                ?.toString()
+                .trim();
+            if (t != null && t.isNotEmpty) playlistTitle = t;
+          }
+          if (channelName == null && node['videoOwnerRenderer'] is Map) {
+            final runs = node['videoOwnerRenderer']['title']?['runs'];
+            if (runs is List && runs.isNotEmpty && runs.first is Map) {
+              final c = runs.first['text']?.toString().trim();
+              if (c != null && c.isNotEmpty) channelName = c;
+            }
+          }
           final renderer = node['playlistVideoRenderer'];
           if (renderer is Map) {
             final vid = (renderer['videoId'] ?? '').toString().trim();
@@ -2327,8 +2478,16 @@ class MediaService {
                 title = titleObj['simpleText'].toString();
               }
             }
-            final lenSec =
+            var lenSec =
                 int.tryParse((renderer['lengthSeconds'] ?? '').toString());
+            if (lenSec == null && renderer['lengthText'] is Map) {
+              final lt = renderer['lengthText'] as Map;
+              final txt = lt['simpleText']?.toString() ??
+                  ((lt['runs'] is List && (lt['runs'] as List).isNotEmpty && lt['runs'].first is Map)
+                      ? lt['runs'].first['text']?.toString()
+                      : null);
+              if (txt != null) lenSec = parseDurationText(txt);
+            }
             addEntry(
               vid: vid,
               title: title,
@@ -2365,25 +2524,29 @@ class MediaService {
               final overlays = ci['thumbnailViewModel']['overlays'];
               if (overlays is List) {
                 for (final ov in overlays) {
-                  if (ov is Map &&
-                      ov['thumbnailOverlayBadgeViewModel'] is Map) {
-                    final badges = ov['thumbnailOverlayBadgeViewModel']
-                        ['thumbnailBadges'];
-                    if (badges is List) {
-                      for (final b in badges) {
-                        if (b is Map && b['thumbnailBadgeViewModel'] is Map) {
-                          final txt =
-                              (b['thumbnailBadgeViewModel']['text'] ?? '')
-                                  .toString();
-                          final parsed = parseDurationText(txt);
-                          if (parsed != null) {
-                            lenSec = parsed;
-                            break;
-                          }
+                  if (ov is! Map) continue;
+                  final badgeList = (ov['thumbnailBottomOverlayViewModel'] is Map
+                          ? ov['thumbnailBottomOverlayViewModel']['badges']
+                          : null) ??
+                      (ov['thumbnailOverlayBadgeViewModel'] is Map
+                          ? ov['thumbnailOverlayBadgeViewModel']
+                              ['thumbnailBadges']
+                          : null);
+                  if (badgeList is List) {
+                    for (final b in badgeList) {
+                      if (b is Map && b['thumbnailBadgeViewModel'] is Map) {
+                        final txt =
+                            (b['thumbnailBadgeViewModel']['text'] ?? '')
+                                .toString();
+                        final parsed = parseDurationText(txt);
+                        if (parsed != null) {
+                          lenSec = parsed;
+                          break;
                         }
                       }
                     }
                   }
+                  if (lenSec != null) break;
                 }
               }
             }
@@ -2401,9 +2564,9 @@ class MediaService {
       }
 
       walk(root);
-      return entries;
+      return (title: playlistTitle, channelName: channelName, entries: entries);
     } catch (_) {
-      return const [];
+      return (title: null, channelName: null, entries: const <PlaylistEntry>[]);
     }
   }
 

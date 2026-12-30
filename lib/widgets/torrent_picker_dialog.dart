@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/download_launch_policy.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 
 class TorrentPickerDialog extends StatefulWidget {
@@ -173,7 +174,9 @@ class _TorrentPickerDialogState extends State<TorrentPickerDialog> {
       filename: _name.isNotEmpty && _name != 'Torrent Download' ? _name : null,
       torrentOnlyFiles: onlyFiles,
     );
-    if (uiId > 0 && rootCtx.mounted) {
+    if (DownloadLaunchPolicy.shouldShowProgressDialogAfterStart &&
+        uiId > 0 &&
+        rootCtx.mounted) {
       DownloadProgressDialog.show(
         rootCtx,
         controller: widget.controller,

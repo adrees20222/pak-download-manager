@@ -9,10 +9,13 @@ import 'package:http/http.dart' as http;
 import 'package:pak_download_manager/models/capture_rules.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/address_refresh_session.dart';
+import 'package:pak_download_manager/services/adblock_diagnostics.dart';
+import 'package:pak_download_manager/services/adblock_filter_updater.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
 import 'package:pak_download_manager/services/bookmarks_service.dart';
 import 'package:pak_download_manager/services/browser_sniffer_service.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/download_launch_policy.dart';
 import 'package:pak_download_manager/services/element_rules_service.dart';
 import 'package:pak_download_manager/services/hls_pipeline_service.dart';
 import 'package:pak_download_manager/services/media_service.dart';
@@ -35,6 +38,7 @@ class _BrowserTabState {
   InAppWebViewController? webCtrl;
   final List<SniffedMedia> detected = [];
   final RecoveryPageSlots recoverySlots = RecoveryPageSlots();
+  final AdblockTabDiagnostics diagnostics = AdblockTabDiagnostics();
   bool loading = false;
   double progress = 0;
   Future<void> scriptWork = Future.value();
@@ -86,6 +90,18 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
   int _nextTabId = 1;
   final TextEditingController _urlCtrl = TextEditingController();
   final ElementRulesService _shieldService = ElementRulesService.shared;
+  ({int id, int generation})? _reloadTarget;
+  bool _mayReload(_BrowserTabState tab) =>
+      _reloadTarget == (id: tab.id, generation: tab.diagnostics.navGeneration) &&
+      _tabs.contains(tab) && !tab.loading && !tab.isOfflineBundle;
+
+  Future<void> _bindDocument(_BrowserTabState tab) async {
+    if (!mounted || !_tabs.contains(tab) || !_isShieldActiveFor(tab.url)) return;
+    final generation = tab.diagnostics.navGeneration;
+    await tab.webCtrl?.evaluateJavascript(
+      source: 'window.__pakdmBindShield?.($generation);',
+    );
+  }
   int _blockedAdsCount = 0;
   int _blockedTrackersCount = 0;
   int _blockedPopupsCount = 0;
@@ -95,6 +111,8 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
   Timer? _counterFlushTimer;
   bool _webView2Missing = false;
   static WebViewEnvironment? _isolatedWebViewEnv;
+  static bool _androidSwInitialized = false;
+  static String _androidSwStatus = 'unavailable';
   bool _webViewEnvReady = true;
 
   BrowserShieldMode get _shieldMode => _shieldService.globalMode;
@@ -148,9 +166,12 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
           userScript: UserScript(
             groupName: 'pakdm-shield',
             source: BrowserSnifferService.buildDocumentStartShieldJs(
+              pageUrl: targetUrl,
               earlyCss: BrowserSnifferService.cosmeticCss(targetUrl),
+              scriptlets: BrowserSnifferService.scriptletJs(targetUrl),
             ),
             injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+            forMainFrameOnly: false,
           ),
         );
       } catch (_) {}
@@ -170,7 +191,11 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
         if (_isShieldActiveFor(url)) {
           await tab.webCtrl?.evaluateJavascript(source:
               BrowserSnifferService.buildDocumentStartShieldJs(
-                earlyCss: BrowserSnifferService.cosmeticCss(url)));
+                pageUrl: url,
+                earlyCss: BrowserSnifferService.cosmeticCss(url),
+                scriptlets: BrowserSnifferService.scriptletJs(url),
+              ));
+          await _bindDocument(tab);
         }
       } catch (_) {
         // Navigation may have replaced the document. The registered script
@@ -196,6 +221,136 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     _resumeVisibleTab();
   }
 
+  Future<void> _showFilterUpdaterDialog() async {
+    final updater = AdblockFilterUpdater.shared;
+    await updater.loadSavedStatus();
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => ListenableBuilder(
+        listenable: updater,
+        builder: (_, _) {
+          final st = updater.status;
+          final datKb = (st.datBytes / 1024).toStringAsFixed(1);
+          return AlertDialog(
+            scrollable: true,
+            title: const Row(
+              children: [
+                Icon(Icons.shield_rounded, size: 22),
+                SizedBox(width: 8),
+                Text('Adblock Filter Lists'),
+              ],
+            ),
+            content: SizedBox(
+              width: 440,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Allowlisted static HTTPS sources:',
+                    style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                  ),
+                  const SizedBox(height: 4),
+                  for (final src in AdblockFilterUpdater.allowlistedSources)
+                    if (!src.optional)
+                      Text(
+                        '• ${src.name} (${src.license})',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                  const SizedBox(height: 6),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    value: updater.abpindoEnabled,
+                    onChanged: updater.updating
+                        ? null
+                        : (v) => updater.setAbpindoEnabled(v),
+                    title: const Text(
+                      'Include ABPindo (Indonesian Regional)',
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: const Text(
+                      'Optional regional inline-ad list (GPLv3 / CC BY-SA).',
+                      style: TextStyle(fontSize: 11),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Accepted filter lines: ${st.ruleCount}'
+                    '${st.duplicateCount > 0 ? ' (${st.duplicateCount} deduped' : ''}'
+                    '${st.rejectedCount > 0 ? '${st.duplicateCount > 0 ? ', ' : ' ('}${st.rejectedCount} rejected)' : (st.duplicateCount > 0 ? ')' : '')}\n'
+                    'Cache .dat size: $datKb KB'
+                    '${st.compileMs > 0 ? ' • Compile: ${st.compileMs} ms' : ''}\n'
+                    'Last updated: ${st.lastUpdated != null ? st.lastUpdated!.toLocal().toString().split('.').first : 'Never (Built-in rules active)'}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  Text(
+                    'Engine: ${_shieldService.lastSyncState} • ABPindo: '
+                    '${st.nativeActive && st.abpindoApplied ? "active" : "inactive"}'
+                    '${st.abpindoEnabled != st.abpindoApplied ? " (update pending)" : ""}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Privacy: Contacts only the static filter URLs above with zero cookies, zero Referer, and zero telemetry.',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                  if (updater.updating) ...[
+                    const SizedBox(height: 10),
+                    const LinearProgressIndicator(),
+                    const SizedBox(height: 4),
+                    Text(
+                      updater.progressText,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ] else if (updater.progressText.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      updater.progressText,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: st.error != null ? Colors.red : Colors.green,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              if (updater.updating)
+                TextButton(
+                  onPressed: updater.committing ? null : updater.cancelUpdate,
+                  child: const Text('Cancel Update'),
+                )
+              else
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('Close'),
+                ),
+              FilledButton.icon(
+                onPressed: updater.updating
+                    ? null
+                    : () async {
+                        final origin = _activeTab;
+                        final generation = origin.diagnostics.navGeneration;
+                        final result = await updater.updateFilters();
+                        if (!mounted || result.error != null || !result.nativeActive) return;
+                        if (_tabs.contains(origin) && generation == origin.diagnostics.navGeneration) {
+                          setState(() => _reloadTarget = (id: origin.id, generation: generation));
+                        }
+                        await _applyShieldChange();
+                      },
+                icon: const Icon(Icons.cloud_download_outlined, size: 18),
+                label: const Text('Update Filters Now'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _launchElementPicker() async {
     final ctrl = _activeTab.webCtrl;
     if (ctrl == null || _activeTab.url.isEmpty || _activeTab.isOfflineBundle) {
@@ -208,7 +363,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     } catch (_) {}
   }
 
-  WebResourceResponse _blockedResponseFor(String reqType) {
+  static WebResourceResponse _blockedResponseFor(String reqType) {
     switch (reqType) {
       case 'script':
         return WebResourceResponse(
@@ -304,7 +459,10 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _bookmarksService.init();
-    _shieldService.init();
+    unawaited(_shieldService.init().then((_) async {
+      if (!mounted) return;
+      await AdblockFilterUpdater.shared.maybeAutoRefresh();
+    }));
     _refreshCoordinator.addListener(_onRefreshCoordinatorChanged);
     final startUrl = (widget.initialUrl ?? '').trim();
     final isOffline = startUrl.toLowerCase().startsWith('file://');
@@ -321,6 +479,19 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
         _onRefreshCoordinatorChanged();
       });
     }
+    if (!kIsWeb && !Platform.environment.containsKey('FLUTTER_TEST')) {
+      try {
+        PlatformInAppWebViewController.debugLoggingSettings.enabled = false;
+        PlatformWebViewEnvironment.debugLoggingSettings.enabled = false;
+      } catch (_) {}
+    }
+    if (!kIsWeb &&
+        Platform.isAndroid &&
+        !Platform.environment.containsKey('FLUTTER_TEST') &&
+        !_androidSwInitialized) {
+      _androidSwInitialized = true;
+      unawaited(_initAndroidServiceWorkerGuard());
+    }
     if (!kIsWeb &&
         Platform.isWindows &&
         !Platform.environment.containsKey('FLUTTER_TEST')) {
@@ -332,10 +503,22 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
               _isolatedWebViewEnv = await WebViewEnvironment.create(
                 settings: WebViewEnvironmentSettings(
                   userDataFolder: dir.path,
+                  enableTrackingPrevention: true,
                 ),
               );
             } catch (_) {}
           }
+          if (mounted) setState(() => _webViewEnvReady = true);
+        });
+      } else if (_isolatedWebViewEnv == null) {
+        _webViewEnvReady = false;
+        WebViewEnvironment.create(
+          settings: WebViewEnvironmentSettings(
+            enableTrackingPrevention: true,
+          ),
+        ).then((env) {
+          _isolatedWebViewEnv ??= env;
+        }).catchError((_) {}).whenComplete(() {
           if (mounted) setState(() => _webViewEnvReady = true);
         });
       }
@@ -344,6 +527,53 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
           setState(() => _webView2Missing = true);
         }
       }).catchError((_) {});
+    }
+  }
+
+  static Future<void> _initAndroidServiceWorkerGuard() async {
+    try {
+      final basic = await WebViewFeature.isFeatureSupported(
+        WebViewFeature.SERVICE_WORKER_BASIC_USAGE,
+      );
+      final intercept = await WebViewFeature.isFeatureSupported(
+        WebViewFeature.SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST,
+      );
+      if (!basic || !intercept) {
+        _androidSwStatus = 'unavailable';
+        return;
+      }
+      await ServiceWorkerController.instance().setServiceWorkerClient(
+        ServiceWorkerClient(
+          shouldInterceptRequest: (req) async {
+            if (ElementRulesService.shared.globalMode == BrowserShieldMode.off) {
+              return null;
+            }
+            final u = req.url.toString();
+            final reqType = BrowserSnifferService.classifyRequestType(
+              u,
+              headers: req.headers,
+            );
+            final src =
+                req.headers?['Referer'] ?? req.headers?['referer'] ?? '';
+            if (src.isEmpty && ElementRulesService.shared.disabledHosts.isNotEmpty) {
+              // An unassigned worker may belong to a site with Shield disabled.
+              return null;
+            }
+            final kind = BrowserSnifferService.classifyBlockKind(
+              u,
+              sourceUrl: src,
+              requestType: reqType,
+            );
+            if (kind != 0) {
+              return _blockedResponseFor(reqType);
+            }
+            return null;
+          },
+        ),
+      );
+      _androidSwStatus = 'active (shared)';
+    } catch (_) {
+      _androidSwStatus = 'error';
     }
   }
 
@@ -398,12 +628,14 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     victim.webCtrl?.stopLoading().catchError((_) {});
     victim.webCtrl = null;
     victim.detected.clear();
+    victim.diagnostics.dispose();
     if (_tabs.length <= 1) {
       setState(() {
         _tabs[0].url = '';
         _tabs[0].title = 'PakDM Browser';
         _tabs[0].isOfflineBundle = false;
         _tabs[0].detected.clear();
+        _tabs[0].diagnostics.resetForNavigation();
         _urlCtrl.text = '';
       });
       return;
@@ -454,18 +686,74 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     );
   }
 
-  String _guessRequestType(String url) {
-    final lower = url.toLowerCase();
-    if (lower.endsWith('.js') || lower.contains('.js?')) return 'script';
-    if (lower.endsWith('.css') || lower.contains('.css?')) return 'stylesheet';
-    if (lower.endsWith('.png') ||
-        lower.endsWith('.jpg') ||
-        lower.endsWith('.jpeg') ||
-        lower.endsWith('.webp') ||
-        lower.endsWith('.gif')) {
-      return 'image';
-    }
-    return 'other';
+  Future<void> _showAdblockDiagnosticsDialog(_BrowserTabState tab) async {
+    final d = tab.diagnostics;
+    final health = AdblockTabDiagnostics.currentHealth(
+      serviceWorkerStatus: _androidSwStatus,
+    );
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Adblock Diagnostics (Per-Tab)'),
+        content: SizedBox(
+          width: 460,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Network: ${health.network}  •  Cache: ${health.cache}\n'
+                  'Cosmetic: ${health.cosmetic}  •  Scriptlets: ${health.scriptlets}\n'
+                  'Generic CSS: ${health.genericCss}  •  SW: ${health.serviceWorkerStatus}',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                const Divider(),
+                Text(
+                  'Observed: ${d.observed}  •  Unknown: ${d.unknownType}\n'
+                  'Blocked Network: ${d.blockedNetwork}  •  Allowed Media: ${d.allowedMedia}\n'
+                  'Hidden DOM: ${d.hiddenDom}  •  Removed Script/Iframe: ${d.removedIframeScript}\n'
+                  'Prevented insertions: ${d.prevented}  •  CSS batches applied: ${d.genericApplied}\n'
+                  'Popups/Redirects Blocked: ${d.popupRedirectBlocked}',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                const Divider(),
+                const Text(
+                  'Last 20 Hosts (privacy-safe: host + type + action)',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
+                ),
+                const SizedBox(height: 6),
+                if (d.lastHosts.isEmpty)
+                  const Text('No network requests recorded on this tab yet.',
+                      style: TextStyle(fontSize: 12))
+                else
+                  ...d.lastHosts.reversed.map(
+                    (h) => Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Text(
+                        '${h.action.toUpperCase()}  [${h.requestType}]  ${h.hostname}',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontFamily: 'monospace',
+                          color: h.action == 'blocked'
+                              ? Colors.redAccent
+                              : null,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _navigateActive(String raw) {
@@ -680,7 +968,9 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
         expectedSha256: info?.sha256,
         mirror: useFastMirror,
       );
-      if (mounted && uiId > 0) {
+      if (DownloadLaunchPolicy.shouldShowProgressDialogAfterStart &&
+          mounted &&
+          uiId > 0) {
         await DownloadProgressDialog.show(
           context,
           controller: widget.controller,
@@ -941,11 +1231,13 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
           duration: Duration(seconds: 3),
         ),
       );
-      DownloadProgressDialog.show(
-        context,
-        controller: widget.controller,
-        uiId: uiId,
-      );
+      if (DownloadLaunchPolicy.shouldShowProgressDialogAfterStart) {
+        DownloadProgressDialog.show(
+          context,
+          controller: widget.controller,
+          uiId: uiId,
+        );
+      }
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Could not start Offline Study Bundle.')),
@@ -1307,6 +1599,12 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                               await _applyShieldChange(host: host);
                             },
                           );
+                        } else if (choice == 'update_filters') {
+                          if (!mounted) return;
+                          await _showFilterUpdaterDialog();
+                        } else if (choice == 'adblock_diagnostics') {
+                          if (!mounted) return;
+                          await _showAdblockDiagnosticsDialog(tab);
                         }
                       },
                       itemBuilder: (_) => [
@@ -1349,6 +1647,30 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                               Text(
                                 'Manage Rules${siteRulesCount > 0 ? ' ($siteRulesCount)' : ''}',
                               ),
+                            ],
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'update_filters',
+                          child: Row(
+                            children: [
+                              const Icon(Icons.cloud_download_outlined, size: 18),
+                              const SizedBox(width: 8),
+                              Text(
+                                AdblockFilterUpdater.shared.hasActivatedOnce
+                                    ? 'Update Adblock Filters...'
+                                    : 'Enable Updated Filters...',
+                              ),
+                            ],
+                          ),
+                        ),
+                        const PopupMenuItem(
+                          value: 'adblock_diagnostics',
+                          child: Row(
+                            children: [
+                              Icon(Icons.analytics_outlined, size: 18),
+                              SizedBox(width: 8),
+                              Text('Adblock Diagnostics...'),
                             ],
                           ),
                         ),
@@ -1738,6 +2060,52 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
             );
           },
         ),
+        ListenableBuilder(
+          listenable: AdblockFilterUpdater.shared,
+          builder: (context, _) {
+            if (!AdblockFilterUpdater.shared.pendingReloadPrompt ||
+                !_mayReload(_activeTab) ||
+                _activeTab.url.isEmpty ||
+                _activeTab.isOfflineBundle) {
+              return const SizedBox.shrink();
+            }
+            final colorScheme = Theme.of(context).colorScheme;
+            return Material(
+              color: colorScheme.secondaryContainer,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                child: Row(
+                  children: [
+                    Icon(Icons.shield_rounded,
+                        size: 18, color: colorScheme.onSecondaryContainer),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Filters updated — Reload this page to apply.',
+                        style: TextStyle(
+                            fontSize: 12.5,
+                            color: colorScheme.onSecondaryContainer),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        final tab = _activeTab;
+                        if (!_mayReload(tab)) return;
+                        AdblockFilterUpdater.shared.dismissReloadPrompt();
+                        tab.webCtrl?.reload();
+                      },
+                      child: const Text('Reload'),
+                    ),
+                    TextButton(
+                      onPressed: AdblockFilterUpdater.shared.dismissReloadPrompt,
+                      child: const Text('Later'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
         Expanded(
           child: IndexedStack(
             index: _activeIndex,
@@ -1754,15 +2122,31 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                   InAppWebView(
                     webViewEnvironment: _isolatedWebViewEnv,
                     initialUrlRequest: URLRequest(url: WebUri(t.url)),
-                    initialUserScripts: (!t.isOfflineBundle && _isShieldActiveFor(t.url))
+                    initialUserScripts: !t.isOfflineBundle
                         ? UnmodifiableListView<UserScript>([
                             UserScript(
-                              groupName: 'pakdm-shield',
-                              source: BrowserSnifferService.buildDocumentStartShieldJs(
-                                earlyCss: BrowserSnifferService.cosmeticCss(t.url),
-                              ),
-                              injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                              groupName: 'pakdm-media-sniffer',
+                              source: BrowserSnifferService
+                                  .documentStartMediaSnifferJs,
+                              injectionTime:
+                                  UserScriptInjectionTime.AT_DOCUMENT_START,
+                              forMainFrameOnly: false,
                             ),
+                            if (_isShieldActiveFor(t.url))
+                              UserScript(
+                                groupName: 'pakdm-shield',
+                                source: BrowserSnifferService
+                                    .buildDocumentStartShieldJs(
+                                  pageUrl: t.url,
+                                  earlyCss:
+                                      BrowserSnifferService.cosmeticCss(t.url),
+                                  scriptlets:
+                                      BrowserSnifferService.scriptletJs(t.url),
+                                ),
+                                injectionTime:
+                                    UserScriptInjectionTime.AT_DOCUMENT_START,
+                                forMainFrameOnly: false,
+                              ),
                           ])
                         : UnmodifiableListView<UserScript>(const []),
                     initialSettings: InAppWebViewSettings(
@@ -1788,23 +2172,71 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                         },
                       );
                       ctrl.addJavaScriptHandler(
+                        handlerName: 'pakdmMediaSniff',
+                        callback: (args) {
+                          if (!mounted || args.isEmpty || args.first is! Map) {
+                            return;
+                          }
+                          final m = Map<String, dynamic>.from(args.first as Map);
+                          final u = (m['url'] ?? '').toString().trim();
+                          if (u.isEmpty) return;
+                          final ref = (m['referer'] ?? t.url).toString();
+                          final title = (m['title'] ?? t.title).toString();
+                          final mimeType = (m['mimeType'] ?? '').toString();
+                          final classified = BrowserSnifferService.classifyUrl(
+                            u,
+                            mimeType: mimeType.isNotEmpty ? mimeType : null,
+                            pageTitle: title.isNotEmpty ? title : t.title,
+                            referer: ref.isNotEmpty ? ref : t.url,
+                          );
+                          if (classified != null) _addDetected(t, classified);
+                        },
+                      );
+                      ctrl.addJavaScriptHandler(
                         handlerName: 'pakdmShieldEvent',
                         callback: (args) {
-                          if (!mounted) return;
-                          if (args.isNotEmpty && args.first is Map) {
-                            final kind = (args.first as Map)['kind']?.toString();
-                            if (kind == 'popup') {
-                              _recordBlockedHit(popups: 1);
-                            }
+                          if (!mounted || !_tabs.contains(t) || !_isShieldActiveFor(t.url) ||
+                              args.isEmpty || args.first is! Map) { return; }
+                          final event = args.first as Map;
+                          if (t.diagnostics.acceptEvent(event) && event['kind'] == 'popup') {
+                            _recordBlockedHit(popups: event['delta'] as int);
                           }
+                        },
+                      );
+                      ctrl.addJavaScriptHandler(
+                        handlerName: 'pakdmCosmeticProbe',
+                        callback: (args) {
+                          if (!mounted || !_tabs.contains(t) || !_isShieldActiveFor(t.url) ||
+                              args.isEmpty || args.first is! Map || t.diagnostics.probeCount >= 48) { return ''; }
+                          final data = args.first as Map;
+                          if (data['generation'] != t.diagnostics.navGeneration) return '';
+                          final host = data['host'];
+                          if (host is! String || host.length > 253 ||
+                              !RegExp(r'^[a-zA-Z0-9.-]+$') .hasMatch(host)) { return ''; }
+                          final url = host == Uri.tryParse(t.url)?.host ? t.url : 'https://$host/';
+                          if (!_isShieldActiveFor(url)) return '';
+                          List<String> safeNames(dynamic values, int max) {
+                            if (values is! List || values.length > max) return [];
+                            final safe = RegExp(r'^[a-zA-Z_-][a-zA-Z0-9_-]{0,39}$');
+                            return values.whereType<String>().where(safe.hasMatch).toSet().toList();
+                          }
+                          final classes = safeNames(data['classes'],120);
+                          final ids = safeNames(data['ids'],80);
+                          if (classes.isEmpty && ids.isEmpty) return '';
+                          t.diagnostics.probeCount++;
+                          return BrowserSnifferService.hiddenClassIdCss(url, classes:classes, ids:ids);
                         },
                       );
                       ctrl.addJavaScriptHandler(
                         handlerName: 'pakdmElementPicked',
                         callback: (args) async {
-                          if (args.isEmpty || args.first is! Map) return;
+                          if (args.isEmpty || args.first is! Map) return false;
                           final m = Map<String, dynamic>.from(args.first as Map);
-                          final host = (m['host'] ?? '').toString();
+                          final host = (m['host'] ?? '').toString().toLowerCase();
+                          final tabHost = Uri.tryParse(t.url)?.host.toLowerCase() ?? '';
+                          if (host.isEmpty || (tabHost.isNotEmpty && host != tabHost)) {
+                            return false;
+                          }
                           final selector = (m['selector'] ?? '').toString();
                           final netUrl = (m['networkSourceUrl'] ?? '').toString();
                           final temporary = m['temporary'] == true;
@@ -1814,7 +2246,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                             networkSourceUrl: netUrl.isNotEmpty ? netUrl : null,
                             temporary: temporary,
                           );
-                          if (!mounted || rule == null) return;
+                          if (!mounted || rule == null) return false;
                           ScaffoldMessenger.of(this.context).showSnackBar(
                             SnackBar(
                               content: Text(
@@ -1831,6 +2263,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                               ),
                             ),
                           );
+                          return true;
                         },
                       );
                       ctrl.addJavaScriptHandler(
@@ -1865,6 +2298,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                       setState(() {
                         t.loading = true;
                         t.detected.clear();
+                        t.diagnostics.resetForNavigation();
                         if (url != null) {
                           t.url = url.toString();
                           if (!t.isOfflineBundle) {
@@ -1876,11 +2310,14 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                       if (url != null && !t.isOfflineBundle) {
                         final pageUrl = url.toString();
                         await _syncTabShieldScripts(t, pageUrl);
+                        if (!mounted || !_tabs.contains(t) || t.url != pageUrl) return;
                         if (_isShieldActiveFor(pageUrl)) {
                           await ctrl
                               .evaluateJavascript(
                                 source: BrowserSnifferService.buildDocumentStartShieldJs(
+                                  pageUrl: pageUrl,
                                   earlyCss: BrowserSnifferService.cosmeticCss(pageUrl),
+                                  scriptlets: BrowserSnifferService.scriptletJs(pageUrl),
                                 ),
                               )
                               .catchError((_) => null);
@@ -1921,6 +2358,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                       }
                     },
                     onLoadStop: (ctrl, url) async {
+                      if (!mounted || !_tabs.contains(t)) return;
                       setState(() => t.loading = false);
                       if (url != null && !t.isOfflineBundle) {
                         final pageUrl = url.toString();
@@ -1929,9 +2367,14 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
 
                           await ctrl.evaluateJavascript(
                             source: BrowserSnifferService.buildDocumentStartShieldJs(
+                              pageUrl: pageUrl,
                               earlyCss: css,
+                              scriptlets: BrowserSnifferService.scriptletJs(pageUrl),
                             ),
                           );
+                          await _bindDocument(t);
+                        } else {
+                          await ctrl.evaluateJavascript(source: 'window.__pakdmShieldCleanup?.();');
                         }
                       }
                       if (t.isOfflineBundle) return;
@@ -1947,12 +2390,8 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                       }
                       final pageHost = Uri.tryParse(t.url)?.host.toLowerCase() ?? '';
                       final targetHost = Uri.tryParse(u)?.host.toLowerCase() ?? '';
-                      final isOAuthPopup = targetHost.contains('accounts.google.') ||
-                          targetHost.contains('login.microsoftonline.') ||
-                          targetHost.contains('appleid.apple.') ||
-                          u.contains('/oauth') ||
-                          u.contains('dialog/oauth') ||
-                          targetHost == 'github.com' && u.contains('/login');
+                      final isOAuthPopup =
+                          BrowserSnifferService.isApprovedOAuthOrAuthUrl(u);
                       if (_isShieldActiveFor(t.url) && !isOAuthPopup) {
                         final isThirdParty = targetHost.isNotEmpty &&
                             pageHost.isNotEmpty &&
@@ -1965,6 +2404,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                               sourceUrl: t.url,
                               requestType: 'popup',
                             )) {
+                          t.diagnostics.recordPopupRedirectBlocked();
                           _recordBlockedHit(popups: 1);
                           return false;
                         }
@@ -1990,13 +2430,18 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                         return NavigationActionPolicy.CANCEL;
                       }
                       if (_isShieldActiveFor(t.url) &&
-                          BrowserSnifferService.shouldBlockUrl(
-                            u,
-                            sourceUrl: t.url,
-                            requestType: 'document',
-                          )) {
-                        _recordBlockedHit(ads: 1);
-                        return NavigationActionPolicy.CANCEL;
+                          !BrowserSnifferService.isApprovedOAuthOrAuthUrl(u)) {
+                        // Ordinary redirects and embedded players often have no user gesture.
+                        // Only an actual rule match can cancel an in-tab navigation.
+                        if (BrowserSnifferService.shouldBlockUrl(
+                              u,
+                              sourceUrl: t.url,
+                              requestType: navAction.isForMainFrame ? 'document' : 'subdocument',
+                            )) {
+                          t.diagnostics.recordPopupRedirectBlocked();
+                          _recordBlockedHit(ads: 1);
+                          return NavigationActionPolicy.CANCEL;
+                        }
                       }
                       return NavigationActionPolicy.ALLOW;
                     },
@@ -2014,14 +2459,25 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                         }
                         return null;
                       }
+                      final reqType = BrowserSnifferService.classifyRequestType(
+                        u,
+                        headers: req.headers,
+                      );
+                      final reqSource = req.headers?['Referer'] ??
+                          req.headers?['referer'] ??
+                          t.url;
                       if (_isShieldActiveFor(t.url)) {
-                        final reqType = _guessRequestType(u);
                         final kind = BrowserSnifferService.classifyBlockKind(
                           u,
-                          sourceUrl: t.url,
+                          sourceUrl: reqSource,
                           requestType: reqType,
                         );
                         if (kind != 0) {
+                          t.diagnostics.recordRequest(
+                            rawUrl: u,
+                            requestType: reqType,
+                            blocked: true,
+                          );
                           if (kind == 2) {
                             _recordBlockedHit(trackers: 1);
                           } else {
@@ -2030,6 +2486,12 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                           return _blockedResponseFor(reqType);
                         }
                       }
+                      t.diagnostics.recordRequest(
+                        rawUrl: u,
+                        requestType: reqType,
+                        blocked: false,
+                        isMediaAllowed: reqType == 'media',
+                      );
                       final classified = BrowserSnifferService.classifyUrl(
                         u,
                         pageTitle: t.title,

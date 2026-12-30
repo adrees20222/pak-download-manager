@@ -31,8 +31,10 @@ import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : FlutterActivity() {
     private val channelName = "com.pakdm/share"
+    private val pickTorrentRequestCode = 1002
     private var sharedText: String? = null
     private var methodChannel: MethodChannel? = null
+    private var pendingTorrentPickResult: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,7 +58,36 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         DownloadKeepAliveService.onPauseAllRequested = null
+        pendingTorrentPickResult?.success(null)
+        pendingTorrentPickResult = null
         super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == pickTorrentRequestCode) {
+            val cb = pendingTorrentPickResult
+            pendingTorrentPickResult = null
+            if (cb == null) return
+            val uri = if (resultCode == RESULT_OK) data?.data else null
+            if (uri == null) {
+                cb.success(null)
+                return
+            }
+            Thread {
+                val outPath = runCatching {
+                    val outFile = java.io.File(cacheDir, "picked_${System.currentTimeMillis()}.torrent")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        outFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    outFile.absolutePath
+                }.getOrNull()
+                runOnUiThread { cb.success(outPath) }
+            }.start()
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -182,6 +213,27 @@ class MainActivity : FlutterActivity() {
                             "isCharging" to isCharging
                         )
                     )
+                }
+                "moveToBack", "moveTaskToBack" -> {
+                    moveTaskToBack(true)
+                    result.success(true)
+                }
+                "pickTorrentFile" -> {
+                    if (pendingTorrentPickResult != null) {
+                        result.error("BUSY", "File picker already open", null)
+                    } else {
+                        pendingTorrentPickResult = result
+                        val pickIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(
+                                Intent.EXTRA_MIME_TYPES,
+                                arrayOf("application/x-bittorrent", "application/octet-stream"),
+                            )
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(pickIntent, pickTorrentRequestCode)
+                    }
                 }
                 "muxAudioVideo" -> {
                     val args = call.arguments as? Map<*, *>

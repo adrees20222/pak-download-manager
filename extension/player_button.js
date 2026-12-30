@@ -31,6 +31,33 @@
     } catch (_) {}
   }
 
+  // Firefox MV2 fallback: inject page_hook.js into main world when manifest
+  // content_scripts does not support `world: "MAIN"`.
+  if (hasRuntime()) {
+    try {
+      const mf = chrome.runtime.getManifest?.();
+      if (mf && mf.manifest_version === 2) {
+        const s = document.createElement("script");
+        s.src = chrome.runtime.getURL("page_hook.js");
+        s.onload = () => s.remove();
+        (document.head || document.documentElement)?.appendChild(s);
+      }
+    } catch (_) {}
+  }
+
+  // Forward MAIN-world detected media URLs to background.js
+  window.addEventListener("message", (e) => {
+    if (e.source !== window || !e.data || !e.data.__pakdmMainHook) return;
+    const u = String(e.data.url || "").trim();
+    if (!u) return;
+    safeSend({
+      action: "reportSniffedMedia",
+      url: u,
+      referer: String(e.data.referer || location.href),
+      title: String(e.data.title || document.title || "")
+    });
+  });
+
   function isHandledBySiteAdapter() {
     return Boolean(window.__pakdmSiteAdapterOwnsPage?.());
   }

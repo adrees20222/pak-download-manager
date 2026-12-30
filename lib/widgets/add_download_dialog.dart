@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/download_launch_policy.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/services/pixeldrain_service.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
@@ -11,6 +12,7 @@ import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 class AddDownloadDialog extends StatefulWidget {
   final DownloadController controller;
   final ValueChanged<int>? onOpenMainWindow;
+  final void Function(String url)? onOpenPlaylistDownloader;
   final String? initialUrl;
   final String? initialFilename;
 
@@ -18,6 +20,7 @@ class AddDownloadDialog extends StatefulWidget {
     super.key,
     required this.controller,
     this.onOpenMainWindow,
+    this.onOpenPlaylistDownloader,
     this.initialUrl,
     this.initialFilename,
   });
@@ -26,6 +29,7 @@ class AddDownloadDialog extends StatefulWidget {
     BuildContext context,
     DownloadController controller, {
     ValueChanged<int>? onOpenMainWindow,
+    void Function(String url)? onOpenPlaylistDownloader,
     String? initialUrl,
     String? initialFilename,
   }) {
@@ -34,6 +38,7 @@ class AddDownloadDialog extends StatefulWidget {
       builder: (_) => AddDownloadDialog(
         controller: controller,
         onOpenMainWindow: onOpenMainWindow,
+        onOpenPlaylistDownloader: onOpenPlaylistDownloader,
         initialUrl: initialUrl,
         initialFilename: initialFilename,
       ),
@@ -199,6 +204,8 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
         context,
         controller: widget.controller,
         initialUrl: url,
+        onOpenMainWindow: widget.onOpenMainWindow,
+        onOpenPlaylistDownloader: widget.onOpenPlaylistDownloader,
       );
       return;
     }
@@ -223,7 +230,8 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
           duration: Duration(seconds: 3),
         ),
       );
-      if (rootCtx.mounted) {
+      if (DownloadLaunchPolicy.shouldShowProgressDialogAfterStart &&
+          rootCtx.mounted) {
         DownloadProgressDialog.show(
           rootCtx,
           controller: widget.controller,

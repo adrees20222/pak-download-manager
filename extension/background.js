@@ -34,6 +34,7 @@ let autoCaptureEnabled = true;
 // Per-tab detected media streams: tabId -> Map<url, StreamItem>
 const tabMedia = new Map();
 const reqHeadersByReqId = new Map();
+const frameUrlsByKey = new Map();
 
 function generateRequestId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -211,12 +212,13 @@ async function syncDesktopConfig() {
 }
 
 function updateTabBadge(tabId) {
-  if (!chrome.action || tabId < 0) return;
+  const actionApi = chrome.action || chrome.browserAction;
+  if (!actionApi || tabId < 0) return;
   const count = tabMedia.get(tabId)?.size || 0;
   try {
-    chrome.action.setBadgeText({ tabId, text: count > 0 ? String(count) : "" });
+    actionApi.setBadgeText({ tabId, text: count > 0 ? String(count) : "" });
     if (count > 0) {
-      chrome.action.setBadgeBackgroundColor({ tabId, color: "#0e7c5b" });
+      actionApi.setBadgeBackgroundColor({ tabId, color: "#0e7c5b" });
     }
   } catch (_) {}
 }
@@ -289,13 +291,28 @@ if (chrome.webRequest) {
     (details) => {
       if (details.tabId < 0) return;
       let referer = "";
+      let origin = "";
       let ua = navigator.userAgent;
       for (const h of details.requestHeaders || []) {
         const n = (h.name || "").toLowerCase();
         if (n === "referer") referer = h.value || "";
+        if (n === "origin") origin = h.value || "";
         if (n === "user-agent") ua = h.value || ua;
       }
-      reqHeadersByReqId.set(details.requestId, { referer, ua });
+      const frameUrl = details.documentUrl || details.initiator || "";
+      if (frameUrl) {
+        frameUrlsByKey.set(`${details.tabId}:${details.frameId || 0}`, frameUrl);
+        if (frameUrlsByKey.size > 400) {
+          frameUrlsByKey.delete(frameUrlsByKey.keys().next().value);
+        }
+      }
+      reqHeadersByReqId.set(details.requestId, {
+        referer: referer || frameUrl,
+        origin,
+        frameId: details.frameId || 0,
+        frameUrl,
+        ua,
+      });
       if (reqHeadersByReqId.size > 400) {
         const oldest = reqHeadersByReqId.keys().next().value;
         reqHeadersByReqId.delete(oldest);
@@ -822,6 +839,42 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const map = typeof tid === "number" ? tabMedia.get(tid) : null;
     const items = map ? Array.from(map.values()).reverse() : [];
     sendResponse({ ok: true, items });
+    return false;
+  }
+
+  if (msg.action === "reportSniffedMedia") {
+    const tid = sender.tab?.id;
+    const u = String(msg.url || "").trim();
+    if (typeof tid === "number" && tid >= 0 && u && !isStoreRestrictedUrl(u)) {
+      const info = classifyMediaResponse(u, []);
+      if (info) {
+        const fKey = `${tid}:${sender.frameId || 0}`;
+        const referer =
+          String(msg.referer || frameUrlsByKey.get(fKey) || sender.tab?.url || "");
+        let map = tabMedia.get(tid);
+        if (!map) {
+          map = new Map();
+          tabMedia.set(tid, map);
+        }
+        if (!map.has(u)) {
+          map.set(u, {
+            url: u,
+            ext: info.ext,
+            kind: info.kind,
+            sizeBytes: null,
+            filename: info.filename,
+            referer,
+            ua: navigator.userAgent || "",
+            ts: Date.now()
+          });
+          if (map.size > 30) {
+            map.delete(map.keys().next().value);
+          }
+          updateTabBadge(tid);
+        }
+      }
+    }
+    sendResponse({ ok: true });
     return false;
   }
 

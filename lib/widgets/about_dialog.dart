@@ -42,6 +42,12 @@ class DeveloperAboutDialog extends StatefulWidget {
       url: 'https://madreesdigipro.blogspot.com/p/donate.html',
     ),
     (
+      icon: Icons.code_rounded,
+      emoji: '💻',
+      label: 'GitHub',
+      url: 'https://github.com/adrees20222/pak-download-manager',
+    ),
+    (
       icon: Icons.description_outlined,
       emoji: '📜',
       label: 'Terms of Services',

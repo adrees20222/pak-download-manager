@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:pak_download_manager/models/download_item.dart';
 import 'package:pak_download_manager/services/download_controller.dart';
+import 'package:pak_download_manager/services/download_launch_policy.dart';
 import 'package:pak_download_manager/services/media_service.dart';
 import 'package:pak_download_manager/widgets/download_progress_dialog.dart';
 import 'package:pak_download_manager/widgets/mini_browser_dialog.dart';
@@ -15,6 +16,7 @@ class MediaDownloadDialog extends StatefulWidget {
   final bool fromShare;
   final VoidCallback? onFlowFinished;
   final ValueChanged<int>? onOpenMainWindow;
+  final ValueChanged<String>? onOpenPlaylistDownloader;
 
   const MediaDownloadDialog({
     super.key,
@@ -24,6 +26,7 @@ class MediaDownloadDialog extends StatefulWidget {
     this.fromShare = false,
     this.onFlowFinished,
     this.onOpenMainWindow,
+    this.onOpenPlaylistDownloader,
   });
 
   static Future<void> show(
@@ -34,6 +37,7 @@ class MediaDownloadDialog extends StatefulWidget {
     bool fromShare = false,
     VoidCallback? onFlowFinished,
     ValueChanged<int>? onOpenMainWindow,
+    ValueChanged<String>? onOpenPlaylistDownloader,
   }) {
     return showDialog<void>(
       context: context,
@@ -44,6 +48,7 @@ class MediaDownloadDialog extends StatefulWidget {
         fromShare: fromShare,
         onFlowFinished: onFlowFinished,
         onOpenMainWindow: onOpenMainWindow,
+        onOpenPlaylistDownloader: onOpenPlaylistDownloader,
       ),
     );
   }
@@ -57,6 +62,7 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
   bool _loading = false;
   String? _error;
   MediaInspectionResult? _result;
+  String? _playlistRedirectUrl;
   int _selectedFormatIdx = 0;
   MediaQuality _playlistQuality = MediaQuality.p720;
   final Set<int> _selectedIndices = <int>{};
@@ -127,22 +133,39 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
     final url = _urlCtrl.text.trim();
     if (url.isEmpty) return;
 
+    final ytClass = MediaService.classifyYouTubeUrl(url);
+    if (ytClass.kind == YouTubeUrlKind.fullPlaylist) {
+      setState(() {
+        _loading = false;
+        _error = null;
+        _result = null;
+        _playlistRedirectUrl = ytClass.canonicalPlaylistUrl ?? url;
+      });
+      return;
+    }
+
     setState(() {
       _loading = true;
       _error = null;
       _result = null;
+      _playlistRedirectUrl = null;
       _selectedFormatIdx = 0;
     });
 
     try {
       final res = await MediaService.inspectUrl(url);
       if (!mounted) return;
+      if (res.isPlaylist) {
+        setState(() {
+          _loading = false;
+          _result = null;
+          _playlistRedirectUrl = ytClass.canonicalPlaylistUrl ?? url;
+        });
+        return;
+      }
       setState(() {
         _loading = false;
         _result = res;
-        if (res.isPlaylist) {
-          _initPlaylistSelection(res);
-        }
       });
     } catch (e) {
       if (!mounted) return;
@@ -263,7 +286,8 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
           duration: Duration(seconds: 3),
         ),
       );
-      if (rootCtx.mounted) {
+      if (DownloadLaunchPolicy.shouldShowProgressDialogAfterStart &&
+          rootCtx.mounted) {
         await DownloadProgressDialog.show(
           rootCtx,
           controller: widget.controller,
@@ -325,6 +349,33 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
                 const LinearProgressIndicator(),
                 const SizedBox(height: 8),
                 const Text('Fetching available resolutions & file sizes...'),
+              ],
+              if (_playlistRedirectUrl != null) ...[
+                const SizedBox(height: 12),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Playlist link detected — playlists are fetched only in the dedicated Playlist Downloader.',
+                          style: TextStyle(fontWeight: FontWeight.w500),
+                        ),
+                        const SizedBox(height: 10),
+                        FilledButton.icon(
+                          onPressed: () {
+                            final target = _playlistRedirectUrl!;
+                            Navigator.of(context).pop();
+                            widget.onOpenPlaylistDownloader?.call(target);
+                          },
+                          icon: const Icon(Icons.playlist_play_rounded),
+                          label: const Text('Fetch in Playlist Downloader'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ],
               if (_error != null) ...[
                 const SizedBox(height: 12),
@@ -556,14 +607,14 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
                     const SizedBox(height: 6),
                     ActionChip(
                       avatar: const Icon(Icons.playlist_play_rounded, size: 18),
-                      label: const Text('Open full playlist instead?'),
+                      label: const Text('Fetch in Playlist Downloader'),
                       onPressed: () {
                         final pl = MediaService.classifyYouTubeUrl(
                           _urlCtrl.text.trim(),
                         ).canonicalPlaylistUrl;
                         if (pl != null) {
-                          _urlCtrl.text = pl;
-                          _inspect();
+                          Navigator.of(context).pop();
+                          widget.onOpenPlaylistDownloader?.call(pl);
                         }
                       },
                     ),

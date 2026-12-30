@@ -21,7 +21,7 @@ import zipfile
 from pathlib import Path
 
 SKIP_ALWAYS = {"build_firefox.py", "build_packages.py"}
-STORE_EXCLUDED_FILES = SKIP_ALWAYS | {"site_adapters.js", "guide.html"}
+STORE_EXCLUDED_FILES = SKIP_ALWAYS | {"guide.html"}
 FIREFOX_EXCLUDED_FILES = SKIP_ALWAYS | {"guide.html"}
 
 
@@ -50,10 +50,20 @@ def build_store_manifest(base_manifest: dict, *, debug_variant: bool = False) ->
     cws_manifest["content_scripts"] = [
         {
             "matches": ["http://*/*", "https://*/*"],
-            "js": ["active_media_detector.js", "player_button.js"],
+            "js": ["page_hook.js"],
+            "world": "MAIN",
+            "all_frames": True,
+            "match_about_blank": True,
+            "run_at": "document_start",
+        },
+        {
+            "matches": ["http://*/*", "https://*/*"],
+            "js": ["active_media_detector.js", "player_button.js", "site_adapters.js"],
             "css": ["styles.css"],
-            "run_at": "document_idle",
-        }
+            "all_frames": True,
+            "match_about_blank": True,
+            "run_at": "document_start",
+        },
     ]
     return cws_manifest
 
@@ -80,22 +90,23 @@ def validate_store_dir(store_dir: Path, expected_host: str) -> None:
     assert "declarativeNetRequestWithHostAccess" not in perms, "Store build must have ZERO ad-blocking"
     undocumented = perms - ALLOWED_STORE_PERMISSIONS
     assert not undocumented, f"Undocumented Store permissions: {sorted(undocumented)}"
-    assert not (store_dir / "site_adapters.js").exists(), "Store build must NOT contain site_adapters.js"
+    assert (store_dir / "site_adapters.js").exists(), "Store build must include site_adapters.js"
     assert not (store_dir / "guide.html").exists(), "Store build must NOT contain sideload guide.html"
     bg_src = (store_dir / "background.js").read_text(encoding="utf-8")
     assert f'const HOST_NAME = "{expected_host}";' in bg_src, f"Expected HOST_NAME={expected_host}"
-    assert "const STORE_COMPLIANCE_MODE = true;" in bg_src, "Store build MUST enforce STORE_COMPLIANCE_MODE = true"
+    assert "const STORE_COMPLIANCE_MODE = false;" in bg_src, "Store build MUST keep STORE_COMPLIANCE_MODE = false"
     popup_js = (store_dir / "popup.js").read_text(encoding="utf-8")
     assert "innerHTML" not in popup_js, "Store popup.js must avoid innerHTML"
 
 
 def validate_firefox_dir(ff_dir: Path) -> None:
     manifest = json.loads((ff_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest.get("manifest_version") == 3, "Firefox AMO must be MV3"
+    assert manifest.get("manifest_version") == 2, "Firefox AMO must be MV2 for <all_urls> auto-permission"
     assert "key" not in manifest, "Firefox manifest must NOT include Chromium key"
+    assert "host_permissions" not in manifest, "MV2 must put <all_urls> in permissions"
     bg = manifest.get("background", {})
     assert bg.get("scripts") == ["background.js"] and "service_worker" not in bg, (
-        "Firefox MV3 must use background.scripts"
+        "Firefox MV2 must use background.scripts"
     )
     gecko = manifest.get("browser_specific_settings", {}).get("gecko", {})
     assert gecko.get("id") == "pakdm@madreesdigipro.com", "Missing Firefox gecko ID"
@@ -103,9 +114,11 @@ def validate_firefox_dir(ff_dir: Path) -> None:
         "Firefox AMO requires data_collection_permissions"
     )
     perms = set(manifest.get("permissions", []))
+    assert "<all_urls>" in perms, "Firefox MV2 must request <all_urls> in permissions"
     assert "declarativeNetRequest" not in perms, "Firefox build must have ZERO ad-blocking"
-    undocumented = perms - ALLOWED_STORE_PERMISSIONS
+    undocumented = perms - (ALLOWED_STORE_PERMISSIONS | {"<all_urls>"})
     assert not undocumented, f"Undocumented Firefox permissions: {sorted(undocumented)}"
+    assert (ff_dir / "page_hook.js").exists(), "Firefox build must include page_hook.js"
     assert not (ff_dir / "guide.html").exists(), "Firefox AMO build must NOT contain sideload guide.html"
     bg_src = (ff_dir / "background.js").read_text(encoding="utf-8")
     assert 'const HOST_NAME = "com.pakdm.host";' in bg_src
@@ -148,25 +161,34 @@ def main():
         (cws_dir / "manifest.json").write_text(
             json.dumps(cws_manifest, indent=2) + "\n", encoding="utf-8"
         )
-        cws_bg = cws_dir / "background.js"
-        cws_bg.write_text(
-            cws_bg.read_text(encoding="utf-8").replace(
-                "const STORE_COMPLIANCE_MODE = false;",
-                "const STORE_COMPLIANCE_MODE = true;",
-            ),
-            encoding="utf-8",
-        )
         validate_store_dir(cws_dir, "com.pakdm.host")
         cws_zip = build_dir / f"pakdm-extension-chrome-store-v{ver}.zip"
         write_zip(cws_dir, cws_zip, set())
         print(f"[2/3] Chrome Store ZIP: {cws_zip} ({cws_zip.stat().st_size} bytes)")
 
-        # 3. Firefox AMO Edition
+        # 3. Firefox AMO Edition (MV2 for <all_urls> auto-permission on install)
         ff_dir = build_dir / "pakdm-extension-firefox"
         copy_tree(ext_dir, ff_dir, FIREFOX_EXCLUDED_FILES)
         ff_manifest = json.loads(json.dumps(base_manifest))
         ff_manifest.pop("key", None)
+        ff_manifest["manifest_version"] = 2
+        ff_manifest["permissions"] = list(base_manifest.get("permissions", [])) + ["<all_urls>"]
+        ff_manifest.pop("host_permissions", None)
+        ff_action = ff_manifest.pop("action", None)
+        if ff_action:
+            ff_manifest["browser_action"] = ff_action
         ff_manifest["background"] = {"scripts": ["background.js"]}
+        ff_manifest["web_accessible_resources"] = ["page_hook.js"]
+        ff_manifest["content_scripts"] = [
+            {
+                "matches": ["http://*/*", "https://*/*"],
+                "js": ["active_media_detector.js", "player_button.js", "site_adapters.js"],
+                "css": ["styles.css"],
+                "all_frames": True,
+                "match_about_blank": True,
+                "run_at": "document_start",
+            }
+        ]
         ff_manifest["browser_specific_settings"] = {
             "gecko": {
                 "id": "pakdm@madreesdigipro.com",
@@ -220,10 +242,6 @@ def main():
         .replace(
             'const HOST_NAME = "com.pakdm.host";',
             'const HOST_NAME = "com.pakdm.host.debug";',
-        )
-        .replace(
-            "const STORE_COMPLIANCE_MODE = false;",
-            "const STORE_COMPLIANCE_MODE = true;",
         ),
         encoding="utf-8",
     )

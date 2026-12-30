@@ -22,6 +22,29 @@ class HlsRemuxResult {
 /// Safe HLS stream-copy remuxing with separate MPEG-TS vs fMP4 (EXT-X-MAP)
 /// strategies, output validation, and `.ts` fallback (never renames raw TS to MP4).
 class HlsRemuxService {
+  /// Name only a confirmed transport stream as .ts. Fragmented MP4 and
+  /// audio-only streams may arrive through the same playlist route.
+  static Future<String> fallbackName(File source, String requested) async {
+    if (requested.toLowerCase().endsWith('.ts')) return requested;
+    final file = await source.open();
+    try {
+      final bytes = await file.read(3 * 188);
+      if (bytes.length < 3 * 188 ||
+          bytes[0] != 0x47 ||
+          bytes[188] != 0x47 ||
+          bytes[376] != 0x47) {
+        return requested;
+      }
+      final stem = requested.replaceFirst(
+        RegExp(r'\.(?:mp4|m3u8|m4v|mpd)$', caseSensitive: false),
+        '',
+      );
+      return '${stem.isEmpty ? "video" : stem}.ts';
+    } finally {
+      await file.close();
+    }
+  }
+
   static List<String> buildMpegTsArgs({
     required String concatListPath,
     required String outputMp4Path,

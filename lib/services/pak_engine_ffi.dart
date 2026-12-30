@@ -69,6 +69,11 @@ typedef _AdblockCacheOpDart = Pointer<Utf8> Function(
 typedef _AdblockCosmeticCssNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _AdblockCosmeticCssDart = Pointer<Utf8> Function(Pointer<Utf8>);
 
+typedef _AdblockHiddenClassIdNative = Pointer<Utf8> Function(
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _AdblockHiddenClassIdDart = Pointer<Utf8> Function(
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+
 typedef _VerifyEd25519Native = Bool Function(
     Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
 typedef _VerifyEd25519Dart = bool Function(
@@ -98,9 +103,12 @@ class PakEngineFfi {
   _SafeExtractZipDart? _safeExtractZip;
   _AdblockShouldBlockDart? _adblockShouldBlock;
   _AdblockCheckKindDart? _adblockCheckKind;
+  _AdblockCheckKindDart? _adblockCheckDetail;
   _AdblockCacheOpDart? _adblockInitCache;
   _AdblockCacheOpDart? _adblockReloadRules;
   _AdblockCosmeticCssDart? _adblockCosmeticCss;
+  _AdblockCosmeticCssDart? _adblockScriptletJs;
+  _AdblockHiddenClassIdDart? _adblockHiddenClassIdCss;
   _VerifyEd25519Dart? _verifyEd25519;
   _ProbeCandidateDart? _probeCandidate;
 
@@ -110,6 +118,13 @@ class PakEngineFfi {
 
   bool get isAvailable => _lib != null;
   bool get hasCandidateProbeSupport => _probeCandidate != null;
+  bool get hasNetworkAdblockSupport =>
+      _adblockCheckDetail != null || _adblockCheckKind != null;
+  bool get hasCacheAdblockSupport =>
+      _adblockInitCache != null && _adblockReloadRules != null;
+  bool get hasCosmeticSupport => _adblockCosmeticCss != null;
+  bool get hasScriptletSupport => _adblockScriptletJs != null;
+  bool get hasHiddenClassIdSupport => _adblockHiddenClassIdCss != null;
   String? get loadedModulePath => _loadedPath;
   List<String> get missingExports => List.unmodifiable(_missingExports);
   bool get hasAllExpectedExports => isAvailable && _missingExports.isEmpty;
@@ -212,10 +227,25 @@ class PakEngineFfi {
           () => lib.lookupFunction<_AdblockCosmeticCssNative,
               _AdblockCosmeticCssDart>('pak_adblock_cosmetic_css'),
         );
+        _adblockScriptletJs = _tryBind(
+          'pak_adblock_scriptlet_js',
+          () => lib.lookupFunction<_AdblockCosmeticCssNative,
+              _AdblockCosmeticCssDart>('pak_adblock_scriptlet_js'),
+        );
         _adblockCheckKind = _tryBind(
           'pak_adblock_check_kind',
           () => lib.lookupFunction<_AdblockCheckKindNative,
               _AdblockCheckKindDart>('pak_adblock_check_kind'),
+        );
+        _adblockCheckDetail = _tryBind(
+          'pak_adblock_check_detail',
+          () => lib.lookupFunction<_AdblockCheckKindNative,
+              _AdblockCheckKindDart>('pak_adblock_check_detail'),
+        );
+        _adblockHiddenClassIdCss = _tryBind(
+          'pak_adblock_hidden_class_id_css',
+          () => lib.lookupFunction<_AdblockHiddenClassIdNative,
+              _AdblockHiddenClassIdDart>('pak_adblock_hidden_class_id_css'),
         );
         _adblockInitCache = _tryBind(
           'pak_adblock_init_cache',
@@ -569,6 +599,28 @@ class PakEngineFfi {
     }
   }
 
+  int adblockCheckDetail(
+    String url, {
+    String sourceUrl = '',
+    String requestType = 'other',
+  }) {
+    if (_adblockCheckDetail != null) {
+      final uPtr = url.toNativeUtf8();
+      final sPtr = sourceUrl.toNativeUtf8();
+      final tPtr = requestType.toNativeUtf8();
+      try {
+        return _adblockCheckDetail!(uPtr, sPtr, tPtr);
+      } catch (_) {
+        return 0;
+      } finally {
+        malloc.free(uPtr);
+        malloc.free(sPtr);
+        malloc.free(tPtr);
+      }
+    }
+    return adblockCheckKind(url, sourceUrl: sourceUrl, requestType: requestType);
+  }
+
   String adblockCosmeticCss(String url) {
     if (_adblockCosmeticCss == null || _free == null) return '';
     final uPtr = url.toNativeUtf8();
@@ -580,6 +632,48 @@ class PakEngineFfi {
       return '';
     } finally {
       malloc.free(uPtr);
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  String adblockScriptletJs(String url) {
+    if (_adblockScriptletJs == null || _free == null) return '';
+    final uPtr = url.toNativeUtf8();
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _adblockScriptletJs!(uPtr);
+      return outPtr.toDartString();
+    } catch (_) {
+      return '';
+    } finally {
+      malloc.free(uPtr);
+      if (outPtr != null && outPtr != nullptr) _free!(outPtr);
+    }
+  }
+
+  String adblockHiddenClassIdCss(
+    String url, {
+    required List<String> classes,
+    required List<String> ids,
+    List<String> exceptions = const [],
+  }) {
+    if (_adblockHiddenClassIdCss == null || _free == null) return '';
+    if (classes.isEmpty && ids.isEmpty) return '';
+    final uPtr = url.toNativeUtf8();
+    final cPtr = jsonEncode(classes).toNativeUtf8();
+    final iPtr = jsonEncode(ids).toNativeUtf8();
+    final ePtr = jsonEncode(exceptions).toNativeUtf8();
+    Pointer<Utf8>? outPtr;
+    try {
+      outPtr = _adblockHiddenClassIdCss!(uPtr, cPtr, iPtr, ePtr);
+      return outPtr.toDartString();
+    } catch (_) {
+      return '';
+    } finally {
+      malloc.free(uPtr);
+      malloc.free(cPtr);
+      malloc.free(iPtr);
+      malloc.free(ePtr);
       if (outPtr != null && outPtr != nullptr) _free!(outPtr);
     }
   }

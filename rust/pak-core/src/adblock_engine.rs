@@ -4,6 +4,7 @@
 
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
+use adblock::resources::{MimeType, Resource, ResourceType};
 use adblock::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,7 +13,7 @@ use std::sync::{OnceLock, RwLock};
 
 static ADBLOCK_ENGINE: OnceLock<RwLock<Engine>> = OnceLock::new();
 
-const ENGINE_CACHE_SCHEMA_VERSION: u32 = 4;
+const ENGINE_CACHE_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -33,6 +34,7 @@ pub struct AdblockCacheStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CacheMeta {
+    snapshot_sha256: String,
     version: u32,
     rules_hash: String,
     extra_rules_count: usize,
@@ -344,6 +346,23 @@ youtube.com##ytd-ad-slot-renderer
 youtube.com##ytd-promoted-sparkles-web-renderer
 youtube.com##.ytp-ad-module
 youtube.com##.ytp-ad-overlay-container
+! --- Additional Popunder, Redirect & Promo Banner Domains ---
+||boreytt.com^
+||gosuge789.site^
+||superkilat.link^
+||100prob.com^
+||juicyads.com^
+||trafficjunky.com^
+||trafficjunky.net^
+||popcash.net^
+||adsterra.com^
+||adsterratools.com^
+||highperformanceformat.com^
+||topcreativeformat.com^
+||effectivegatecpm.com^
+||profitabledisplaynetwork.com^
+! --- Scriptlets (uBO-compatible) ---
+*##+js(no-window-open-if)
 "#;
 
 const GENERIC_COSMETIC_SELECTORS: &[&str] = &[
@@ -360,15 +379,60 @@ const GENERIC_COSMETIC_SELECTORS: &[&str] = &[
     "[id^=\"div-gpt-ad\"]",
     "[class*=\"ad-banner\"]",
     "[id*=\"adbanner\"]",
+    ".iklan",
+    ".iklan-top",
+    ".iklan-bottom",
+    "[class*=\"iklan\"]",
+    "[id*=\"iklan\"]",
+    ".widget_custom_html:has(> a[target=\"_blank\"] > img)",
+    "[class*=\"banner\"]:has(> a[rel*=\"nofollow\"] > img)",
     ".sponsored-post",
     ".taboola-widget",
     ".outbrain-widget",
 ];
 
+fn attach_scriptlet_resources(engine: &mut Engine) {
+    let resources = vec![
+        Resource {
+            name: "no-window-open-if.js".to_string(),
+            aliases: vec![],
+            kind: ResourceType::Mime(MimeType::ApplicationJavascript),
+            content: base64_encode(
+                r#"(() => {
+  // The document-start guard owns window.open and its teardown.
+  // A rule can request stricter filtering without installing another wrapper.
+  window.__pakdmBlockUnrequestedOpen = true;
+})();"#,
+            ),
+            dependencies: vec![],
+            permission: Default::default(),
+        },
+    ];
+    engine.use_resources(resources);
+}
+
+fn base64_encode(input: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        out.push(TABLE[(b0 >> 2) & 0x3f] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0f)] as char);
+        out.push(if chunk.len() > 1 { TABLE[((b1 & 0x0f) << 2) | ((b2 >> 6) & 0x03)] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[b2 & 0x3f] as char } else { '=' });
+    }
+    out
+}
+
 fn build_engine(list_text: &str) -> Engine {
     let mut set = FilterSet::new(false);
     set.add_filter_list(list_text.to_string(), ParseOptions::default());
-    Engine::new_with_filter_set(set)
+    let mut engine = Engine::new_with_filter_set(set);
+    attach_scriptlet_resources(&mut engine);
+    engine
 }
 
 fn engine_lock() -> &'static RwLock<Engine> {
@@ -423,6 +487,33 @@ pub fn check_block_kind(url: &str, source_url: &str, request_type: &str) -> Bloc
     }
 }
 
+/// Detailed network check:
+/// - `0`: no rule matched (unresolved)
+/// - `1`: blocked as Ad
+/// - `2`: blocked as Tracker
+/// - `3`: explicitly allowed by exception rule (`@@||...`)
+pub fn check_network_detail(url: &str, source_url: &str, request_type: &str) -> i32 {
+    let Ok(req) = Request::new(url, source_url, request_type, "") else {
+        return 0;
+    };
+    let Ok(guard) = engine_lock().read() else {
+        return 0;
+    };
+    let res = guard.check_network_request(&req);
+    if res.exception.is_some() {
+        return 3;
+    }
+    if res.filter.is_some() {
+        if is_tracker_url(url) {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    }
+}
+
 /// Returns CSS hiding rules (`selector1, selector2 { display: none !important; }`) for `url`.
 pub fn cosmetic_css(url: &str) -> String {
     let Ok(guard) = engine_lock().read() else {
@@ -437,6 +528,41 @@ pub fn cosmetic_css(url: &str) -> String {
         return String::new();
     }
     format!("{} {{ display: none !important; }}", selectors.join(", "))
+}
+
+/// Returns generic cosmetic CSS selectors for observed DOM classes and IDs via
+/// `Engine::hidden_class_id_selectors` (respecting `generichide` and exceptions).
+pub fn hidden_class_id_css(
+    url: &str,
+    classes: &[String],
+    ids: &[String],
+    exceptions: &[String],
+) -> String {
+    if classes.is_empty() && ids.is_empty() {
+        return String::new();
+    }
+    let Ok(guard) = engine_lock().read() else {
+        return String::new();
+    };
+    let res = guard.url_cosmetic_resources(url);
+    if res.generichide {
+        return String::new();
+    }
+    let mut all_exceptions = res.exceptions.clone();
+    all_exceptions.extend(exceptions.iter().cloned());
+    let selectors = guard.hidden_class_id_selectors(classes, ids, &all_exceptions);
+    if selectors.is_empty() {
+        return String::new();
+    }
+    format!("{} {{ display: none !important; }}", selectors.join(", "))
+}
+
+/// Returns uBO-compatible `+js(...)` scriptlets for `url`.
+pub fn cosmetic_scriptlet_js(url: &str) -> String {
+    let Ok(guard) = engine_lock().read() else {
+        return String::new();
+    };
+    guard.url_cosmetic_resources(url).injected_script
 }
 
 /// Appends custom EasyList-format rules (for user/network element-picker rules) at runtime.
@@ -469,9 +595,8 @@ pub fn load_serialized_engine(bytes: &[u8]) -> Result<(), String> {
     candidate
         .deserialize(bytes)
         .map_err(|e| format!("corrupt adblock snapshot: {e:?}"))?;
-    if let Ok(mut guard) = engine_lock().write() {
-        *guard = candidate;
-    }
+    attach_scriptlet_resources(&mut candidate);
+    *engine_lock().write().map_err(|_| "Engine unavailable")? = candidate;
     Ok(())
 }
 
@@ -479,82 +604,101 @@ pub fn load_serialized_engine(bytes: &[u8]) -> Result<(), String> {
 /// On corruption, automatically falls back to last-working `.dat.bak`, and if that
 /// is also unusable, rebuilds cleanly from built-in + extra rules and re-persists.
 pub fn init_cache_dir(cache_dir: &Path, extra_rules_text: &str) -> AdblockCacheStatus {
-    let _ = std::fs::create_dir_all(cache_dir);
-    let dat_path = cache_dir.join("adblock_rules.dat");
-    let bak_path = cache_dir.join("adblock_rules.dat.bak");
-    let meta_path = cache_dir.join("adblock_meta.json");
-
-    let expected_hash = hash_rules(extra_rules_text);
-    let extra_count = count_active_rules(extra_rules_text);
-
-    let meta_matches = std::fs::read_to_string(&meta_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<CacheMeta>(&s).ok())
-        .is_some_and(|m| {
-            m.version == ENGINE_CACHE_SCHEMA_VERSION && m.rules_hash == expected_hash
-        });
-
-    let mut recovered = false;
-
-    if meta_matches && dat_path.exists() {
-        if let Ok(bytes) = std::fs::read(&dat_path) {
-            if load_serialized_engine(&bytes).is_ok() {
-                return AdblockCacheStatus {
-                    version: ENGINE_CACHE_SCHEMA_VERSION,
-                    rules_hash: expected_hash,
-                    loaded_from: "cache".to_string(),
-                    recovered_from_corruption: false,
-                    extra_rules_count: extra_count,
-                };
-            }
-            recovered = true;
-        }
-    } else if dat_path.exists() {
-        // Check if existing file was corrupted vs version mismatch
-        if let Ok(bytes) = std::fs::read(&dat_path) {
-            let mut probe = Engine::default();
-            if probe.deserialize(&bytes).is_err() {
-                recovered = true;
-            }
-        }
-    }
-
-    // Attempt recovery from last-known-good `.dat.bak` when primary was corrupt
-    // and hashes still match.
-    if recovered && meta_matches && bak_path.exists() {
-        if let Ok(bak_bytes) = std::fs::read(&bak_path) {
-            if load_serialized_engine(&bak_bytes).is_ok() {
-                let _ = write_atomic(&dat_path, &bak_bytes);
-                return AdblockCacheStatus {
-                    version: ENGINE_CACHE_SCHEMA_VERSION,
-                    rules_hash: expected_hash,
-                    loaded_from: "backup".to_string(),
-                    recovered_from_corruption: true,
-                    extra_rules_count: extra_count,
-                };
-            }
-        }
-    }
-
-    // Rebuild fresh engine from built-in + extra rules and persist `.dat` + `.bak`
-    let _ = reload_and_persist(cache_dir, extra_rules_text);
-    AdblockCacheStatus {
+    init_cache_dir_checked(cache_dir, extra_rules_text).unwrap_or_else(|_| AdblockCacheStatus {
         version: ENGINE_CACHE_SCHEMA_VERSION,
-        rules_hash: expected_hash,
-        loaded_from: "rebuilt".to_string(),
-        recovered_from_corruption: recovered,
-        extra_rules_count: extra_count,
-    }
+        rules_hash: hash_rules(extra_rules_text),
+        loaded_from: "error".to_string(),
+        recovered_from_corruption: false,
+        extra_rules_count: count_active_rules(extra_rules_text),
+    })
 }
 
-/// Rebuilds the engine with `extra_rules_text`, serializes via `Engine::serialize()`,
-/// validates round-trip deserialization before committing, rotates `.dat` -> `.dat.bak`,
-/// and writes atomically so invalid updates roll back cleanly.
+// All isolates in this process share one engine and one snapshot writer.
+static CACHE_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn verified_snapshot(dir: &Path, suffix: &str) -> Option<(CacheMeta, Vec<u8>)> {
+    let meta: CacheMeta = serde_json::from_slice(
+        &std::fs::read(dir.join(format!("adblock_meta.json{suffix}"))).ok()?,
+    ).ok()?;
+    if meta.version != ENGINE_CACHE_SCHEMA_VERSION || meta.rules_hash.is_empty() {
+        return None;
+    }
+    let bytes = std::fs::read(dir.join(format!("adblock_rules.dat{suffix}"))).ok()?;
+    if bytes.is_empty() || hex::encode(Sha256::digest(&bytes)) != meta.snapshot_sha256 {
+        return None;
+    }
+    Some((meta, bytes))
+}
+
+// Metadata is the commit record. A torn pair can never pass verified_snapshot.
+fn persist_pair(dir: &Path, suffix: &str, meta: &CacheMeta, bytes: &[u8]) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
+    write_atomic(&dir.join(format!("adblock_rules.dat{suffix}")), bytes)
+        .map_err(|e| format!("Failed writing snapshot: {e}"))?;
+    write_atomic(&dir.join(format!("adblock_meta.json{suffix}")), &json)
+        .map_err(|e| format!("Failed writing metadata: {e}"))?;
+    Ok(())
+}
+
+pub fn init_cache_dir_checked(
+    cache_dir: &Path,
+    extra_rules_text: &str,
+) -> Result<AdblockCacheStatus, String> {
+    let _writer = CACHE_WRITER.lock().map_err(|_| "Cache writer unavailable")?;
+    let expected = hash_rules(extra_rules_text);
+    let mut damaged = cache_dir.join("adblock_rules.dat").exists();
+    if let Some((meta, bytes)) = verified_snapshot(cache_dir, "") {
+        if meta.rules_hash != expected {
+            // Valid, but stale. Never substitute an older backup for a requested update.
+            damaged = false;
+        } else if load_serialized_engine(&bytes).is_ok() {
+            return Ok(AdblockCacheStatus {
+                version: meta.version, rules_hash: meta.rules_hash,
+                loaded_from: "cache".to_owned(), recovered_from_corruption: false,
+                extra_rules_count: meta.extra_rules_count,
+            });
+        }
+    }
+    if damaged {
+        // A deserializable but unpaired primary (e.g. A bytes + B metadata)
+        // must be rebuilt from the requested text, not adopted as a backup.
+        let unpaired = std::fs::read(cache_dir.join("adblock_rules.dat"))
+            .is_ok_and(|data| Engine::default().deserialize(&data).is_ok());
+        if unpaired {
+            let mut status = rebuild_locked(cache_dir, extra_rules_text)?;
+            status.recovered_from_corruption = true;
+            return Ok(status);
+        }
+        if let Some((meta, bytes)) = verified_snapshot(cache_dir, ".bak") {
+            let mut candidate = Engine::default();
+            if candidate.deserialize(&bytes).is_ok() {
+                attach_scriptlet_resources(&mut candidate);
+                persist_pair(cache_dir, "", &meta, &bytes)?;
+                *engine_lock().write().map_err(|_| "Engine unavailable")? = candidate;
+                return Ok(AdblockCacheStatus {
+                    version: meta.version, rules_hash: meta.rules_hash,
+                    loaded_from: "backup".to_owned(), recovered_from_corruption: true,
+                    extra_rules_count: meta.extra_rules_count,
+                });
+            }
+        }
+    }
+    let mut status = rebuild_locked(cache_dir, extra_rules_text)?;
+    status.recovered_from_corruption = damaged;
+    Ok(status)
+}
+
 pub fn reload_and_persist(
     cache_dir: &Path,
     extra_rules_text: &str,
 ) -> Result<AdblockCacheStatus, String> {
-    let _ = std::fs::create_dir_all(cache_dir);
+    let _writer = CACHE_WRITER.lock().map_err(|_| "Cache writer unavailable")?;
+    rebuild_locked(cache_dir, extra_rules_text)
+}
+
+fn rebuild_locked(cache_dir: &Path, extra_rules_text: &str) -> Result<AdblockCacheStatus, String> {
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("Failed creating cache dir {}: {e}", cache_dir.display()))?;
     let combined = format!("{BUILTIN_RULES}\n{extra_rules_text}");
     let new_engine = build_engine(&combined);
     let serialized = new_engine.serialize();
@@ -568,33 +712,22 @@ pub fn reload_and_persist(
         .deserialize(&serialized)
         .map_err(|e| format!("Serialized snapshot self-check failed: {e:?}"))?;
 
-    let dat_path = cache_dir.join("adblock_rules.dat");
-    let bak_path = cache_dir.join("adblock_rules.dat.bak");
-    let meta_path = cache_dir.join("adblock_meta.json");
-
-    if dat_path.exists() {
-        let _ = std::fs::copy(&dat_path, &bak_path);
-    }
-    write_atomic(&dat_path, &serialized).map_err(|e| format!("Failed writing .dat: {e}"))?;
-    if !bak_path.exists() {
-        let _ = write_atomic(&bak_path, &serialized);
-    }
 
     let rules_hash = hash_rules(extra_rules_text);
     let extra_count = count_active_rules(extra_rules_text);
     let meta = CacheMeta {
         version: ENGINE_CACHE_SCHEMA_VERSION,
         rules_hash: rules_hash.clone(),
+        snapshot_sha256: hex::encode(Sha256::digest(&serialized)),
         extra_rules_count: extra_count,
     };
-    if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
-        let _ = write_atomic(&meta_path, &meta_bytes);
+    if let Some((previous, bytes)) = verified_snapshot(cache_dir, "") {
+        persist_pair(cache_dir, ".bak", &previous, &bytes)?;
+    } else if verified_snapshot(cache_dir, ".bak").is_none() {
+        persist_pair(cache_dir, ".bak", &meta, &serialized)?;
     }
-
-    if let Ok(mut guard) = engine_lock().write() {
-        *guard = new_engine;
-    }
-
+    persist_pair(cache_dir, "", &meta, &serialized)?;
+    *engine_lock().write().map_err(|_| "Engine unavailable")? = new_engine;
     Ok(AdblockCacheStatus {
         version: ENGINE_CACHE_SCHEMA_VERSION,
         rules_hash,
@@ -605,11 +738,12 @@ pub fn reload_and_persist(
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = target.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    if target.exists() {
-        let _ = std::fs::remove_file(target);
-    }
+    let tmp = Path::new(&format!("{}.tmp", target.display())).to_path_buf();
+    use std::io::Write;
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, target)
 }
 
@@ -746,5 +880,84 @@ mod tests {
         // Reset engine back to default built-in rules so sibling tests see clean state
         let _ = reload_with_extra_rules("");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reject_torn_pairs_and_unlabelled_backups_on_both_starts() {
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pak_torn_{}", std::process::id()));
+        for failure in ["missing", "mixed", "bad-backup"] {
+            let a = "||old-host.test^";
+            let b = "||new-host.test^";
+            reload_and_persist(&dir, a).unwrap();
+            let expected = reload_and_persist(&dir, b).unwrap();
+            let dat = dir.join("adblock_rules.dat");
+            let backup = dir.join("adblock_rules.dat.bak");
+            if failure == "mixed" {
+                std::fs::copy(&backup, &dat).unwrap();
+            } else {
+                std::fs::write(&dat, b"bad").unwrap();
+                if failure == "missing" {
+                    std::fs::remove_file(dir.join("adblock_meta.json.bak")).unwrap();
+                } else {
+                    std::fs::copy(dir.join("adblock_meta.json"), dir.join("adblock_meta.json.bak")).unwrap();
+                }
+            }
+            for _ in 0..2 {
+                let actual = init_cache_dir_checked(&dir, b).unwrap();
+                assert_eq!(expected.rules_hash, actual.rules_hash);
+                assert!(should_block("https://new-host.test/x", "https://page.test", "image"));
+                assert!(!should_block("https://old-host.test/x", "https://page.test", "image"));
+            }
+        }
+        let _ = reload_with_extra_rules("");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_restores_backup_own_metadata_on_primary_corruption() {
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pak_adblock_gen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rules_a = "||gen-a.example^\n";
+        let rules_b = "||gen-b.example^\n||gen-b2.example^\n";
+
+        let st_a = reload_and_persist(&dir, rules_a).unwrap();
+        let st_b = reload_and_persist(&dir, rules_b).unwrap();
+        assert_ne!(st_a.rules_hash, st_b.rules_hash);
+
+        // Corrupt primary B `.dat` while `.dat.bak` holds A
+        std::fs::write(dir.join("adblock_rules.dat"), b"CORRUPT_B").unwrap();
+        let recovered = init_cache_dir_checked(&dir, rules_b).unwrap();
+        assert_eq!(recovered.loaded_from, "backup");
+        assert!(recovered.recovered_from_corruption);
+        // Must report backup A's own hash and count, NOT B's
+        assert_eq!(recovered.rules_hash, st_a.rules_hash);
+        assert_eq!(recovered.extra_rules_count, st_a.extra_rules_count);
+        assert!(should_block("https://gen-a.example/ad.js", "https://site.test/", "script"));
+        assert!(!should_block("https://gen-b.example/ad.js", "https://site.test/", "script"));
+
+        let _ = reload_with_extra_rules("");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_class_id_css_and_explicit_exception_detail() {
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = reload_with_extra_rules("##.promo-slot-xyz\n@@||allowed-ad.example^\n||allowed-ad.example^");
+        let css = hidden_class_id_css(
+            "https://example.com/page",
+            &["promo-slot-xyz".to_string(), "normal-box".to_string()],
+            &[],
+            &[],
+        );
+        assert!(css.contains(".promo-slot-xyz"));
+        assert_eq!(
+            check_network_detail("https://allowed-ad.example/a.js", "https://example.com/", "script"),
+            3
+        );
+        let _ = reload_with_extra_rules("");
     }
 }

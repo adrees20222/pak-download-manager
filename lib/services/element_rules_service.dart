@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
@@ -39,12 +40,12 @@ class BlockedElementRule {
   }) : createdAt = createdAt ?? DateTime.now();
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'host': host,
-        'selector': selector,
-        'networkRule': networkRule,
-        'createdAt': createdAt.toIso8601String(),
-      };
+    'id': id,
+    'host': host,
+    'selector': selector,
+    'networkRule': networkRule,
+    'createdAt': createdAt.toIso8601String(),
+  };
 
   factory BlockedElementRule.fromJson(Map<String, dynamic> j) =>
       BlockedElementRule(
@@ -53,7 +54,8 @@ class BlockedElementRule {
         selector: (j['selector'] ?? '').toString(),
         networkRule: j['networkRule']?.toString(),
         temporary: false,
-        createdAt: DateTime.tryParse(j['createdAt']?.toString() ?? '') ??
+        createdAt:
+            DateTime.tryParse(j['createdAt']?.toString() ?? '') ??
             DateTime.now(),
       );
 }
@@ -104,7 +106,9 @@ class ElementRulesService extends ChangeNotifier {
 
   Future<File> _prefsFile() async {
     final dir = await AppProfile.supportDirectory();
-    return File('${dir.path}${Platform.pathSeparator}browser_shield_prefs.json');
+    return File(
+      '${dir.path}${Platform.pathSeparator}browser_shield_prefs.json',
+    );
   }
 
   Future<File> _rulesFile() async {
@@ -114,15 +118,22 @@ class ElementRulesService extends ChangeNotifier {
 
   Future<Directory> _adblockCacheDir() async {
     final dir = await AppProfile.supportDirectory();
-    final cache = Directory('${dir.path}${Platform.pathSeparator}adblock_cache');
+    final cache = Directory(
+      '${dir.path}${Platform.pathSeparator}adblock_cache',
+    );
     await cache.create(recursive: true);
     return cache;
   }
 
-  Future<void> init({bool forceReload = false}) async {
-    if (_loaded && !forceReload) return;
-    _loaded = true;
+  Future<void>? _initializing;
+  Future<void> init({bool forceReload = false}) {
+    final pending = _initializing;
+    if (pending != null) return pending;
+    if (_loaded && !forceReload) return Future.value();
+    return _initializing = _load().whenComplete(() => _initializing = null);
+  }
 
+  Future<void> _load() async {
     // 1. Load shield prefs (with automatic standard -> aggressive migration)
     try {
       final pf = await _prefsFile();
@@ -133,9 +144,11 @@ class ElementRulesService extends ChangeNotifier {
           _globalMode = BrowserShieldMode.fromPersisted(rawMode);
           _disabledHosts
             ..clear()
-            ..addAll((decoded['disabledHosts'] as List? ?? const [])
-                .map((e) => e.toString().trim().toLowerCase())
-                .where((e) => e.isNotEmpty));
+            ..addAll(
+              (decoded['disabledHosts'] as List? ?? const [])
+                  .map((e) => e.toString().trim().toLowerCase())
+                  .where((e) => e.isNotEmpty),
+            );
           // Persist migrated value if legacy `standard` was stored.
           if (rawMode != null &&
               rawMode.toLowerCase() != _globalMode.name.toLowerCase()) {
@@ -155,31 +168,111 @@ class ElementRulesService extends ChangeNotifier {
         if (decoded is List) {
           _permanentRules
             ..clear()
-            ..addAll(decoded
-                .whereType<Map>()
-                .map((m) =>
-                    BlockedElementRule.fromJson(Map<String, dynamic>.from(m)))
-                .where((r) => r.host.isNotEmpty && r.selector.isNotEmpty));
+            ..addAll(
+              decoded
+                  .whereType<Map>()
+                  .map(
+                    (m) => BlockedElementRule.fromJson(
+                      Map<String, dynamic>.from(m),
+                    ),
+                  )
+                  .where((r) => r.host.isNotEmpty && r.selector.isNotEmpty),
+            );
         }
       }
     } catch (_) {}
 
     // 3. Initialize native Rust versioned `.dat` cache with user network rules
     await syncEngineCache();
+    _loaded = true;
     notifyListeners();
   }
 
-  Future<void> syncEngineCache({bool forceRebuild = false}) async {
-    if (!PakEngineFfi.shared.isAvailable) return;
+  String _lastSyncState =
+      'unavailable'; // native active | Dart fallback | unavailable | error
+  String? _lastSyncError;
+  String? _lastCompiledHash;
+
+  String get lastSyncState => _lastSyncState;
+  String? get lastSyncError => _lastSyncError;
+  String? get lastCompiledHash => _lastCompiledHash;
+
+  Future<void> _writer = Future<void>.value();
+
+  Future<T> withCacheWriter<T>(Future<T> Function() action) {
+    final task = _writer.then((_) => action());
+    _writer = task.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return task;
+  }
+
+  Future<bool> syncEngineCache({bool forceRebuild = false}) =>
+      withCacheWriter(() => syncWhileLocked(forceRebuild: forceRebuild));
+
+  // Called inside the same transaction as the remote text replacement.
+  Future<bool> syncWhileLocked({bool forceRebuild = false}) async {
+    if (!PakEngineFfi.shared.isAvailable ||
+        !PakEngineFfi.shared.hasCacheAdblockSupport) {
+      _lastSyncState = 'Dart fallback';
+      _lastSyncError = null;
+      return false;
+    }
     try {
       final cacheDir = await _adblockCacheDir();
-      final extra = buildExtraNetworkRulesText();
+      final userExtra = buildExtraNetworkRulesText();
+      final remoteFile = File(
+        '${cacheDir.path}${Platform.pathSeparator}adblock_remote_rules.txt',
+      );
+      final remoteText = await remoteFile.exists()
+          ? await remoteFile.readAsString()
+          : '';
+      final combinedExtra = remoteText.isEmpty
+          ? userExtra
+          : (userExtra.isEmpty ? remoteText : '$remoteText\n$userExtra');
+      final dirPath = cacheDir.path;
+      final Map<String, dynamic> res;
       if (forceRebuild) {
-        PakEngineFfi.shared.adblockReloadRules(cacheDir.path, extra);
+        if (combinedExtra.length > 4096) {
+          res = await Isolate.run(
+            () =>
+                PakEngineFfi.shared.adblockReloadRules(dirPath, combinedExtra),
+          );
+        } else {
+          res = PakEngineFfi.shared.adblockReloadRules(dirPath, combinedExtra);
+        }
       } else {
-        PakEngineFfi.shared.adblockInitCache(cacheDir.path, extra);
+        if (combinedExtra.length > 4096) {
+          res = await Isolate.run(
+            () => PakEngineFfi.shared.adblockInitCache(dirPath, combinedExtra),
+          );
+        } else {
+          res = PakEngineFfi.shared.adblockInitCache(dirPath, combinedExtra);
+        }
       }
-    } catch (_) {}
+      final status = res['status'];
+      if (!forceRebuild && status is Map && status['loaded_from'] == 'backup') {
+        return await syncWhileLocked(forceRebuild: true);
+      }
+      final ok =
+          res['ok'] == true &&
+          res['error'] == null &&
+          status is Map &&
+          status['rules_hash'] is String &&
+          (status['rules_hash'] as String).length == 64 &&
+          status['loaded_from'] != 'error';
+      if (ok) {
+        _lastSyncState = 'native active';
+        _lastSyncError = null;
+        _lastCompiledHash = status['rules_hash'] as String;
+        return true;
+      }
+      _lastSyncState = 'error';
+      _lastSyncError = res['error']?.toString() ?? 'Native cache sync failed';
+      return false;
+    } catch (e) {
+      _lastSyncState = 'error';
+      _lastSyncError = e.toString();
+      return false;
+    }
   }
 
   String buildExtraNetworkRulesText() {
@@ -222,62 +315,67 @@ class ElementRulesService extends ChangeNotifier {
     final cleanSel = sanitizeCssSelector(selector);
     if (cleanHost.isEmpty || cleanSel == null) return null;
 
-    final netRule = buildNetworkRuleFromUrl(networkSourceUrl);
-    final rule = BlockedElementRule(
-      id: 'el_${DateTime.now().microsecondsSinceEpoch}',
-      host: cleanHost,
-      selector: cleanSel,
-      networkRule: netRule,
-      temporary: temporary,
-    );
-
-    if (temporary) {
-      _temporaryRules.add(rule);
-    } else {
-      final dup = _permanentRules.any(
-        (r) => r.host == cleanHost && r.selector == cleanSel,
+    return withCacheWriter(() async {
+      final netRule = buildNetworkRuleFromUrl(networkSourceUrl);
+      final rule = BlockedElementRule(
+        id: 'el_${DateTime.now().microsecondsSinceEpoch}',
+        host: cleanHost,
+        selector: cleanSel,
+        networkRule: netRule,
+        temporary: temporary,
       );
-      if (!dup) {
+
+      if (temporary) {
+        _temporaryRules.add(rule);
+      } else {
+        for (final existing in _permanentRules) {
+          if (existing.host == cleanHost && existing.selector == cleanSel) {
+            return existing;
+          }
+        }
         _permanentRules.add(rule);
-        await _persistRules();
+        if (!await _persistRules()) {
+          _permanentRules.remove(rule);
+          return null;
+        }
       }
-    }
-    if (netRule != null) {
-      await syncEngineCache(forceRebuild: true);
-    }
-    notifyListeners();
-    return rule;
+      if (netRule != null) {
+        await syncWhileLocked(forceRebuild: true);
+      }
+      notifyListeners();
+      return rule;
+    });
   }
 
-  Future<void> removeRule(String id) async {
-    await init();
-    final hadNet = [..._permanentRules, ..._temporaryRules]
-        .any((r) => r.id == id && r.networkRule != null);
-    final beforePerm = _permanentRules.length;
-    _permanentRules.removeWhere((r) => r.id == id);
-    _temporaryRules.removeWhere((r) => r.id == id);
-    if (_permanentRules.length != beforePerm) {
-      await _persistRules();
-    }
-    if (hadNet) {
-      await syncEngineCache(forceRebuild: true);
-    }
-    notifyListeners();
-  }
+  Future<void> removeRule(String id) => _removeMatching((r) => r.id == id);
 
-  Future<void> resetHostRules(String rawHost) async {
-    await init();
+  Future<void> resetHostRules(String rawHost) {
     final host = rawHost.trim().toLowerCase();
-    if (host.isEmpty) return;
-    final hadNet = [..._permanentRules, ..._temporaryRules]
-        .any((r) => r.host == host && r.networkRule != null);
-    _permanentRules.removeWhere((r) => r.host == host);
-    _temporaryRules.removeWhere((r) => r.host == host);
-    await _persistRules();
-    if (hadNet) {
-      await syncEngineCache(forceRebuild: true);
-    }
-    notifyListeners();
+    if (host.isEmpty) return Future.value();
+    return _removeMatching((r) => r.host == host);
+  }
+
+  Future<void> _removeMatching(bool Function(BlockedElementRule) match) async {
+    await init();
+    await withCacheWriter(() async {
+      final previous = List.of(_permanentRules);
+      final hadNet = [
+        ...previous,
+        ..._temporaryRules,
+      ].any((r) => match(r) && r.networkRule != null);
+      _permanentRules.removeWhere(match);
+      if (_permanentRules.length != previous.length && !await _persistRules()) {
+        _permanentRules
+          ..clear()
+          ..addAll(previous);
+        _lastSyncError = 'Unable to save element rules.';
+        notifyListeners();
+        return;
+      }
+      _temporaryRules.removeWhere(match);
+      if (hadNet) await syncWhileLocked(forceRebuild: true);
+      notifyListeners();
+    });
   }
 
   /// Generates combined CSS hiding code for custom Element Picker rules on [pageUrl].
@@ -294,9 +392,16 @@ class ElementRulesService extends ChangeNotifier {
   static String? sanitizeCssSelector(String raw) {
     final s = raw.trim();
     if (s.isEmpty || s.length > 300) return null;
-    if (s.contains('{') || s.contains('}') || s.contains(';') || s.contains('<') || s.contains('>')) {
+    if (s.contains('{') ||
+        s.contains('}') ||
+        s.contains(';') ||
+        s.contains('<') ||
+        s.contains('>')) {
       // Allow child combinator '>' only when not part of HTML tag injection
-      if (s.contains('{') || s.contains('}') || s.contains(';') || s.contains('<')) {
+      if (s.contains('{') ||
+          s.contains('}') ||
+          s.contains(';') ||
+          s.contains('<')) {
         return null;
       }
     }
@@ -335,19 +440,21 @@ class ElementRulesService extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> _persistRules() async {
+  Future<bool> _persistRules() async {
     try {
       final f = await _rulesFile();
       final tmp = File('${f.path}.tmp');
       await tmp.writeAsString(
-        const JsonEncoder.withIndent('  ').convert(
-          _permanentRules.map((r) => r.toJson()).toList(),
-        ),
+        const JsonEncoder.withIndent(
+          '  ',
+        ).convert(_permanentRules.map((r) => r.toJson()).toList()),
         flush: true,
       );
-      if (await f.exists()) await f.delete();
       await tmp.rename(f.path);
-    } catch (_) {}
+      return true;
+    } on FileSystemException {
+      return false;
+    }
   }
 
   @visibleForTesting
