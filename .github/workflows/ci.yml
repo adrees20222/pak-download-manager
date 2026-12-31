@@ -4,10 +4,12 @@ on:
   push:
     branches:
       - main
+      - debug
       - 'hardening/**'
   pull_request:
     branches:
       - main
+      - debug
 
 jobs:
   test-and-verify:
