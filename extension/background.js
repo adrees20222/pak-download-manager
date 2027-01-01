@@ -29,6 +29,12 @@ let excludePatterns = [
   "*doubleclick.net/*",
   "*google-analytics.com/*"
 ];
+let pausedSites = new Set();
+let minSizeKb = 0;
+let captureUnknownSize = true;
+let captureTorrents = true;
+let captureMagnets = true;
+let desktopCapabilities = {};
 let autoCaptureEnabled = true;
 
 // Per-tab detected media streams: tabId -> Map<url, StreamItem>
@@ -200,13 +206,39 @@ function sendNativeRpc(action, payload = {}, timeoutMs = RPC_TIMEOUT_MS, request
 async function syncDesktopConfig() {
   const resp = await sendNativeRpc("getConfig", {});
   if (resp?.ok && resp.config) {
-    if (Array.isArray(resp.config.captureExts) && resp.config.captureExts.length > 0) {
+    // COMPATIBILITY (Protocol v3): Distinguish an intentionally empty `captureExts: []`
+    // (auto file-type capture OFF) from a missing field on legacy hosts (keep defaults).
+    if (Array.isArray(resp.config.captureExts)) {
       captureExts = new Set(
-        resp.config.captureExts.map((x) => String(x).toLowerCase())
+        resp.config.captureExts
+          .map((x) => String(x).trim().replace(/^\./, "").toLowerCase())
+          .filter((x) => x.length > 0)
       );
     }
     if (Array.isArray(resp.config.excludePatterns)) {
       excludePatterns = resp.config.excludePatterns.map((x) => String(x));
+    }
+    if (Array.isArray(resp.config.pausedSites)) {
+      pausedSites = new Set(
+        resp.config.pausedSites.map((x) => String(x).trim().toLowerCase()).filter(Boolean)
+      );
+    }
+    if (typeof resp.config.minKb === "number" && Number.isFinite(resp.config.minKb) && resp.config.minKb >= 0) {
+      minSizeKb = resp.config.minKb;
+    }
+    if (typeof resp.config.captureUnknownSize === "boolean") {
+      captureUnknownSize = resp.config.captureUnknownSize;
+    }
+    if (typeof resp.config.captureTorrents === "boolean") {
+      captureTorrents = resp.config.captureTorrents;
+    }
+    if (typeof resp.config.captureMagnets === "boolean") {
+      captureMagnets = resp.config.captureMagnets;
+    }
+    if (resp.config.capabilities && typeof resp.config.capabilities === "object") {
+      desktopCapabilities = { ...resp.config.capabilities };
+    } else {
+      desktopCapabilities = {};
     }
   }
 }

@@ -47,11 +47,9 @@ jobs:
           python3 test/verify_nmhost_e2e.py
       - name: Extension JS syntax & dual-build package verification
         run: |
-          node --check extension/background.js
-          node --check extension/popup.js
-          node --check extension/player_button.js
-          node --check extension/site_adapters.js
-          node --check extension/active_media_detector.js
+          for f in extension/*.js; do
+            node --check "$f"
+          done
           python3 extension/build_packages.py
           node test/extension_handoff_test.mjs
           node test/phase4_active_media_detector_test.mjs

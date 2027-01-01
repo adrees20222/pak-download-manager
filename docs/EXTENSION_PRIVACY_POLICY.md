@@ -25,7 +25,7 @@
 | `alarms` | Runs lightweight watchdog recovery for pending captures and automatic reconnect after system sleep/wake or desktop restart. | Zero background polling of browsing activity. |
 
 ## 3. Store Edition vs. Desktop Scope Disclosure
-- The **Chrome/Edge Web Store edition** (`PakDM Companion`) strictly omits YouTube downloading and YouTube-specific DOM scripts in compliance with Chrome Web Store program policies.
+- **Chrome/Edge Web Store (MV3)** and **Firefox AMO (MV2)** editions (`PakDM Companion`) contain **zero ad-blocking** and **zero remote executable code**; all extension scripts are bundled inside the signed store package, and the desktop app syncs only validated JSON capture settings.
 - The extension operates strictly on user-initiated or user-enabled downloads and hands transfer execution to the locally installed PakDM Desktop application.
 
 ## 4. Contact & Source Transparency

@@ -18,26 +18,29 @@
 
 ## 18-Point Master Tracker
 
-| ID | Area | Improvement | Priority | Phase | Status |
+| ID | Area | Improvement | Priority | Stage | Status |
 |---:|---|---|---:|---:|---|
-| 01 | Windows | Professional `Program Files` Installer, AppData Migration & Clean Uninstall | P1 | 7 | ⬜ Planned |
-| 02 | Windows | Remove Standalone "Download in Background" 2nd Popup | P0 | 3 | ⬜ Planned |
-| 03 | Shared | Flat Category Folders (`Downloads\PakDM Video`, `PakDM Music`, etc.) | P1 | 6 | ⬜ Planned |
-| 04 | Extension | Browser vs PakDM Double Popup Prevention (Single Confirmed Owner) | P0 | 4 | ⬜ Planned |
-| 05 | Extension | Clean Media Menu (Fix `[undefined]`, Hide HLS Chunks, Clean Qualities) | P0 | 4 | ⬜ Planned |
-| 06 | Android | Share Dismissal Fix (Back Button & Outside Tap Never Stuck) | P0 | 1 | ⬜ Planned |
-| 07 | Android | Consecutive Multi-Share Handling (No Stale Popup / No Silent Drop) | P0 | 1 | ⬜ Planned |
-| 08 | Android | Preserve Open Built-in Browser Tabs & State During Share | P0 | 1 | ⬜ Planned |
-| 09 | Android | Lightweight & Compact Share Flow (Fast Startup on Android <15) | P0 | 2 | ⬜ Planned |
-| 10 | Android | Social Videos: Show Qualities First, Fetch Sizes in Parallel (Max 2) | P1 | 2 | ⬜ Planned |
-| 11 | Shared | Smart Idle Polling (Protect Scheduler, Pending Events & Battery/Wi-Fi) | P1 | 5 | ⬜ Planned |
-| 12 | Shared | Per-Row Progress Updates + Fast ID Lookup Map (Smooth 300–1,000 Rows) | P1 | 5 | ⬜ Planned |
-| 13 | Shared | Lazy Browser & Adblock Init (Active on First Page, No Warm Tab Loss) | P1 | 5 | ⬜ Planned |
-| 14 | Shared | Bounded Media/Filename Caches + Safe Dead-Code Cleanup | P1 | 5 | ⬜ Planned |
-| 15 | Android | APK Size Reduction (`40.93 MiB` → Experimental `20–28 MiB`, Smoothness First) | P2 | 8 | 🧪 Experiment |
-| 16 | Shared | Durable Queue Save Confirmation Before Closing Details Popup | P0 | 3 | ⬜ Planned |
-| 17 | Extension | Future-Proof Extension Compatibility (Protocol v3, Thin Bridge, Desktop Rules) | P0 | 4 | ⬜ Planned |
+| 01 | Windows | Professional `Program Files` Installer, AppData Migration & Clean Uninstall | P1 | 8 | ⬜ Planned |
+| 02 | Windows | Remove Standalone "Download in Background" 2nd Popup | P0 | 2 | ⬜ Planned |
+| 03 | Shared | Flat Category Folders (`Downloads\PakDM Video`, `PakDM Music`, etc.) | P1 | 7 | ⬜ Planned |
+| 04 | Extension | Browser vs PakDM Double Popup Prevention (Single Confirmed Owner) | P0 | 2 | ⬜ Planned |
+| 05 | Extension | Clean Media Menu (Fix `[undefined]`, Hide HLS Chunks, Clean Qualities) | P0 | 3 | ⬜ Planned |
+| 06 | Android | Share Dismissal Fix (Back Button & Outside Tap Never Stuck) | P0 | 5 | ⬜ Planned |
+| 07 | Android | Consecutive Multi-Share Handling (No Stale Popup / No Silent Drop) | P0 | 5 | ⬜ Planned |
+| 08 | Android | Preserve Open Built-in Browser Tabs & State During Share | P0 | 5 | ⬜ Planned |
+| 09 | Android | Lightweight & Compact Share Flow (Fast Startup on Android <15) | P0 | 5 | ⬜ Planned |
+| 10 | Android | Social Videos: Show Qualities First, Fetch Sizes in Parallel (Max 2) | P1 | 5 | ⬜ Planned |
+| 11 | Shared | Smart Idle Polling (Protect Scheduler, Pending Events & Battery/Wi-Fi) | P1 | 6 | ⬜ Planned |
+| 12 | Shared | Per-Row Progress Updates + `_byEngineId` Lookup Map (Smooth 300–1,000 Rows) | P1 | 6 | ⬜ Planned |
+| 13 | Shared | Lazy Browser & Adblock Init (Active on First Page, No Warm Tab Loss) | P1 | 6 | ⬜ Planned |
+| 14 | Shared | Bounded Media/Filename Caches + Safe Dead-Code Cleanup | P1 | 6 | ⬜ Planned |
+| 15 | Android | APK Size Reduction (`40.93 MiB` → Experimental `20–28 MiB`, Smoothness First) | P2 | 9 | 🧪 Experiment |
+| 16 | Shared | Durable Queue Save Confirmation Before Closing Details Popup (All 5 Paths) | P0 | 2 | ⬜ Planned |
+| 17 | Extension | Future-Proof Extension Compatibility (Protocol v3, Thin Bridge, Desktop Rules) | P0 | 1 | 🟡 Ready to Test |
 | 18 | All | Full Real-World Physical Verification & Regression Audit | Mandatory | 9 | ⬜ Planned |
+| 19 | Extension | Browser Manifest Compatibility Lock (Firefox MV2, Chrome/Edge/Brave MV3) | P0 | 1 | ✅ Verified |
+| 20 | Docs/Code | Critical Invariant Comments & `planning/ARCHITECTURE_DECISIONS.md` | P0 | 1 | ✅ Verified |
+| 21 | CI/Tests | Automated Regression Protection Tests for All Critical Invariants | P0 | 1 | ✅ Verified |
 
 ---
 
@@ -93,17 +96,17 @@
 
 ---
 
-## Recommended 9-Phase Execution Order
+## Recommended Extension-First 9-Stage Execution Order
 
-1. **Phase 1 (P0):** Android Share confirmed bugs (`#06`, `#07`, `#08`)
-2. **Phase 2 (P0):** Compact/Fast Android Share + Parallel Social Sizing (`#09`, `#10`)
-3. **Phase 3 (P0):** Standalone 2nd Popup Removal + Durable Queue Save (`#02`, `#16`)
-4. **Phase 4 (P0):** Extension Double Popup, Clean Media Menu & Future Compatibility (`#04`, `#05`, `#17`)
-5. **Phase 5 (P1):** Idle Polling, Per-Row Updates, Lazy Browser/Adblock & Cache Caps (`#11`, `#12`, `#13`, `#14`)
-6. **Phase 6 (P1):** Flat Download Folders (`#03`)
-7. **Phase 7 (P1):** Windows `Program Files` Installer, Migration & Clean Uninstall (`#01`)
-8. **Phase 8 (P2):** Android APK Size Benchmarks (`#15`)
-9. **Phase 9 (Mandatory):** Full Real-World Physical Verification & Regression Audit (`#18`)
+1. **Stage 1 (P0):** Extension Store Consistency, Green CI, Manifest Lock, Architecture Decisions & Protocol v3 (`#17`, `#19`, `#20`, `#21`)
+2. **Stage 2 (P0):** Standalone 2nd Popup Removal, Durable Queue Save (All 5 Paths), Single-Owner Capture & 90s Timeout/IDM Coexistence (`#02`, `#16`, `#04`, Safeguards A & B)
+3. **Stage 3 (P0):** Clean Media Menu → Verified Playable File (`#05`)
+4. **Stage 4 (P0):** Focused 4-Browser Physical Sign-Off (`Safeguards A–D`)
+5. **Stage 5 (P0/P1):** Android Share 3 Confirmed Bugs + Compact Fast Share & Parallel Social Sizing (`#06–#10`)
+6. **Stage 6 (P1):** Smart Idle Polling, Per-Row + `_byEngineId` Map, Lazy Browser/Shield & Bounded Caches (`#11–#14`)
+7. **Stage 7 (P1):** Flat Download Folders — Windows + Android (`#03`)
+8. **Stage 8 (P1):** Windows `Program Files` Installer, Migration & Clean Uninstall (`#01`) + Repeat Browser Pairing Check
+9. **Stage 9 (P2 / Mandatory):** Experimental APK Size Benchmarks (`#15`) & Full Real-World Physical Verification Audit (`#18`)
 
 ---
 

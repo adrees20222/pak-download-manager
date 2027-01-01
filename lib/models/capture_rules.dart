@@ -335,7 +335,12 @@ class CaptureRules {
     );
   }
 
-  /// Backward-compatible payload for `1.6.3` extension `getConfig()` + future fields.
+  /// Backward-compatible payload for `1.6.3`/`1.7.4` extension `getConfig()` + future fields.
+  ///
+  /// COMPATIBILITY (Protocol v3): Always include legacy `captureExts` and
+  /// `excludePatterns` keys so older extensions continue working unchanged, while
+  /// newer extensions inspect `capabilities` and structured fields (`pausedSites`,
+  /// `minKb`, `captureUnknownSize`, `captureTorrents`, `captureMagnets`).
   Map<String, dynamic> toExtensionConfigPayload() {
     final flattenedExcludes = <String>[
       ...excludedAddressPatterns,
@@ -344,13 +349,20 @@ class CaptureRules {
     return {
       'captureExts': enabledExtensions.toList()..sort(),
       'excludePatterns': flattenedExcludes,
-      // Optional fields ignored by 1.6.3 extension, used by built-in browser / future extension:
+      // Optional fields ignored by older extensions, used by built-in browser / v1.7.5+ extension:
       'excludedSites': excludedSites,
       'pausedSites': pausedSites.toList()..sort(),
       'minKb': minSizeKb,
       'captureUnknownSize': captureUnknownSize,
       'captureTorrents': captureTorrents,
       'captureMagnets': captureMagnets,
+      'capabilities': {
+        'protocolVersion': 3,
+        'emptyCaptureExtsOff': true,
+        'singleOwnerCapture': true,
+        'normalizedMediaSchema': true,
+        'durableQueueAck': true,
+      },
     };
   }
 }

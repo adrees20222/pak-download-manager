@@ -354,20 +354,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         return okResp('APP_RUNNING', message: 'Connected to PakDM v$_appVersion');
 
       case 'getConfig':
+        // COMPATIBILITY (Protocol v3): Use the same unified CaptureRules payload
+        // as LocalIpcServer.getConfig so `/config` and `/v3/rpc` never drift.
         return okResp(
           'OK',
-          config: {
-            'captureExts': _controller.browserCaptureExts
-                .split(RegExp(r'[\s,;]+'))
-                .map((e) => e.trim().replaceFirst('.', '').toLowerCase())
-                .where((e) => e.isNotEmpty)
-                .toList(),
-            'excludePatterns': _controller.browserExcludePatterns
-                .split(RegExp(r'[\r\n,;]+'))
-                .map((e) => e.trim())
-                .where((e) => e.isNotEmpty)
-                .toList(),
-          },
+          config: _controller.captureRules.toExtensionConfigPayload(),
         );
 
       case 'openMain':

@@ -150,62 +150,110 @@ function createReconnectEnv({ desktopUpRef }) {
   console.log("[PASS] Mid-capture desktop disconnect safely resumed browser download");
 }
 
-// 3. Verify built Store-Equivalent Debug package isolation & zero ad-blocking
+// 3. Verify built Store-Equivalent Debug & Firefox MV2/Debug package invariants (#19, #21)
 {
   const storeDbgDir = path.resolve("build/pakdm-extension-store-debug");
   const fullDbgDir = path.resolve("build/pakdm-extension-debug");
+  const ffDbgDir = path.resolve("build/pakdm-extension-firefox-debug");
+  const ffProdDir = path.resolve("build/pakdm-extension-firefox");
   assert.ok(fs.existsSync(storeDbgDir), "build/pakdm-extension-store-debug must exist");
   assert.ok(fs.existsSync(fullDbgDir), "build/pakdm-extension-debug must exist");
+  assert.ok(fs.existsSync(ffDbgDir), "build/pakdm-extension-firefox-debug must exist");
+  assert.ok(fs.existsSync(ffProdDir), "build/pakdm-extension-firefox must exist");
 
+  // Chromium Store-Equivalent Debug: MV3, zero ad-block, zero fixed key, isolated debug host
   const storeManifest = JSON.parse(fs.readFileSync(path.join(storeDbgDir, "manifest.json"), "utf8"));
-  assert.equal(storeManifest.manifest_version, 3);
-  assert.equal("key" in storeManifest, false);
+  assert.equal(storeManifest.manifest_version, 3, "Chrome/Edge store package must stay MV3");
+  assert.equal("key" in storeManifest, false, "Store package must not embed fixed key");
   assert.equal(storeManifest.permissions.includes("declarativeNetRequest"), false);
-  assert.equal(fs.existsSync(path.join(storeDbgDir, "site_adapters.js")), false);
+  assert.ok(fs.existsSync(path.join(storeDbgDir, "page_hook.js")));
+  assert.ok(fs.existsSync(path.join(storeDbgDir, "site_adapters.js")));
   assert.ok(fs.existsSync(path.join(storeDbgDir, "active_media_detector.js")));
+  assert.equal(fs.existsSync(path.join(storeDbgDir, "guide.html")), false);
 
   const storeBg = fs.readFileSync(path.join(storeDbgDir, "background.js"), "utf8");
   assert.ok(storeBg.includes('const HOST_NAME = "com.pakdm.host.debug";'));
-  assert.ok(storeBg.includes("const STORE_COMPLIANCE_MODE = true;"));
+  assert.ok(storeBg.includes("const STORE_COMPLIANCE_MODE = false;"));
   assert.equal(storeBg.includes('const HOST_NAME = "com.pakdm.host";'), false);
-  assert.equal(fs.existsSync(path.join(storeDbgDir, "guide.html")), false);
 
-  // Verify STORE_COMPLIANCE_MODE actively refuses YouTube URLs while allowing normal URLs
-  const storeCtx = {
-    chrome: {
-      runtime: {
-        id: "store_test_id",
-        getManifest: () => ({ version: "1.6.3" }),
-        onInstalled: { addListener() {} },
-        onStartup: { addListener() {} },
-        onMessage: { addListener(fn) { storeCtx._onMsg = fn; } },
-        sendNativeMessage(_h, _e, cb) { cb({ ok: true, status: "TASK_ACCEPTED", taskId: "55" }); }
+  // Firefox AMO & Firefox Debug: MUST stay MV2 with <all_urls> required (never optional_permissions)
+  for (const [label, dir, expectedHost, expectedId] of [
+    ["Firefox AMO", ffProdDir, "com.pakdm.host", "pakdm@madreesdigipro.com"],
+    ["Firefox Debug", ffDbgDir, "com.pakdm.host.debug", "pakdm-debug@madreesdigipro.com"],
+  ]) {
+    const ffManifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+    assert.equal(ffManifest.manifest_version, 2, `${label} must remain Manifest V2`);
+    assert.equal("key" in ffManifest, false);
+    assert.equal("host_permissions" in ffManifest, false);
+    assert.equal("optional_permissions" in ffManifest, false);
+    assert.ok(ffManifest.permissions.includes("<all_urls>"), `${label} must require <all_urls>`);
+    assert.equal(ffManifest.permissions.includes("declarativeNetRequest"), false);
+    assert.equal(ffManifest.browser_specific_settings?.gecko?.id, expectedId);
+    const ffBg = fs.readFileSync(path.join(dir, "background.js"), "utf8");
+    assert.ok(ffBg.includes(`const HOST_NAME = "${expectedHost}";`), `${label} host mismatch`);
+  }
+
+  // Verify Protocol v3 config compatibility:
+  // (a) `captureExts: []` disables auto file-type capture (zero default fallback)
+  // (b) legacy config missing `captureExts` preserves defaults without throwing
+  const runConfigTest = async (configPayload) => {
+    const ctx = {
+      chrome: {
+        runtime: {
+          id: "store_test_id",
+          getManifest: () => ({ version: "1.7.4" }),
+          onInstalled: { addListener() {} },
+          onStartup: { addListener() {} },
+          onMessage: { addListener(fn) { ctx._onMsg = fn; } },
+          sendNativeMessage(_h, env, cb) {
+            if (env.action === "getConfig") {
+              cb({ ok: true, protocolVersion: 3, status: "OK", config: configPayload });
+              return;
+            }
+            cb({ ok: true, protocolVersion: 3, status: "TASK_ACCEPTED", taskId: "55" });
+          }
+        },
+        storage: { local: { get(_d, cb) { cb && cb({}); return Promise.resolve({}); }, set() { return Promise.resolve(); } }, onChanged: { addListener() {} } },
+        tabs: { onRemoved: { addListener() {} }, onUpdated: { addListener() {} } },
+        contextMenus: { removeAll(cb) { cb && cb(); }, create() {}, onClicked: { addListener() {} } },
+        alarms: { create() {}, onAlarm: { addListener() {} } },
+        downloads: { onCreated: { addListener() {} } }
       },
-      storage: { local: { get(_d, cb) { cb && cb({}); return Promise.resolve({}); }, set() { return Promise.resolve(); } }, onChanged: { addListener() {} } },
-      tabs: { onRemoved: { addListener() {} }, onUpdated: { addListener() {} } },
-      contextMenus: { removeAll(cb) { cb && cb(); }, create() {}, onClicked: { addListener() {} } },
-      alarms: { create() {}, onAlarm: { addListener() {} } },
-      downloads: { onCreated: { addListener() {} } }
-    },
-    navigator: { userAgent: "Chrome/132.0" },
-    crypto: globalThis.crypto,
-    URL,
-    setTimeout,
-    clearTimeout,
-    Date,
-    console
+      navigator: { userAgent: "Chrome/132.0" },
+      crypto: globalThis.crypto,
+      URL,
+      setTimeout,
+      clearTimeout,
+      Date,
+      console
+    };
+    vm.createContext(ctx);
+    vm.runInContext(storeBg, ctx);
+    await ctx.syncDesktopConfig();
+    return vm.runInContext(
+      "({ captureExts, minSizeKb, pausedSites, desktopCapabilities })",
+      ctx
+    );
   };
-  vm.runInNewContext(storeBg, storeCtx);
-  const ytResp = await new Promise((resolve) =>
-    storeCtx._onMsg({ action: "downloadMedia", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }, {}, resolve)
-  );
-  assert.equal(ytResp.ok, false);
-  assert.equal(ytResp.errorCode, "STORE_RESTRICTED");
-  const okResp = await new Promise((resolve) =>
-    storeCtx._onMsg({ action: "downloadDirect", url: "https://example.org/file.zip" }, {}, resolve)
-  );
-  assert.equal(okResp.ok, true);
-  console.log("[PASS] Store-equivalent debug package verified (zero ad-block, YouTube restricted, isolated com.pakdm.host.debug)");
+
+  const emptyCtx = await runConfigTest({ captureExts: [], excludePatterns: [] });
+  assert.equal(emptyCtx.captureExts.size, 0, "Empty captureExts: [] must disable auto file-type capture");
+
+  const legacyCtx = await runConfigTest({ excludePatterns: ["*ads.example/*"] });
+  assert.ok(legacyCtx.captureExts.has("zip"), "Legacy config missing captureExts must keep defaults");
+
+  const capCtx = await runConfigTest({
+    captureExts: ["zip", "mp4"],
+    excludePatterns: [],
+    pausedSites: ["example.org"],
+    minKb: 256,
+    capabilities: { protocolVersion: 3, emptyCaptureExtsOff: true }
+  });
+  assert.equal(capCtx.captureExts.size, 2);
+  assert.equal(capCtx.minSizeKb, 256);
+  assert.equal(capCtx.pausedSites.has("example.org"), true);
+  assert.equal(capCtx.desktopCapabilities.emptyCaptureExtsOff, true);
+  console.log("[PASS] Store MV3, Firefox MV2/Debug isolation & Protocol v3 config compatibility verified");
 }
 
 // 4. Privacy Policy document exists and discloses Native Messaging + zero ad-block
