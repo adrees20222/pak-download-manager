@@ -15,6 +15,15 @@
 2. **Android Compressed APK Experiment (`useLegacyPackaging = true` — `App v1.7.5`):**
    - **Goal:** Reduce direct GitHub APK download size further (`arm64-v8a`: `34.73 MiB` → ~`18–21 MiB`; `universal`: `94.36 MiB` → ~`50–55 MiB`) by compressing native `.so` libraries inside the APK.
    - **Benchmark Gate (Before Shipping):** Build on `debug` and physically measure on device: APK size, install time, installed storage footprint, cold-start launch time, Android 15+ 16 KB alignment compatibility, and runtime smoothness. Ship in `v1.7.5` only if physical verification passes cleanly.
+3. **YouTube Large Playlist `Chrome Cookie DB Lock` & `HTTP 403` Failures (`App v1.7.5`):**
+   - **Symptom:** During large YouTube playlist batches (250+ videos), items fail with `ERROR: Could not copy Chrome cookie database` (`yt-dlp/issues/7271`) or `HTTP Error 403: Forbidden`.
+   - **Root Cause:**
+     - `DownloadLaunchPolicy.detectAvailableCookieBrowser()` picks `chrome` first on Windows, but Chrome 127+/Edge/Brave lock `Cookies` exclusively + use App-Bound Encryption while open.
+     - `download_controller.dart` runs `-N 8` per YouTube video with only a single `android_vr` fallback on `403`/bot-check and no fallback chain (`tv_embedded` / `web_safari` / `firefox` / Built-in Browser WebView cookies) when Chrome cookie copy fails.
+   - **Planned Fix (`App v1.7.5` — no extension update needed):**
+     - Prioritize PakDM Built-in Browser WebView cookies and unlocked `firefox` (`cookies.sqlite`) ahead of locked Chromium browsers on Windows.
+     - Catch `Could not copy ... cookie database` and fall back automatically to `firefox` → `tv_embedded` / `web_safari`, surfacing a clean actionable message (*"Sign in to YouTube inside PakDM Built-in Browser"*) if auth is still required.
+     - Add multi-client `403` fallback (`android_vr` → `tv_embedded` → `mweb`) and gentler YouTube playlist pacing (`-N 4` + `--sleep-requests 1`) to avoid CDN throttling and bot-checks.
 
 ---
 
