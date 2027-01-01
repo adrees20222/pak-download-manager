@@ -16,9 +16,11 @@ const extIdText = document.getElementById("extIdText");
 const copyExtIdBtn = document.getElementById("copyExtIdBtn");
 const feedback = document.getElementById("feedback");
 
-// Hide YouTube placement controls in Chrome/Edge Store build where site_adapters.js is omitted
-const manifestScripts = chrome.runtime.getManifest()?.content_scripts?.[0]?.js || [];
-if (!manifestScripts.includes("site_adapters.js") && ytControlsBox) {
+// Hide YouTube placement controls only if site_adapters.js is absent from all content_scripts
+const allContentScripts = (chrome.runtime.getManifest()?.content_scripts || []).flatMap(
+  (cs) => cs.js || []
+);
+if (!allContentScripts.includes("site_adapters.js") && ytControlsBox) {
   ytControlsBox.style.display = "none";
 }
 
@@ -60,9 +62,12 @@ function loadDetectedStreams() {
           row.className = "stream-row";
           const name = document.createElement("span");
           name.className = "stream-name";
+          const kind = it.kindLabel || "Media";
+          const qual = it.qualityLabel ? `${it.qualityLabel} • ` : "";
           const rawName =
-            (it.url || "").split("/").pop().split("?")[0] || it.kindLabel;
-          name.textContent = `[${it.kindLabel}${formatBytes(it.size)}] ${rawName}`;
+            (it.url || "").split("/").pop().split("?")[0] || kind;
+          const displayName = it.title ? it.title.slice(0, 48) : rawName;
+          name.textContent = `[${qual}${kind}${formatBytes(it.size)}] ${displayName}`;
           name.title = it.url;
           const btn = document.createElement("button");
           btn.className = "dl-btn";
@@ -74,6 +79,7 @@ function loadDetectedStreams() {
               {
                 action: "downloadSniffed",
                 item: it,
+                pageTitle: it.title || tab.title || "",
                 tabUrl: tab.url || "",
                 source: "toolbar"
               },

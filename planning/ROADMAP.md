@@ -24,7 +24,7 @@
 | 02 | Windows | Remove Standalone "Download in Background" 2nd Popup | P0 | 2 | 🟡 Ready to Test |
 | 03 | Shared | Flat Category Folders (`Downloads\PakDM Video`, `PakDM Music`, etc.) | P1 | 7 | ⬜ Planned |
 | 04 | Extension | Browser vs PakDM Double Popup Prevention (Single Confirmed Owner) | P0 | 2 | 🟡 Ready to Test |
-| 05 | Extension | Clean Media Menu (Fix `[undefined]`, Hide HLS Chunks, Clean Qualities) | P0 | 3 | ⬜ Planned |
+| 05 | Extension | Clean Media Menu (Fix `[undefined]`, Hide HLS Chunks, Clean Qualities) | P0 | 3 | 🟡 Ready to Test |
 | 06 | Android | Share Dismissal Fix (Back Button & Outside Tap Never Stuck) | P0 | 5 | ⬜ Planned |
 | 07 | Android | Consecutive Multi-Share Handling (No Stale Popup / No Silent Drop) | P0 | 5 | ⬜ Planned |
 | 08 | Android | Preserve Open Built-in Browser Tabs & State During Share | P0 | 5 | ⬜ Planned |

@@ -243,10 +243,16 @@ async function syncDesktopConfig() {
   }
 }
 
+function getFilteredTabMedia(tabId) {
+  const map = typeof tabId === "number" ? tabMedia.get(tabId) : null;
+  if (!map || map.size === 0) return [];
+  return Array.from(map.values()).reverse();
+}
+
 function updateTabBadge(tabId) {
   const actionApi = chrome.action || chrome.browserAction;
   if (!actionApi || tabId < 0) return;
-  const count = tabMedia.get(tabId)?.size || 0;
+  const count = getFilteredTabMedia(tabId).length;
   try {
     actionApi.setBadgeText({ tabId, text: count > 0 ? String(count) : "" });
     if (count > 0) {
@@ -255,10 +261,63 @@ function updateTabBadge(tabId) {
   } catch (_) {}
 }
 
+function extractQualityLabel(url) {
+  const s = String(url || "").toLowerCase();
+  if (/(?:^|[/_.-])(2160p|4k)(?:[/_.-]|$|\?)/i.test(s)) return "2160p 4K";
+  if (/(?:^|[/_.-])(1440p|2k)(?:[/_.-]|$|\?)/i.test(s)) return "1440p";
+  if (/(?:^|[/_.-])1080p(?:[/_.-]|$|\?)/i.test(s)) return "1080p HD";
+  if (/(?:^|[/_.-])720p(?:[/_.-]|$|\?)/i.test(s)) return "720p HD";
+  if (/(?:^|[/_.-])480p(?:[/_.-]|$|\?)/i.test(s)) return "480p";
+  if (/(?:^|[/_.-])360p(?:[/_.-]|$|\?)/i.test(s)) return "360p";
+  return "";
+}
+
+function mediaDedupKey(url) {
+  try {
+    const u = new URL(String(url || ""));
+    // Keep origin + full path (preserves distinct 720p/index.m3u8 vs 1080p/index.m3u8)
+    // while ignoring volatile cache-busting params if path is identical.
+    return `${u.origin}${u.pathname}`.toLowerCase();
+  } catch (_) {
+    return String(url || "").toLowerCase();
+  }
+}
+
+function normalizeMediaRecord({
+  url,
+  info,
+  title = "",
+  referer = "",
+  ua = "",
+  frameId = 0,
+}) {
+  const cleanTitle = String(title || "").trim();
+  const isManifest = info.ext === "m3u8" || info.ext === "mpd";
+  const normalizedSize =
+    !isManifest && typeof info.size === "number" && info.size > 0
+      ? info.size
+      : null;
+  return {
+    url,
+    ext: info.ext,
+    kindLabel: info.kindLabel || "Media",
+    qualityLabel: info.qualityLabel || extractQualityLabel(url),
+    size: normalizedSize,
+    title: cleanTitle,
+    referer: String(referer || ""),
+    ua: String(ua || navigator.userAgent || ""),
+    frameId: Number(frameId) || 0,
+    ts: Date.now(),
+  };
+}
+
 // --- Passive Media Stream Detector (webRequest) ---
+// INVARIANT (#05): Distinguish HLS/DASH segment chunks (.ts/.m4s/byte-range)
+// from genuine standalone .ts files, never report manifest size (e.g. 2 KB)
+// as final video size, and always populate normalized `kindLabel` & `size`.
 function classifyMediaResponse(url, headers) {
-  const lower = url.toLowerCase();
-  if (isExcludedUrl(url)) return null;
+  const lower = String(url || "").toLowerCase();
+  if (!lower || isExcludedUrl(url)) return null;
   if (
     lower.includes("doubleclick.net") ||
     lower.includes("googlesyndication.com") ||
@@ -267,6 +326,10 @@ function classifyMediaResponse(url, headers) {
   ) {
     return null;
   }
+
+  // Filter DASH/Facebook byte-range chunks & init/media fragment files
+  if (/[?&](bytestart|byteend|range)=/i.test(lower)) return null;
+  if (/\.(m4s|cmfv|cmfa)(\?|$)/i.test(lower)) return null;
 
   let ct = "";
   let cd = "";
@@ -281,6 +344,25 @@ function classifyMediaResponse(url, headers) {
   const isTorrent = ct.includes("bittorrent") || /\.torrent(\?|$)/i.test(lower);
   const isHls = ct.includes("mpegurl") || /\.m3u8(\?|$)/i.test(lower);
   const isDash = ct.includes("dash+xml") || /\.mpd(\?|$)/i.test(lower);
+  const isTsUrl = /\.(ts|m2ts)(\?|$)/i.test(lower) || ct.includes("mp2t");
+
+  if (isTsUrl && !isHls && !isDash && !isTorrent) {
+    const looksLikeHlsSegment =
+      /(?:^|[/_-])(seg|segment|chunk|frag|part|hls)[_-]?\d+\.ts(\?|$)/i.test(lower) ||
+      /-\d+\.ts(\?|$)/i.test(lower) ||
+      (lower.includes("/hls/") && /\.ts(\?|$)/i.test(lower)) ||
+      (len > 0 && len < 2 * 1024 * 1024);
+    if (looksLikeHlsSegment) {
+      return null; // Hide individual HLS .ts segments from media menu
+    }
+    return {
+      ext: "ts",
+      kindLabel: "Video (TS)",
+      qualityLabel: extractQualityLabel(url),
+      size: len > 0 ? len : null,
+    };
+  }
+
   const isVideoMime = ct.startsWith("video/") || ct.startsWith("audio/");
   const isMediaExt =
     /\.(mp4|webm|m4a|mp3|mkv)(\?|$)/i.test(lower) ||
@@ -302,6 +384,7 @@ function classifyMediaResponse(url, headers) {
   else if (ct.includes("webm") || lower.includes(".webm")) ext = "webm";
   else if (ct.includes("audio/mp4") || lower.includes(".m4a")) ext = "m4a";
   else if (ct.includes("audio/mpeg") || lower.includes(".mp3")) ext = "mp3";
+  else if (lower.includes(".mkv")) ext = "mkv";
 
   const kindLabel = isTorrent
     ? "Torrent"
@@ -315,7 +398,10 @@ function classifyMediaResponse(url, headers) {
             ? `Audio (${ext.toUpperCase()})`
             : `Video (${ext.toUpperCase()})`;
 
-  return { ext, kindLabel, size: len };
+  // Never report tiny playlist manifest size (e.g. 2 KB) as final video size.
+  const size = isHls || isDash ? null : len > 0 ? len : null;
+
+  return { ext, kindLabel, qualityLabel: extractQualityLabel(url), size };
 }
 
 if (chrome.webRequest) {
@@ -384,14 +470,19 @@ if (chrome.webRequest) {
         map = new Map();
         tabMedia.set(details.tabId, map);
       }
-      map.set(details.url, {
-        url: details.url,
-        ext: info.ext,
-        kindLabel: info.kindLabel,
-        size: info.size,
-        referer: reqMeta.referer || "",
-        ua: reqMeta.ua || navigator.userAgent
-      });
+      const key = mediaDedupKey(details.url);
+      const existing = map.get(key);
+      map.set(
+        key,
+        normalizeMediaRecord({
+          url: details.url,
+          info,
+          title: existing?.title || "",
+          referer: reqMeta.referer || "",
+          ua: reqMeta.ua || navigator.userAgent,
+          frameId: reqMeta.frameId || details.frameId || 0,
+        })
+      );
       if (map.size > 25) {
         const oldest = map.keys().next().value;
         map.delete(oldest);
@@ -933,8 +1024,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.action === "getSniffedMedia") {
     const tid = typeof msg.tabId === "number" ? msg.tabId : sender.tab?.id;
-    const map = typeof tid === "number" ? tabMedia.get(tid) : null;
-    const items = map ? Array.from(map.values()).reverse() : [];
+    const items = getFilteredTabMedia(tid);
     sendResponse({ ok: true, items });
     return false;
   }
@@ -948,27 +1038,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const fKey = `${tid}:${sender.frameId || 0}`;
         const referer =
           String(msg.referer || frameUrlsByKey.get(fKey) || sender.tab?.url || "");
+        const title = String(msg.title || sender.tab?.title || "").trim();
         let map = tabMedia.get(tid);
         if (!map) {
           map = new Map();
           tabMedia.set(tid, map);
         }
-        if (!map.has(u)) {
-          map.set(u, {
+        const key = mediaDedupKey(u);
+        const existing = map.get(key);
+        map.set(
+          key,
+          normalizeMediaRecord({
             url: u,
-            ext: info.ext,
-            kind: info.kind,
-            sizeBytes: null,
-            filename: info.filename,
-            referer,
+            info: {
+              ...info,
+              size: info.size ?? existing?.size ?? null,
+            },
+            title: title || existing?.title || "",
+            referer: referer || existing?.referer || "",
             ua: navigator.userAgent || "",
-            ts: Date.now()
-          });
-          if (map.size > 30) {
-            map.delete(map.keys().next().value);
-          }
-          updateTabBadge(tid);
+            frameId: sender.frameId || 0,
+          })
+        );
+        if (map.size > 25) {
+          map.delete(map.keys().next().value);
         }
+        updateTabBadge(tid);
       }
     }
     sendResponse({ ok: true });
@@ -1031,12 +1126,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         ? await getScopedCookieHeader(url)
         : null;
 
+      const pageTitle = String(
+        item?.title || msg.pageTitle || sender.tab?.title || ""
+      ).trim();
+
       const resp = await sendNativeRpc(
         "enqueueDownload",
         {
           url,
           kind,
           filename: msg.filename || null,
+          pageTitle: pageTitle || null,
           fileSize: typeof item?.size === "number" && item.size > 0 ? item.size : null,
           referer,
           userAgent: ua,

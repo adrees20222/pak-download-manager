@@ -102,8 +102,11 @@
       btn.className = "pakdm-stream-item";
       const lbl = document.createElement("span");
       lbl.className = "pakdm-stream-label";
-      const name = (it.url || "").split("/").pop().split("?")[0] || it.kindLabel;
-      lbl.textContent = `[${it.kindLabel}${formatSize(it.size)}] ${name}`;
+      const kind = it.kindLabel || "Media";
+      const qual = it.qualityLabel ? `${it.qualityLabel} • ` : "";
+      const fallbackName = (it.url || "").split("/").pop().split("?")[0] || kind;
+      const displayName = it.title ? it.title.slice(0, 48) : fallbackName;
+      lbl.textContent = `[${qual}${kind}${formatSize(it.size)}] ${displayName}`;
       lbl.title = it.url;
       btn.appendChild(lbl);
       btn.addEventListener("click", (e) => {
@@ -111,6 +114,7 @@
         safeSend({
           action: "downloadSniffed",
           item: it,
+          pageTitle: it.title || document.title || "",
           tabUrl: location.href,
           source: "floating_button"
         });
@@ -128,6 +132,7 @@
       safeSend({
         action: "downloadMedia",
         url: location.href,
+        pageTitle: document.title || "",
         tabUrl: location.href,
         source: "floating_button"
       });
@@ -212,6 +217,7 @@
           safeSend({
             action: "downloadSniffed",
             item: items[0],
+            pageTitle: items[0].title || document.title || "",
             tabUrl: location.href,
             source: "floating_button"
           });
@@ -222,6 +228,7 @@
           safeSend({
             action: "downloadDirect",
             url: vSrc,
+            pageTitle: document.title || "",
             tabUrl: location.href,
             source: "floating_button"
           });
@@ -229,6 +236,7 @@
           safeSend({
             action: "downloadMedia",
             url: location.href,
+            pageTitle: document.title || "",
             tabUrl: location.href,
             source: "floating_button"
           });

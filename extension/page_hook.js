@@ -12,7 +12,8 @@
   const MEDIA_RE =
     /\.(m3u8|mpd|mp4|webm|m4v|mov)(\?|#|$)|videoplayback|\/hls\/|\/manifest(\.|\/|\?|$)/i;
   const IGNORE_RE =
-    /\.(ts|m4s|aac|vtt|srt|jpg|jpeg|png|webp|gif|css|js)(\?|#|$)/i;
+    /\.(ts|m4s|cmfv|cmfa|aac|vtt|srt|jpg|jpeg|png|webp|gif|css|js)(\?|#|$)/i;
+  const BYTE_RANGE_RE = /[?&](bytestart|byteend|range)=/i;
 
   function report(raw) {
     try {
@@ -21,6 +22,7 @@
       if (!s || s.startsWith("blob:") || s.startsWith("data:")) return;
       const abs = new URL(s, location.href).toString();
       if (!abs.startsWith("http://") && !abs.startsWith("https://")) return;
+      if (BYTE_RANGE_RE.test(abs)) return;
       if (IGNORE_RE.test(abs) && !MEDIA_RE.test(abs)) return;
       if (!MEDIA_RE.test(abs)) return;
       if (reported.has(abs)) return;

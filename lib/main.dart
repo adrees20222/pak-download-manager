@@ -428,6 +428,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
         final source = (payload['source'] ?? 'toolbar').toString();
         final filename = (payload['filename'] ?? '').toString().trim();
+        final pageTitle =
+            (payload['pageTitle'] ?? payload['title'] ?? '').toString().trim();
         final referer = (payload['referer'] ?? '').toString().trim();
         final ua = (payload['userAgent'] ?? '').toString().trim();
         final cookies = (payload['cookies'] ?? '').toString().trim();
@@ -480,6 +482,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           'saveDir': _controller.defaultSaveDir,
           if (kind.isNotEmpty) 'kind': kind,
           if (filename.isNotEmpty) 'filename': filename,
+          if (pageTitle.isNotEmpty) 'pageTitle': pageTitle,
           if (fileSize != null && fileSize > 0) 'fileSize': fileSize,
           if (referer.isNotEmpty) 'referer': referer,
           if (ua.isNotEmpty) 'ua': ua,

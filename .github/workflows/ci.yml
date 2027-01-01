@@ -52,5 +52,6 @@ jobs:
           done
           python3 extension/build_packages.py
           node test/extension_handoff_test.mjs
+          node test/extension_media_contract_test.mjs
           node test/phase4_active_media_detector_test.mjs
           node test/phase5_extension_reconnect_and_store_test.mjs
