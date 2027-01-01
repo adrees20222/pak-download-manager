@@ -1,24 +1,30 @@
 # PakDM — Known Issues & Baseline Notes
 
-> **Baseline:** App `v1.7.3` · Extension `v1.7.4` · Commit `fe158fd`
-> **Purpose:** Concise tracker of confirmed issues queued for the next release on `debug`, so any developer or session can see current state immediately.
+> **Baseline:** App `v1.7.4` · Extension `v1.7.5` · Commit `f2351e1`
+> **Purpose:** Concise tracker of confirmed issues queued for the next release cycle on `debug`, so any developer or session can see current state immediately.
 
 ---
 
-## Confirmed Open Issues (Targeted in `debug` Roadmap)
+## Confirmed Open Issues (Queued for Next Cycle)
 
-1. **Android Share Dismissal Stuck (`#06`):** Pressing Android Back or tapping outside the Share dialog can dismiss the dialog while leaving the host screen stuck instead of returning to the previous app.
-2. **Android Consecutive Share Stale Popup (`#07`):** Sharing a second link right after a first share can replay or collide with the previous share state.
-3. **Android Share Resets Open Browser Tabs (`#08`):** Incoming share intents on narrow mobile layout (`lib/main.dart`) can replace the active view and lose open Built-in Browser tabs.
-4. **Android <15 Share Cold-Start Overhead (`#09`, `#10`):** Share flow runs behind heavy startup checks, shows an intermediate black "Preparing Download" screen, auto-opens the keyboard on prefilled URLs, and fetches social video quality sizes sequentially.
-5. **Windows Standalone Capture 2nd Popup (`#02`):** `lib/widgets/popup_window_app.dart` transitions into an in-place "Download in Background" progress view after Start instead of closing cleanly once queued.
-6. **Browser vs PakDM Double Popup (`#04`):** Browser Save As and PakDM Details can appear together when filename-stage ownership is not confirmed first; file-type/exclusion bypass edge case exists in `extension/background.js`.
-7. **Extension Media Menu Spam & `[undefined]` Labels (`#05`):**
-   - `extension/background.js` writes `kind` / `sizeBytes`, while `extension/player_button.js` reads `kindLabel` / `size`, producing `[undefined]` labels on JS-sniffed streams.
-   - HLS/DASH segment chunks (`.ts` / byte-range chunks) and `2 KB` manifest sizes clutter the media dropdown.
-8. **Idle Polling & Large-Queue Scroll Overhead (`#11`, `#12`):** 250ms FFI polling runs even when idle, and engine event lookups scan lists linearly instead of using a map + per-row UI notifiers.
-9. **Android APK Size (`#15`):** `arm64-v8a` release APK is `40.93 MiB` (uncompressed `.so` libraries, unoptimized Rust release profile, unused `0.81 MiB` `libpak_core.so`, and R8 disabled).
-10. **Windows Installer Scope (`#01`):** Currently installs per-user under `AppData` without `Program Files` default, UAC prompt, License Agreement screen, or Standard vs Clean uninstall choice.
+1. **Social Feed Inline Video Sends Homepage URL (`Extension v1.7.6` + `App v1.7.5`):**
+   - **Symptom:** Clicking the floating `Download with PakDM` button on an inline video playing inside a social feed (e.g. Facebook Home Feed `https://www.facebook.com/`, Instagram Feed, X/Twitter Feed, Reddit Feed) sends the generic feed `location.href` instead of the specific video/post permalink when no direct stream is sniffed. Opening a separate Reel/Video page works normally because `location.href` is already the video permalink.
+   - **Root Cause:** `extension/player_button.js` falls back directly to `location.href` when `<video>` uses MSE (`blob:...`) and `getSniffedMedia` has 0 items, without inspecting the enclosing post card DOM.
+   - **Planned Fix (Extension `v1.7.6`):** Add a safe enclosing-card permalink resolver in `extension/player_button.js` (walk up to `[role="article"]` / `article` / feed unit and extract clean `/reel/`, `/videos/`, `/watch/?v=`, `story_fbid`, post timestamp link, `/status/`, `/p/`, `/comments/`, stripping tracking query params).
+   - **Planned Fix (App `v1.7.5` — no extension update needed):** Add a bare homepage/feed URL guard in `MediaDownloadDialog` / `MediaService` so bare feed URLs show a clear actionable message (*"This is a feed/homepage URL, not a specific video — open the video/reel post directly"*) instead of the generic *"Login or age verification is required"* error.
+
+---
+
+## Resolved in `v1.7.4` (App) / `v1.7.5` (Extension)
+
+- `#01` Windows `Program Files` installer (UAC, License Agreement, AppData migration, Standard vs Clean uninstall).
+- `#02` Removed standalone 2nd "Download in Background" popup (`popup_window_app.dart`) + durable queue save.
+- `#03` Flat category download folders (`PakDM Video`, `PakDM Music`, `PakDM Documents`, etc.).
+- `#04` Browser vs PakDM double-popup prevention, strict capture rules, completed-download cancel safety.
+- `#05` Fixed `[undefined]` media labels, filtered HLS `.ts` / byte-range / `2 KB` manifest spam, preserved standalone `.ts`.
+- `#06`, `#07`, `#08`, `#09`, `#10` Android Share Back/outside-tap stuck fix, consecutive Share race fix, preserved open Browser tabs, compact Share dialog, parallel social sizing.
+- `#11`, `#12`, `#13`, `#14` Smart idle polling, O(1) engine ID lookup, lazy Browser mount, 64-entry TTL media cache.
+- `#15` Standard zero-tradeoff APK size reduction (`arm64-v8a`: `40.93 MiB` → `34.73 MiB`; `universal`: `110.69 MiB` → `94.36 MiB`).
 
 ---
 
