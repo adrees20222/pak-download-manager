@@ -214,10 +214,6 @@ class MainActivity : FlutterActivity() {
                         )
                     )
                 }
-                "moveToBack", "moveTaskToBack" -> {
-                    moveTaskToBack(true)
-                    result.success(true)
-                }
                 "pickTorrentFile" -> {
                     if (pendingTorrentPickResult != null) {
                         result.error("BUSY", "File picker already open", null)
@@ -285,10 +281,25 @@ class MainActivity : FlutterActivity() {
                     val displayName = args?.get("filename") as? String ?: "download.bin"
                     val mimeType = args?.get("mimeType") as? String ?: "application/octet-stream"
                     val existingUriStr = args?.get("existingUri") as? String
-                    val subDir = when {
+                    val defaultPrefix = when {
                         packageName.endsWith(".debug") -> "PakDM_Debug"
                         packageName.endsWith(".profile") -> "PakDM_Profile"
                         else -> "PakDM"
+                    }
+                    // INVARIANT (#03): Allow flat prefixed category folders
+                    // (e.g. `PakDM Video`, `PakDM_Debug Documents`) directly under
+                    // Android Downloads while sanitizing against path traversal.
+                    val requestedSubDir = (args?.get("subDir") as? String)?.trim()
+                    val subDir = if (
+                        !requestedSubDir.isNullOrBlank() &&
+                        !requestedSubDir.contains("..") &&
+                        !requestedSubDir.contains("/") &&
+                        !requestedSubDir.contains("\\") &&
+                        requestedSubDir.startsWith(defaultPrefix)
+                    ) {
+                        requestedSubDir
+                    } else {
+                        defaultPrefix
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         try {

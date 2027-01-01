@@ -22,7 +22,7 @@
 |---:|---|---|---:|---:|---|
 | 01 | Windows | Professional `Program Files` Installer, AppData Migration & Clean Uninstall | P1 | 8 | ⬜ Planned |
 | 02 | Windows | Remove Standalone "Download in Background" 2nd Popup | P0 | 2 | 🟡 Ready to Test |
-| 03 | Shared | Flat Category Folders (`Downloads\PakDM Video`, `PakDM Music`, etc.) | P1 | 7 | ⬜ Planned |
+| 03 | Shared | Flat Category Folders (`Downloads\PakDM Video`, `PakDM Music`, etc.) | P1 | 7 | 🟡 Ready to Test |
 | 04 | Extension | Browser vs PakDM Double Popup Prevention (Single Confirmed Owner) | P0 | 2 | 🟡 Ready to Test |
 | 05 | Extension | Clean Media Menu (Fix `[undefined]`, Hide HLS Chunks, Clean Qualities) | P0 | 3 | 🟡 Ready to Test |
 | 06 | Android | Share Dismissal Fix (Back Button & Outside Tap Never Stuck) | P0 | 5 | 🟡 Ready to Test |

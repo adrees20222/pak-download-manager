@@ -147,12 +147,36 @@ void main() {
       ),
       equals('/custom/Videos'),
     );
-    // 3. Automatic MIME/extension routing
+    // 3. Automatic MIME/extension routing (flat PakDM <Category> folders #03)
     final dir = router.resolveSaveDirectory(
-      defaultRootDir: '/root',
+      defaultRootDir: '/Users/test/Downloads/PakDM',
       filename: 'archive.zip',
     );
-    expect(dir.endsWith('Compressed'), isTrue);
+    expect(dir, equals('/Users/test/Downloads${Platform.pathSeparator}PakDM Compressed'));
+
+    // 4. Flat production & isolated debug category names directly under Downloads
+    expect(
+      router.resolveSaveDirectory(
+        defaultRootDir: '/Users/test/Downloads/PakDM',
+        filename: 'report.pdf',
+      ),
+      equals('/Users/test/Downloads${Platform.pathSeparator}PakDM Documents'),
+    );
+    expect(
+      router.resolveSaveDirectory(
+        defaultRootDir: '/Users/test/Downloads/PakDM_Debug',
+        filename: 'song.mp3',
+      ),
+      equals('/Users/test/Downloads${Platform.pathSeparator}PakDM_Debug Music'),
+    );
+    expect(
+      CategoryRouter.subfolderName(DownloadCategory.video),
+      equals('PakDM Video'),
+    );
+    expect(
+      CategoryRouter.subfolderName(DownloadCategory.general, isTorrent: true),
+      equals('PakDM Torrents'),
+    );
   });
 
   test('11 & 12. HLS remux falls back to .ts safely without renaming raw TS to .mp4', () async {

@@ -2389,11 +2389,19 @@ class DownloadController extends ChangeNotifier {
         : null;
     try {
       const ch = MethodChannel('com.pakdm/share');
+      final androidSubDir = autoRouteCategories
+          ? CategoryRouter.subfolderName(
+              item.category,
+              isTorrent: item.url.toLowerCase().startsWith('magnet:') ||
+                  item.url.toLowerCase().endsWith('.torrent'),
+              prefix: AppProfile.defaultDownloadFolderName,
+            )
+          : AppProfile.defaultDownloadFolderName;
       final res = await ch.invokeMethod('openTargetFd', {
         'filename': resolvedName,
         'mimeType': 'application/octet-stream',
-        'subDir': AppProfile.defaultDownloadFolderName,
-        if (existingContentUri != null) 'existingUri': existingContentUri,
+        'subDir': androidSubDir,
+        'existingUri': ?existingContentUri,
       });
       if (res is Map && res['fd'] is int) {
         androidFd = res['fd'] as int;

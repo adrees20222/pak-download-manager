@@ -18,16 +18,26 @@ class CategoryRouter {
     this.siteCategoryRules = const {},
   });
 
-  static String subfolderName(DownloadCategory cat, {bool isTorrent = false}) {
-    if (isTorrent) return 'Torrents';
-    return switch (cat) {
-      DownloadCategory.video => 'Videos',
+  /// INVARIANT (#03): Flat category folder names prefixed with `PakDM` (or
+  /// `PakDM_Debug` / `PakDM_Profile` in isolated debug builds) so categories
+  /// sit directly under the user's Downloads folder (`Downloads\PakDM Video`,
+  /// `Downloads\PakDM Documents`, etc.) without nesting inside a `PakDM\` parent.
+  static String subfolderName(
+    DownloadCategory cat, {
+    bool isTorrent = false,
+    String prefix = 'PakDM',
+  }) {
+    final cleanPrefix = prefix.trim().isEmpty ? 'PakDM' : prefix.trim();
+    if (isTorrent) return '$cleanPrefix Torrents';
+    final suffix = switch (cat) {
+      DownloadCategory.video => 'Video',
       DownloadCategory.music => 'Music',
       DownloadCategory.compressed => 'Compressed',
       DownloadCategory.documents => 'Documents',
       DownloadCategory.programs => 'Programs',
       DownloadCategory.general || DownloadCategory.all => 'General',
     };
+    return '$cleanPrefix $suffix';
   }
 
   DownloadCategory resolveCategory({
@@ -109,6 +119,19 @@ class CategoryRouter {
 
     final sep = Platform.pathSeparator;
     final cleanRoot = defaultRootDir.replaceAll(RegExp(r'[/\\]+$'), '');
+    // If defaultRootDir ends with a managed PakDM root (`...\Downloads\PakDM`
+    // or `...\Downloads\PakDM_Debug`), flatten into `...\Downloads\PakDM Video`
+    // (or `...\Downloads\PakDM_Debug Video`) while leaving custom user roots intact.
+    final managedMatch = RegExp(r'^(.*)[/\\](PakDM(?:_Debug|_Profile)?)$',
+            caseSensitive: false)
+        .firstMatch(cleanRoot);
+    if (managedMatch != null) {
+      final parentDir = managedMatch.group(1) ?? '';
+      final prefix = managedMatch.group(2) ?? 'PakDM';
+      final flatName =
+          subfolderName(cat, isTorrent: isTorrent, prefix: prefix);
+      return parentDir.isNotEmpty ? '$parentDir$sep$flatName' : flatName;
+    }
     return '$cleanRoot$sep${subfolderName(cat, isTorrent: isTorrent)}';
   }
 }
