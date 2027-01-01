@@ -4,9 +4,9 @@
 
 | Priority | IDs | Kis cheez par focus hai |
 |---|---|---|
-| P0 | KI-01–07 | Playlist failures, login ki hifazat, queue aur popup |
+| P0 | KI-01–07, KI-15 | Playlist failures, login ki hifazat, queue aur Chrome PDF ke do popups |
 | P1 | KI-08–14 | Speed aur load ke experiments, retry, website data aur Windows signing |
-| P2 | KI-15–21 | Asal browsers aur devices par tasdeeq, release record |
+| P2 | KI-16–21 | Asal browsers aur devices par tasdeeq, release record |
 
 Har khula box ek masla, tajurba ya baqi jaanch hai. Har item ka **Check** batata hai ke usay band karne ke liye kya evidence chahiye. Naya observation aglay khaali ID se uski priority mein add karein. Purani IDs barqarar rakhein. [Pichlay plan](NEXT_RELEASE_PLAN.md) ke 16 numbers neeche archive mein hain.
 
@@ -44,6 +44,17 @@ Har khula box ek masla, tajurba ya baqi jaanch hai. Har item ka **Check** batata
   - **Abhi** — [PopupWindowApp](../lib/widgets/popup_window_app.dart) mein `_sendRemoteAction` response status check nahi karta aur errors ignore karta hai. `_openInPlaylistDownloader` phir bhi popup band kar deta hai.
   - **Check** — [IPC server](../lib/services/ipc_server.dart) aur [main window](../lib/main.dart) se playlist request accept hone ki tasdeeq mile. Timeout, rejection ya app unavailable ho to URL safe rahe aur Retry nazar aaye. Late reply ya double click se do screens, do fetches ya duplicate task na bane.
 
+- [ ] **KI-15 · Chrome PDF download par Save As aur PakDM Capture dono khul jaate hain**
+  - **User report · P2 se P0** — Windows par ek PDF download karte waqt Chrome ka `Save As` aur PakDM ka pehla `Capture / Details` dialog ek saath nazar aaye. Yeh Start ke baad wale progress popup se alag masla hai. Do files save hone ka evidence nahi mila.
+  - **Mahaul** — Chrome 159.0.8154.113, installed PakDM Companion 1.7.6 (MV3), app baseline 1.7.5. Last-used Chrome profile mein `Ask where to save each file` explicitly set nahi mila. Incident ke waqt setting ki actual value aur click ka rasta confirm nahi hua. Live reproduction baqi hai.
+  - **Code mein kya mila** — [Extension](../extension/background.js) ka `onCreated` browser download ko foran pause karne ki koshish karta hai. `onDeterminingFilename` naam cache karke `suggest()` call karta hai. [PakDM](../lib/main.dart) Details kholta hai aur `PENDING_CAPTURE` mein user ke faislay ka intezar karta hai. Start par queue save confirm hone ke baad extension browser transfer cancel karti hai. [Chrome Downloads API](https://developer.chrome.com/docs/extensions/reference/api/downloads) mein pause ki kamyabi se yeh tasdeeq nahi hoti ke Save As band hai.
+  - **Mumkin wajah** — Chrome apni save location pooch sakta hai jab PakDM bhi confirmation maang raha ho. Original PDF save karte waqt Chromium ka [PDF viewer](https://github.com/chromium/chromium/blob/main/components/pdf/browser/pdf_document_helper.cc#L587-L599) `SaveFrame` use kar sakta hai, jahan [prompt explicitly request hota hai](https://github.com/chromium/chromium/blob/main/content/browser/web_contents/web_contents_impl.cc#L7339). Is liye setting OFF par bhi viewer ka case check karein.
+  - **Check A · Website ka direct PDF link** — Auto-capture aur PakDM Details ON rakh kar test PDF ka direct download link click karein. Chrome ki Ask setting OFF aur ON mein alag runs karein. Jab PakDM safely transfer le sakta ho to sirf PakDM Details aaye.
+  - **Check B · Chrome PDF Viewer** — Wohi PDF pehle Chrome tab mein kholein, phir viewer ka Download icon dabayen. Ask OFF aur ON dono par dekhein. Agar Chrome Save As sambhal raha ho to PakDM ka popup na khule. PDF file type ko har jagah capture se hatana hal nahi hai.
+  - **Check C · Doosre raste** — Right-click se `Download with PakDM`, browser ka `Save link as`, user bypass, excluded site, PakDM unavailable aur single-use link ko alag check karein. Chrome, Edge, Brave aur Firefox par Start, Cancel, queue save failure, timeout, browser restart aur doosre download manager ke saath bhi test karein.
+  - **Pass kab hoga** — Ek action par sirf ek dialog aaye. Start ke baad doosra progress popup na aaye, ek hi transfer chale aur ek hi final file bane. Capture fail ho to browser ka original transfer recover ho sake. Completed history safe rahe. Global browser settings khud na badlein.
+  - **Test record** — Har run mein browser/version, click ka rasta, Ask setting, popups ki tadaad aur khulne ki tarteeb, file kis app ne save ki aur file count likhein. Browser ki koi limitation mile to uska exact case khula rakhein. [Automated handoff tests](../test/extension_handoff_test.mjs) ke saath asli browser window mein bhi tasdeeq karein.
+
 ## P1 — Performance, recovery aur user ki settings
 
 - [ ] **KI-08 · Ek waqt mein ek video ka benchmark**
@@ -77,10 +88,6 @@ Har khula box ek masla, tajurba ya baqi jaanch hai. Har item ka **Check** batata
 ## P2 — Asal istemal ki jaanch aur release record
 
 Yeh checks [pichlay test record](NEXT_RELEASE_RESULTS.md) mein pending thay. Inhein current build par dobara dekhna hai. Automated test ka result aur physical observation alag likhein.
-
-- [ ] **KI-15 · Chrome, Edge, Brave aur Firefox mein ek hi download owner**
-  - **Check** — Har browser mein Save As ON aur OFF, PakDM available/unavailable, user bypass, Cancel, Start, timeout, browser restart aur doosre download manager ke saath check karein. Single-use link bhi shamil ho.
-  - **Expected** — Ya PakDM Details ya browser ka Save As. Dono aik saath na khulein. Start ke baad doosra progress popup, duplicate transfer ya completed browser history ka loss na ho. Browser ki koi limitation ho to uska exact case likhein.
 
 - [ ] **KI-16 · Social feed scroll aur Reel A → B**
   - **Check** — Chaaron browsers mein Facebook feed par A play karein, B tak scroll karein aur B ka button use karein. Separate Reel, same-page navigation, iframe aur multiple visible videos bhi dekhein.
