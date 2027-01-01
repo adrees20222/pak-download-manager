@@ -1176,13 +1176,20 @@ class MediaService {
     if (audioOnly) {
       return res.formats.last;
     }
-    for (final f in res.formats) {
-      final h = int.tryParse(RegExp(r'(\d+)p').firstMatch(f.label)?.group(1) ?? '');
-      if (h != null && h <= maxHeight) {
-        return f;
+    return atOrBelowHeight(res.formats, maxHeight);
+  }
+
+  static MediaFormatOption? atOrBelowHeight(List<MediaFormatOption> formats, int ceiling) {
+    MediaFormatOption? best;
+    var height = 0;
+    for (final format in formats) {
+      final h = int.tryParse(RegExp(r'(\d+)p').firstMatch(format.label)?.group(1) ?? '') ?? 0;
+      if (h > height && h <= ceiling) {
+        best = format;
+        height = h;
       }
     }
-    return res.formats.first;
+    return best;
   }
 
   static Future<MediaInspectionResult> _inspectTikTok(String url) async {

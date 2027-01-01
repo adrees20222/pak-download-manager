@@ -251,6 +251,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
       }
 
       final nextSession = PlaylistSession(
+        sessionId: generateTaskUuid(),
         playlistUrl: rawUrl,
         playlistId: listId,
         title: res.title,
@@ -432,6 +433,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
           it.title.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_').trim();
       final name = s.numberPrefix ? '$numStr - $cleanTitle.$ext' : '$cleanTitle.$ext';
       return {
+        'playlistEntryKey': s.queueKey(it),
         'url': it.url,
         'filename': name,
         'ytDlpFormat': _ytDlpFormatFor(s, override: it.formatOverride),
@@ -450,12 +452,11 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     var acceptedTotal = 0;
     var failedTotal = 0;
     String? lastError;
-    final acceptedUrls = <String>{};
+    final acceptedKeys = <String>{};
     try {
       for (var c = 0; c < chunks.length; c++) {
         final chunk = chunks[c];
         final res = await widget.controller.addDownloadsBatchDurable(
-          batchKey: 'pl_${s.playlistId}_${DateTime.now().millisecondsSinceEpoch}_$c',
           entries: chunk,
           saveDir: targetDir,
           startPaused: schedulePaused,
@@ -474,13 +475,12 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
         }
         for (var i = 0; i < chunk.length; i++) {
           if (!failedSet.contains(i)) {
-            final u = chunk[i]['url']?.toString();
-            if (u != null && u.isNotEmpty) acceptedUrls.add(u);
+            acceptedKeys.add(chunk[i]['playlistEntryKey'] as String);
           }
         }
       }
     } catch (e) {
-      failedTotal += (entries.length - acceptedTotal).clamp(1, entries.length);
+      failedTotal = entries.length - acceptedTotal;
       lastError = e.toString();
     } finally {
       if (mounted) {
@@ -497,7 +497,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     // retry the remaining failed items without creating duplicates.
     if (failedTotal > 0 || acceptedTotal == 0) {
       final updatedItems = s.items.map((item) {
-        if (acceptedUrls.contains(item.url)) {
+        if (acceptedKeys.contains(s.queueKey(item))) {
           return item.copyWith(selected: false);
         }
         return item;

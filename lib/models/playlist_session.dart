@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
+import 'download_item.dart' show generateTaskUuid;
 
 enum PlaylistAvailabilityState {
   available,
@@ -184,6 +186,7 @@ class PlaylistSessionItem {
 
 /// Durable playlist session persisted across app restarts.
 class PlaylistSession {
+  final String sessionId;
   final String playlistUrl;
   final String playlistId;
   final String title;
@@ -202,6 +205,7 @@ class PlaylistSession {
   final List<PlaylistSessionItem> items;
 
   const PlaylistSession({
+    this.sessionId = '',
     required this.playlistUrl,
     required this.playlistId,
     required this.title,
@@ -235,6 +239,7 @@ class PlaylistSession {
     List<PlaylistSessionItem>? items,
   }) {
     return PlaylistSession(
+      sessionId: sessionId,
       playlistUrl: playlistUrl,
       playlistId: playlistId,
       title: title,
@@ -254,10 +259,17 @@ class PlaylistSession {
     );
   }
 
+  // Keep repeated URLs distinct, even when a failed batch is split differently.
+  String queueKey(PlaylistSessionItem item) => sha256.convert(utf8.encode(jsonEncode([
+    sessionId, playlistId, item.identity.key, item.index,
+    activeFormatProfile, item.formatOverride, embedSubtitles, embedAudioTags,
+  ]))).toString();
+
   String get activeFormatProfile =>
       isAudioMode ? audioFormat : '${videoContainer}_$videoQuality';
 
   Map<String, dynamic> toJson() => {
+        'sessionId': sessionId,
         'playlistUrl': playlistUrl,
         'playlistId': playlistId,
         'title': title,
@@ -292,6 +304,7 @@ class PlaylistSession {
         }
       }
       return PlaylistSession(
+        sessionId: map['sessionId']?.toString().isNotEmpty == true ? map['sessionId'].toString() : generateTaskUuid(),
         playlistUrl: map['playlistUrl']?.toString() ?? '',
         playlistId: map['playlistId']?.toString() ?? '',
         title: map['title']?.toString() ?? 'Playlist',

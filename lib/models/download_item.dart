@@ -281,6 +281,7 @@ class DownloadItem {
   String? finalPath;
   String? playlistId;
   String? playlistTitle;
+  final String? playlistEntryKey;
   String? videoId;
   bool embedSubtitles;
   bool embedAudioTags;
@@ -347,6 +348,7 @@ class DownloadItem {
     this.finalPath,
     this.playlistId,
     this.playlistTitle,
+    this.playlistEntryKey,
     this.videoId,
     this.embedSubtitles = false,
     this.embedAudioTags = false,
@@ -474,6 +476,7 @@ class DownloadItem {
       'finalPath': finalPath,
       'playlistId': playlistId,
       'playlistTitle': playlistTitle,
+      if (playlistEntryKey != null) 'playlistEntryKey': playlistEntryKey,
       'videoId': videoId,
       if (embedSubtitles) 'embedSubtitles': true,
       if (embedAudioTags) 'embedAudioTags': true,
@@ -551,6 +554,7 @@ class DownloadItem {
       error: json['error']?.toString(),
       finalPath: json['finalPath']?.toString(),
       playlistId: json['playlistId']?.toString(),
+      playlistEntryKey: json['playlistEntryKey']?.toString(),
       playlistTitle: json['playlistTitle']?.toString(),
       videoId: json['videoId']?.toString(),
       embedSubtitles: json['embedSubtitles'] as bool? ?? false,

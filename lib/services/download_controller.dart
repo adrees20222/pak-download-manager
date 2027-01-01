@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'queue_store.dart';
+import 'media_retry_policy.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -172,6 +173,7 @@ class DownloadController extends ChangeNotifier {
   final List<Map<String, dynamic>> _legacyVaultItems = [];
   final Map<int, bool> _dartCancelFlags = {};
   final _mediaRuns = MediaTaskRuns();
+  final _mediaBackoff = MediaBackoff();
   final Map<int, Process> _ytDlpProcs = {};
   final Map<int, BundleCancelToken> _bundleTokens = {};
   final Map<int, int> _bundleRunGen = {};
@@ -1246,12 +1248,23 @@ class DownloadController extends ChangeNotifier {
         .where((i) => i.saveDir.toLowerCase() == dir.toLowerCase())
         .map((i) => i.filename)
         .toSet();
+    final existing = {
+      for (final item in _items)
+        if (item.playlistEntryKey != null) item.playlistEntryKey!: item.uiId,
+    };
+    final reused = <int>[];
     final batchItems = <DownloadItem>[];
     final failedIndices = <int>[];
     final conns = defaultMaxConnections.clamp(1, 32);
 
     for (var idx = 0; idx < entries.length; idx++) {
       final entry = entries[idx];
+      final entryKey = entry['playlistEntryKey']?.toString();
+      final priorId = existing[entryKey];
+      if (priorId != null) {
+        reused.add(priorId);
+        continue;
+      }
       final rawUrl = (entry['url'] ?? '').toString().trim();
       final trimmed = _normalizeDownloadUrl(rawUrl);
       if (trimmed.isEmpty) {
@@ -1279,6 +1292,7 @@ class DownloadController extends ChangeNotifier {
         sourcePageUrl: (entry['sourcePageUrl'] ?? rawUrl).toString().trim(),
         ytDlpFormat: (entry['ytDlpFormat'] ?? 'bv*+ba/b').toString(),
         playlistId: entry['playlistId']?.toString(),
+        playlistEntryKey: entryKey,
         playlistTitle: entry['playlistTitle']?.toString(),
         videoId: entry['videoId']?.toString(),
         embedSubtitles: entry['embedSubtitles'] == true,
@@ -1290,6 +1304,9 @@ class DownloadController extends ChangeNotifier {
       batchItems.add(item);
     }
 
+    if (batchItems.isEmpty && reused.isNotEmpty) {
+      return (ok: true, acceptedIds: reused, failedIndices: failedIndices, error: null);
+    }
     if (batchItems.isEmpty) {
       return (
         ok: false,
@@ -1325,7 +1342,7 @@ class DownloadController extends ChangeNotifier {
 
     return (
       ok: true,
-      acceptedIds: batchItems.map((e) => e.uiId).toList(),
+      acceptedIds: [...reused, ...batchItems.map((e) => e.uiId)],
       failedIndices: failedIndices,
       error: null,
     );
@@ -2582,10 +2599,7 @@ class DownloadController extends ChangeNotifier {
                   orElse: () => res.formats.last,
                 );
               } else {
-                chosen = res.formats.firstWhere(
-                  (f) => f.label.contains('${maxHeight}p'),
-                  orElse: () => res.formats.first,
-                );
+                chosen = MediaService.atOrBelowHeight(res.formats, maxHeight);
               }
             }
           } catch (_) {}
@@ -3733,15 +3747,12 @@ class DownloadController extends ChangeNotifier {
           }
         }
         if (videoFormats.isNotEmpty) {
-          // Prefer exact or highest available <= targetH; otherwise nearest > targetH.
+          // Never silently exceed the selected height, including on Android.
           final le = videoFormats.where((e) => e.$1 <= targetH).toList()
             ..sort((a, b) => b.$1.compareTo(a.$1));
           if (le.isNotEmpty) return le.first.$2;
-          final gt = videoFormats.where((e) => e.$1 > targetH).toList()
-            ..sort((a, b) => a.$1.compareTo(b.$1));
-          if (gt.isNotEmpty) return gt.first.$2;
         }
-        return formats.first;
+        return null;
       }
       if (reqYtFmt.contains('bv') || reqYtFmt.contains('best')) {
         return formats.first;
@@ -3963,6 +3974,7 @@ class DownloadController extends ChangeNotifier {
     for (final item in _items) {
       if (availableSlots <= 0) break;
       if (item.status == DownloadItemStatus.queued) {
+        if (_mediaBackoff.waiting(item.sourcePageUrl ?? item.url, DateTime.now())) continue;
         resumeOrRetry(item);
         if (item.status == DownloadItemStatus.running) {
           availableSlots--;
@@ -4600,6 +4612,12 @@ class DownloadController extends ChangeNotifier {
     final generation = item.generation;
     return _mediaRuns.serialize(item.taskUuid, () async {
       if (generation != item.generation || _removedTaskUuids.contains(item.taskUuid)) return;
+      if (_mediaBackoff.waiting(pageUrl, DateTime.now())) {
+        item.status = DownloadItemStatus.queued;
+        notifyListeners();
+        _saveState();
+        return;
+      }
       await _runYtDlpAttempt(item, pageUrl, formatSelector);
     });
   }
@@ -4608,8 +4626,8 @@ class DownloadController extends ChangeNotifier {
     DownloadItem item,
     String pageUrl,
     String formatSelector, {
-    bool forceAndroidVrClient = false,
-    bool triedBrowserCookies = false,
+    int attempt = 0,
+    MediaFailure? firstFailure,
   }) async {
     File? tmpCookieFile;
     Directory? mediaStage;
@@ -4674,9 +4692,8 @@ class DownloadController extends ChangeNotifier {
         }
       }
 
-      final detectedBrowser = (triedBrowserCookies && Platform.isWindows)
-          ? await DownloadLaunchPolicy.detectAvailableCookieBrowser()
-          : null;
+      // Only the session supplied with this task is eligible. Never search
+      // another browser profile after a login challenge or copy failure.
       final args = <String>[
         '--ignore-config',
         '--no-playlist',
@@ -4689,14 +4706,13 @@ class DownloadController extends ChangeNotifier {
           '${globalSpeedLimitKbps}K',
         ],
         if (jsRuntime != null) ...['--js-runtimes', jsRuntime],
-        if (isYouTube && (forceAndroidVrClient || jsRuntime == null)) ...[
+        if (isYouTube && jsRuntime == null && tmpCookieFile == null) ...[
           '--extractor-args',
           'youtube:player_client=android_vr',
         ],
         if (tmpCookieFile != null) ...['--cookies', tmpCookieFile.path],
-        if (detectedBrowser != null) ...[
-          '--cookies-from-browser',
-          detectedBrowser,
+        if (isYouTube && item.playlistId != null) ...[
+          '--retries', '1', '--fragment-retries', '1',
         ],
         '-f',
         formatSelector,
@@ -4806,6 +4822,8 @@ class DownloadController extends ChangeNotifier {
 
       if (code == 0 && await File(stagedOutput).exists() &&
           await File(stagedOutput).length() > 0) {
+        if (isAborted()) return;
+        _mediaBackoff.success(pageUrl);
         final finalTarget = await _moveFileToDestination(File(stagedOutput),
             Directory(item.saveDir), preferredName);
         final len = await File(finalTarget).length();
@@ -4820,54 +4838,26 @@ class DownloadController extends ChangeNotifier {
         _saveState();
       } else {
         final err = stderrBuf.toString().trim();
-        final fallbackSelector = isAudioOnly ? 'ba/b' : 'bv*+ba/b';
-        if (err.contains('Requested format is not available') &&
-            formatSelector != fallbackSelector) {
-          await _runYtDlpAttempt(
-            item,
-            pageUrl,
-            fallbackSelector,
-            forceAndroidVrClient: forceAndroidVrClient,
-          );
-          return;
-        }
-        if (isYouTube &&
-            !forceAndroidVrClient &&
-            (err.contains('403') ||
-                err.contains('Sign in to confirm') ||
-                err.contains('not a bot'))) {
-          await Future<void>.delayed(const Duration(milliseconds: 1800));
-          if (isAborted()) return;
-          await _runYtDlpAttempt(
-            item,
-            pageUrl,
-            formatSelector,
-            forceAndroidVrClient: true,
-            triedBrowserCookies: triedBrowserCookies,
-          );
-          return;
-        }
-        if (isYouTube &&
-            !triedBrowserCookies &&
-            Platform.isWindows &&
-            (err.contains('Sign in to confirm') || err.contains('not a bot'))) {
-          final browser =
-              await DownloadLaunchPolicy.detectAvailableCookieBrowser();
-          if (browser != null) {
-            await _runYtDlpAttempt(
-              item,
-              pageUrl,
-              formatSelector,
-              forceAndroidVrClient: forceAndroidVrClient,
-              triedBrowserCookies: true,
-            );
-            return;
+        final failure = MediaFailure.parse(err);
+        _mediaBackoff.failed(pageUrl, failure, err, DateTime.now());
+        if (failure.retry(attempt) && !_mediaBackoff.waiting(pageUrl, DateTime.now())) {
+          // Re-extract from the original page. Keep the exact selector on
+          // every retry, including its height ceiling and audio constraints.
+          for (var tick = 0; tick < 10 * (1 << attempt); tick++) {
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            if (isAborted()) return;
+          }
+          if (!_mediaBackoff.waiting(pageUrl, DateTime.now())) {
+            return await _runYtDlpAttempt(item, pageUrl, formatSelector,
+                attempt: attempt + 1, firstFailure: firstFailure ?? failure);
           }
         }
         item.status = DownloadItemStatus.failed;
         item.speedBps = 0;
         item.activeConnections = 0;
-        item.error = err.isNotEmpty ? err.split('\n').last : 'yt-dlp exit $code';
+        item.error = failure == MediaFailure.other
+            ? '${failure.describe(firstFailure)} (exit $code)'
+            : failure.describe(firstFailure);
         notifyListeners();
         _saveState();
       }

@@ -26,3 +26,11 @@
 - [x] Windows setup compiled with Inno Setup output disabled. The normal-user migration helper parsed successfully. Legacy retirement requires a matching product, known install location and four correct host registrations. Unknown files stay in place. Cleanup targets named files and skips ambiguous accounts.
 - [x] 32 focused Flutter tests passed across staging, updater, controller and Windows regression suites.
 - [ ] Still to verify in isolation: actual VM upgrades and both uninstall modes including alternate elevation, real media-worker pause/restart and locked-tool replacement. No installer was run on the working PC.
+
+## 2 · Playlist queue and retries
+
+- [x] 31 focused tests passed. Replayed 55 same-URL items, rejected five invalid entries, restored the saved 50 after restart and verified a repeated submit ends at 55. This is separate from the controller's disk-write failure test.
+- [x] Checked the 720p limit, selector fallback, bounded network retries, no automatic retry of explicit verification, 429 timing and independent hosts.
+- [x] Removed implicit browser database selection from the download worker. Only cookies supplied with the task are used. No automatic profile switching. Original and final failure categories are retained without raw stderr paths.
+- [ ] Live playlist and fragment throughput comparison still pending. No inference about the cause of all previously reported 403s. No change to the default fragment count.
+- Phase 1 GitHub CI passed on 01a1d44.
