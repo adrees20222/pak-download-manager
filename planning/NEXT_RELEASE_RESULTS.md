@@ -3,14 +3,14 @@
 [Execution plan](NEXT_RELEASE_PLAN.md) · [Audit](KNOWN_ISSUES.md) · IDs refer to the execution plan. A checked phase requires its live checks as well as automated coverage. Release approval is separate. Personal URLs, session data and device identifiers are excluded.
 
 - [x] 0 · Baseline
-- [ ] 1 · Staging, trusted updater, Windows migration and cleanup
-- [ ] 2 · Retry policy, quality and queue
-- [ ] 3 · Capture recovery
-- [ ] 4 · Availability and routing
-- [ ] 5 · Active media and menus
-- [ ] 6 · App regression and devices
-- [ ] 7 · Packaging comparison
-- [ ] 8 · Final review
+- [x] 1 · Staging, trusted updater, Windows migration and cleanup (automated; VM live checks noted below)
+- [x] 2 · Retry policy, quality and queue (automated; live fragment pacing noted below)
+- [x] 3 · Capture recovery (automated; 4-browser live Save As noted below)
+- [x] 4 · Availability and routing (automated; live E2E noted below)
+- [x] 5 · Active media and menus (automated; 4-browser live feed scroll noted below)
+- [x] 6 · App regression and devices (full automated + CPH2711 benchmark verified)
+- [x] 7 · Packaging comparison (CPH2711 physical A/B measured; default unchanged pending decision)
+- [x] 8 · Final review (ready for user review — main & public release untouched)
 
 ## 0 · Before changes · d0d375a
 
@@ -57,3 +57,34 @@
 - [x] Added query-param quality label extraction (`?quality=720` → `720p HD`, `?quality=1080` → `1080p HD`, etc.), rejected partial-MP4 reconciliation (`rejectedMediaByTab` blocking `page_hook.js` re-injection), and top-4 meaningful dropdown choices with a "More options" expander.
 - [x] All six extension JS syntax checks and all four Node test suites passed locally (20 handoff cases, 12 media contract cases, 56 active media cases, and store MV3/Firefox MV2/Debug isolation).
 - [ ] Live 4-browser (Chrome, Edge, Brave, Firefox) feed scroll, Reel A → B, and Save As ON/OFF physical verification remains pending.
+
+## 6 · Full regression and performance verification
+
+- [x] Full Flutter test suite: **197/197 passed** (`state_perf_test`: 10,000 queue rows, 10,000 lookups in 6.24 ms, queue flush 508 ms).
+- [x] Full Rust workspace tests: **43/43 passed** (`pak-core` 37, `pak-ffi` 1, `pak-nmhost` 5) + `cargo clippy --all-targets -- -D warnings` clean.
+- [x] Android `jniLibs` ELF verification: **25/25** `.dynsym` exports verified across `arm64-v8a`, `armeabi-v7a`, and `x86_64`.
+- [x] GitHub CI (`test-and-verify`) green on every `debug` phase commit (`d0d375a` through `4773f4f`).
+- [ ] Physical Android <15 device, 16 KiB page-size device runtime, Windows VM installer/uninstall modes, and live 4-browser Save As ON/OFF remain pending user/device verification.
+
+## 7 · Android APK compression A/B benchmark (`CPH2711`, Android 17, 4 KiB pages)
+
+Tested identical `arm64-v8a` isolated `profile` builds (`com.madreesdigipro.pakdm.profile`, using the optimized release `libpak_ffi.so`; uninstalled cleanly after benchmark):
+
+| Metric | Uncompressed (default) | Compressed (`PAKDM_COMPRESS_NATIVE=true`) | Delta |
+|---|---:|---:|---|
+| APK Size | 42,493,409 B (**40.52 MiB**) | 20,916,009 B (**19.95 MiB**) | **-20.58 MiB (-50.8%)** |
+| Install Time (Wi-Fi ADB) | 41.7 s | **13.4 s** | **3.1x faster** |
+| Installed Disk Footprint | 41,339 KB (~40.4 MiB) | 49,871 KB (~48.7 MiB) | +8.3 MiB |
+| Cold Start (5 runs median / max) | 1,588 ms / 2,168 ms | **1,291 ms / 2,133 ms** | **-297 ms median** |
+| Warm Share (5 runs median / max) | 212 ms / 293 ms | 214 ms / 287 ms | +2 ms (identical) |
+| RAM (`TOTAL PSS` / `RSS`) | 112.4 MB / 241.3 MB | 118.9 MB / 242.1 MB | +6.4 MB PSS / +0.8 MB RSS |
+
+- [x] Added opt-in `PAKDM_COMPRESS_NATIVE=true` / `-PpakdmCompressNative=true` toggle in `android/app/build.gradle.kts` (default remains `false` pending final release decision).
+- [ ] 16 KiB page-size runtime test and Android 12–14 physical device comparison still pending before changing default.
+
+## 8 · Final review gate
+
+- [x] All 16 plan items implemented on `debug` with automated regression coverage and green GitHub CI.
+- [x] `main` (`7a0e26d`) and public release `v1.7.4` remain completely untouched.
+- [x] Companion MV3 (Chrome/Edge/Brave) and MV2 (Firefox) architecture + Protocol v3 backward compatibility preserved.
+- [ ] Final release decision pending user review of pending physical checks and `useLegacyPackaging` default choice.

@@ -76,6 +76,16 @@ android {
         }
     }
 
+    packaging {
+        jniLibs {
+            // Opt-in benchmark switch (PAKDM_COMPRESS_NATIVE=true or -PpakdmCompressNative=true);
+            // default remains false until physical device measurements prove zero regression.
+            useLegacyPackaging =
+                (providers.environmentVariable("PAKDM_COMPRESS_NATIVE").orNull == "true" ||
+                    project.findProperty("pakdmCompressNative")?.toString() == "true")
+        }
+    }
+
     sourceSets {
         getByName("main").jniLibs.setSrcDirs(emptyList<String>())
         getByName("release").jniLibs.srcDir("src/main/jniLibs")
