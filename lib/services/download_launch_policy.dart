@@ -155,3 +155,19 @@ class DownloadLaunchPolicy {
     } catch (_) {}
   }
 }
+
+/// One staging owner per task, including the time spent closing the process.
+/// An old generation may finish after a quick Pause -> Resume.
+class MediaTaskRuns {
+  final _tails = <String, Future<void>>{};
+
+  Future<void> serialize(String id, Future<void> Function() action) {
+    final prior = _tails[id] ?? Future<void>.value();
+    late final Future<void> next;
+    next = prior.catchError((Object _) {}).then((_) => action()).whenComplete(() {
+      if (identical(_tails[id], next)) _tails.remove(id);
+    });
+    _tails[id] = next;
+    return next;
+  }
+}

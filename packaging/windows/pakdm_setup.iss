@@ -48,6 +48,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "Start Pak Download Manager automatically when Windows starts"; GroupDescription: "Startup Options:"
 
 [Files]
+Source: "retire_legacy.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.WebView2*,*.pdb,*.log,kernel_blob.bin"
 ; Extension is distributed via official browser stores (1-click auto-prompt keys below).
 #if FileExists("vc_redist.x64.exe")
@@ -183,25 +184,90 @@ begin
   PsCmd := '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
     '$p=''' + AppDir + '''; ' +
     'Get-CimInstance Win32_Process | Where-Object { ' +
-    '$_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) ' +
+    '$_.ExecutablePath -and ([IO.Path]::GetDirectoryName($_.ExecutablePath) -eq $p) -and ([IO.Path]::GetFileName($_.ExecutablePath) -in @(''pak_download_manager.exe'',''pak-nmhost.exe'')) ' +
     '} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-procedure CleanupLegacyAppDataUninstallEntry;
+// A different elevation account is never an implicit choice of profile.
+function SameInteractiveAccount: Boolean;
 var
-  LegacySubkey: String;
-  LegacyDir: String;
+  ExitCode: Integer;
 begin
-  // Migrate from pre-v1.7.4 per-user AppData installs cleanly so Add/Remove
-  // Programs shows a single unified entry while preserving user data & downloads.
-  LegacySubkey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3B9A12-4D7E-4C1A-9E2B-1A2B3C4D5E6F}_is1';
-  if RegQueryStringValue(HKCU, LegacySubkey, 'InstallLocation', LegacyDir) then
-  begin
-    if CompareText(RemoveBackslashUnlessRoot(LegacyDir), RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0 then
-    begin
-      RegDeleteKeyIncludingSubkeys(HKCU, LegacySubkey);
-    end;
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "$ErrorActionPreference=''Stop''; ' +
+    '$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; ' +
+    '$session=(Get-Process -Id $PID).SessionId; ' +
+    '$shell=Get-CimInstance Win32_Process | Where-Object { $_.Name -eq ''explorer.exe'' -and $_.SessionId -eq $session } | Select-Object -First 1; ' +
+    'if ($shell -and (Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid).Sid -eq $me) { exit 0 }; exit 1"',
+    '', SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+end;
+
+function AttributesOf(Path: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function SafeDirectory(Path: String): Boolean;
+begin
+  Result := DirExists(Path) and ((AttributesOf(Path) and $400) = 0);
+end;
+
+procedure RemoveOwnedFile(Root, Name: String);
+var
+  Path: String;
+begin
+  Path := AddBackslash(Root) + Name;
+  if SafeDirectory(Root) and FileExists(Path) and ((AttributesOf(Path) and $400) = 0) then
+    if not DeleteFile(Path) then Log('PakDM could not remove ' + Name);
+end;
+
+procedure CleanReleaseProfile;
+var
+  Root, Stage, Subdir: String;
+  Item, Part: TFindRec;
+begin
+  // Never delete a shared parent, an isolated debug/profile subfolder or Downloads.
+  Root := ExpandConstant('{userappdata}\pak_download_manager');
+  RemoveOwnedFile(Root, 'ipc_token');
+  RemoveOwnedFile(Root, 'paired_extension_ids.json');
+  RemoveOwnedFile(Root, 'com.pakdm.host.chromium.json');
+  RemoveOwnedFile(Root, 'com.pakdm.host.firefox.json');
+  if not SafeDirectory(ExpandConstant('{userappdata}\com.pakdm')) then exit;
+  Root := ExpandConstant('{userappdata}\com.pakdm\pak_download_manager');
+  if not SafeDirectory(Root) then exit;
+  RemoveOwnedFile(Root, 'downloads_ui.json');
+  RemoveOwnedFile(Root, 'downloads_ui.json.bak');
+  RemoveOwnedFile(Root, 'pakdm_engine.db');
+  RemoveOwnedFile(Root, 'pakdm_engine.db-wal');
+  RemoveOwnedFile(Root, 'pakdm_engine.db-shm');
+  RemoveOwnedFile(Root, 'protected_secrets.vault');
+  RemoveOwnedFile(Root, 'vault_lock.json');
+  RemoveOwnedFile(Root, 'browser_bookmarks.json');
+  RemoveOwnedFile(Root, 'playlist_session.json');
+  RemoveOwnedFile(Root, 'element_rules.json');
+  RemoveOwnedFile(Root + '\adblock_cache', 'adblock_rules.dat');
+  RemoveOwnedFile(Root + '\adblock_cache', 'adblock_remote_rules.txt');
+  Stage := Root + '\media_stage';
+  if SafeDirectory(Stage) and FindFirst(Stage + '\*', Item) then
+  try
+    repeat
+      Subdir := Stage + '\' + Item.Name;
+      if (Item.Name <> '.') and (Item.Name <> '..') and SafeDirectory(Subdir) then
+      begin
+        if FindFirst(Subdir + '\*', Part) then
+        try
+          repeat
+            if (CompareText(ExtractFileExt(Part.Name), '.part') = 0) or
+               (CompareText(ExtractFileExt(Part.Name), '.ytdl') = 0) then
+              RemoveOwnedFile(Subdir, Part.Name);
+          until not FindNext(Part);
+        finally
+          FindClose(Part);
+        end;
+        RemoveDir(Subdir);
+      end;
+    until not FindNext(Item);
+  finally
+    FindClose(Item);
   end;
 end;
 
@@ -216,7 +282,6 @@ begin
   if CurStep = ssPostInstall then
   begin
     WriteNativeHostManifests;
-    CleanupLegacyAppDataUninstallEntry;
 #if !FileExists("vc_redist.x64.exe")
     if NeedsVCRedist and (not WizardSilent) then
     begin
@@ -237,6 +302,8 @@ begin
 end;
 
 function InitializeUninstall(): Boolean;
+var
+  Choice: Integer;
 begin
   CleanUninstallRequested := False;
   Result := True;
@@ -244,43 +311,31 @@ begin
   begin
     // SAFETY (#01): Standard Uninstall is the safe default (NO). Clean Uninstall
     // is explicit opt-in (YES) with clear warning; downloaded files are ALWAYS safe.
-    if MsgBox(
+    Choice := MsgBox(
       'Do you also want a Clean Uninstall (remove PakDM settings, pending queue, caches, and temporary files)?' + #13#10#13#10 +
       '• Click NO for Standard Uninstall (recommended — keeps your settings & history for reinstall).' + #13#10 +
       '• Click YES for Clean Uninstall (incomplete download progress will be lost).' + #13#10#13#10 +
       'Note: Your completed downloaded files in Downloads are ALWAYS kept safe in both modes.',
       mbConfirmation,
-      MB_YESNO or MB_DEFBUTTON2
-    ) = IDYES then
+      MB_YESNOCANCEL or MB_DEFBUTTON2);
+    if Choice = IDCANCEL then begin Result := False; exit; end;
+    if Choice = IDYES then
     begin
       CleanUninstallRequested := True;
     end;
   end;
-  StopPakDmProcesses;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usUninstall then StopPakDmProcesses;
+  if (CurUninstallStep = usPostUninstall) and SameInteractiveAccount then
   begin
-    RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Google\Chrome\NativeMessagingHosts\com.pakdm.host');
-    RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Microsoft\Edge\NativeMessagingHosts\com.pakdm.host');
-    RegDeleteKeyIncludingSubkeys(HKLM, 'Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.pakdm.host');
-    RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Mozilla\NativeMessagingHosts\com.pakdm.host');
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Google\Chrome\NativeMessagingHosts\com.pakdm.host');
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Edge\NativeMessagingHosts\com.pakdm.host');
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.pakdm.host');
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Mozilla\NativeMessagingHosts\com.pakdm.host');
 
-    if CleanUninstallRequested then
-    begin
-      // SAFETY (#01): Only remove PakDM-owned per-user app-data & cache dirs
-      // (including production `%APPDATA%\pak_download_manager`).
-      // NEVER touch user Downloads, Documents, or other users' profiles.
-      DelTree(ExpandConstant('{localappdata}\Pak Download Manager'), True, True, True);
-      DelTree(ExpandConstant('{userappdata}\pak_download_manager'), True, True, True);
-      DelTree(ExpandConstant('{userappdata}\com.madreesdigipro\pak_download_manager'), True, True, True);
-      DelTree(ExpandConstant('{localappdata}\com.madreesdigipro\pak_download_manager'), True, True, True);
-    end;
+    if CleanUninstallRequested then CleanReleaseProfile;
   end;
 end;

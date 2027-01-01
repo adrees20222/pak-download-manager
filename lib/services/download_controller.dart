@@ -171,6 +171,7 @@ class DownloadController extends ChangeNotifier {
   /// never shown as broken ordinary downloads and never discarded on save.
   final List<Map<String, dynamic>> _legacyVaultItems = [];
   final Map<int, bool> _dartCancelFlags = {};
+  final _mediaRuns = MediaTaskRuns();
   final Map<int, Process> _ytDlpProcs = {};
   final Map<int, BundleCancelToken> _bundleTokens = {};
   final Map<int, int> _bundleRunGen = {};
@@ -3912,7 +3913,8 @@ class DownloadController extends ChangeNotifier {
       unawaited(SecretVaultService.shared.deleteSecret(item.protectedUrlRef));
       item.protectedUrlRef = null;
     }
-    unawaited(DownloadLaunchPolicy.deleteTaskStageDir(item.taskUuid));
+    unawaited(_mediaRuns.serialize(item.taskUuid,
+        () => DownloadLaunchPolicy.deleteTaskStageDir(item.taskUuid)));
     if (deleteFileFromDisk) {
       final ownedRoot = Directory(item.saveDir).absolute.path.toLowerCase();
       final targets = <String>{
@@ -4002,7 +4004,8 @@ class DownloadController extends ChangeNotifier {
     for (final item in _items.toList()) {
       removeItem(item, deleteFileFromDisk: deleteFiles);
     }
-    unawaited(DownloadLaunchPolicy.deleteAllMediaStages());
+    // Each removed task queues its own cleanup after the last writer exits.
+    // A global asynchronous sweep can race a newly added task.
   }
 
   /// Retries selected failed downloads (or all failed if [selected] is null),
@@ -4593,6 +4596,15 @@ class DownloadController extends ChangeNotifier {
   }
 
   Future<void> _startYtDlpDownload(
+      DownloadItem item, String pageUrl, String formatSelector) {
+    final generation = item.generation;
+    return _mediaRuns.serialize(item.taskUuid, () async {
+      if (generation != item.generation || _removedTaskUuids.contains(item.taskUuid)) return;
+      await _runYtDlpAttempt(item, pageUrl, formatSelector);
+    });
+  }
+
+  Future<void> _runYtDlpAttempt(
     DownloadItem item,
     String pageUrl,
     String formatSelector, {
@@ -4739,6 +4751,7 @@ class DownloadController extends ChangeNotifier {
       _ytDlpProcs[item.uiId] = proc;
       if (isAborted()) {
         _killYtDlpProcessTree(item.uiId);
+        await proc.exitCode;
         return;
       }
       item.activeConnections = 1;
@@ -4810,7 +4823,7 @@ class DownloadController extends ChangeNotifier {
         final fallbackSelector = isAudioOnly ? 'ba/b' : 'bv*+ba/b';
         if (err.contains('Requested format is not available') &&
             formatSelector != fallbackSelector) {
-          await _startYtDlpDownload(
+          await _runYtDlpAttempt(
             item,
             pageUrl,
             fallbackSelector,
@@ -4825,7 +4838,7 @@ class DownloadController extends ChangeNotifier {
                 err.contains('not a bot'))) {
           await Future<void>.delayed(const Duration(milliseconds: 1800));
           if (isAborted()) return;
-          await _startYtDlpDownload(
+          await _runYtDlpAttempt(
             item,
             pageUrl,
             formatSelector,
@@ -4841,7 +4854,7 @@ class DownloadController extends ChangeNotifier {
           final browser =
               await DownloadLaunchPolicy.detectAvailableCookieBrowser();
           if (browser != null) {
-            await _startYtDlpDownload(
+            await _runYtDlpAttempt(
               item,
               pageUrl,
               formatSelector,
@@ -4860,6 +4873,7 @@ class DownloadController extends ChangeNotifier {
       }
     } catch (e) {
       _ytDlpProcs.remove(item.uiId);
+      if (isAborted()) return;
       item.status = DownloadItemStatus.failed;
       item.speedBps = 0;
       item.activeConnections = 0;
@@ -4867,7 +4881,10 @@ class DownloadController extends ChangeNotifier {
       notifyListeners();
       _saveState();
     } finally {
-      if (mediaStage != null) {
+      // SAFETY: a stopped worker still owns a resumable partial. Explicit
+      // removal queues cleanup after this worker has closed its file handles.
+      if (mediaStage != null && (item.status == DownloadItemStatus.completed ||
+          _removedTaskUuids.contains(item.taskUuid))) {
         try { await mediaStage.delete(recursive: true); } catch (_) {}
       }
       if (tmpCookieFile != null) {

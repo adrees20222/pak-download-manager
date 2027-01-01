@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'media_tool_update.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -951,40 +952,8 @@ class MediaService {
     return MediaInspectionResult(title: title, formats: formats);
   }
 
-  static Future<String> installOrUpdateYtDlp() async {
-    final dir = await toolsDir();
-    const assetName = 'yt-dlp.exe';
-    const targetName = 'yt-dlp.exe';
-    final target = File('${dir.path}${Platform.pathSeparator}$targetName');
-    final part = File('${target.path}.part');
-
-    final uri = Uri.parse(
-        'https://github.com/yt-dlp/yt-dlp/releases/latest/download/$assetName');
-    final client = http.Client();
-    IOSink? sink;
-    try {
-      final streamed = await client.send(http.Request('GET', uri));
-      if (streamed.statusCode != 200) {
-        throw HttpException('Failed to download yt-dlp: HTTP ${streamed.statusCode}');
-      }
-      sink = part.openWrite();
-      await for (final chunk in streamed.stream) {
-        sink.add(chunk);
-      }
-      await sink.flush();
-      await sink.close();
-      sink = null;
-      if (await target.exists()) await target.delete();
-      await part.rename(target.path);
-      if (!Platform.isWindows) {
-        await Process.run('chmod', ['+x', target.path]);
-      }
-      return target.path;
-    } finally {
-      await sink?.close();
-      client.close();
-    }
-  }
+  static Future<String> installOrUpdateYtDlp() async =>
+      MediaToolUpdate.install(await toolsDir());
 
   static String _normalizeYouTubeUrl(String url, {bool allowPlaylist = false}) {
     final c = classifyYouTubeUrl(url);

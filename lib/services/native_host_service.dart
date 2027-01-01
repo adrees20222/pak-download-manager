@@ -183,6 +183,21 @@ class NativeHostService {
       }
     }
 
+    // Migration is per-user. Never run a legacy uninstaller from elevated setup.
+    if (Platform.isWindows && !AppProfile.isIsolatedTestProfile) {
+      final oldExe = File('${Platform.environment['LOCALAPPDATA']}\\Programs\\Pak Download Manager\\pak_download_manager.exe');
+      final helper = File('${File(Platform.resolvedExecutable).parent.path}\\retire_legacy.ps1');
+      if (await oldExe.exists() && await helper.exists()) {
+        try {
+          await Process.run(
+            '${Platform.environment['SystemRoot']}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-File', helper.path],
+          );
+        } on ProcessException {
+          // If local policy prevents migration, keep the legacy install intact.
+        }
+      }
+    }
     return (
       ok: true,
       message: ids.isNotEmpty

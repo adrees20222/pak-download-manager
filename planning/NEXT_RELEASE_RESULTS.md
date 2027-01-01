@@ -18,3 +18,11 @@
 - Reproduced a missing regression using the handoff suite’s browser mock. After successful cancel, a failed second search returned success and issued an erase for the simulated download. No real history was touched.
 - Review confirmed unconditional worker staging cleanup, no verification before yt-dlp replacement, a broad installer path prefix and URL-only batch success tracking. These are code findings. Physical data loss was not assumed.
 - ADB recognised a CPH2711 running Android 17 with 4096-byte pages and the isolated debug package. Older Android and a 16 KiB environment require separate runs.
+
+## 1 · Staging, updater and Windows setup
+
+- [x] Serialized media workers per task and retained private partials on Pause. Ran ten queued resumes and worker failure recovery on temporary files.
+- [x] Verified an actual signed upstream checksum fixture using the pinned yt-dlp public key. Modified manifest, wrong digest and failed launch retain the old tool. Added same-volume staging and previous-file backup.
+- [x] Windows setup compiled with Inno Setup output disabled. The normal-user migration helper parsed successfully. Legacy retirement requires a matching product, known install location and four correct host registrations. Unknown files stay in place. Cleanup targets named files and skips ambiguous accounts.
+- [x] 32 focused Flutter tests passed across staging, updater, controller and Windows regression suites.
+- [ ] Still to verify in isolation: actual VM upgrades and both uninstall modes including alternate elevation, real media-worker pause/restart and locked-tool replacement. No installer was run on the working PC.
