@@ -612,12 +612,12 @@ async function removePendingCapture(captureId) {
 }
 
 async function safeGetDownloadItem(downloadId) {
-  if (!chrome.downloads?.search) return null;
+  if (!chrome.downloads?.search) return undefined;
   try {
     const found = await chrome.downloads.search({ id: downloadId });
-    return Array.isArray(found) && found.length > 0 ? found[0] : null;
+    return Array.isArray(found) ? (found[0] ?? null) : undefined;
   } catch (_) {
-    return null;
+    return undefined;
   }
 }
 
@@ -648,7 +648,7 @@ async function safeCancelBrowserDownload(downloadId) {
   // and final browser state is confirmed `interrupted` (or gone).
   try {
     const before = await safeGetDownloadItem(downloadId);
-    if (!before || before.state === "complete") {
+    if (!before || before.state !== "in_progress") {
       return false; // Already finished in browser — do not erase user's completed file.
     }
     let cancelThrew = false;
@@ -661,7 +661,8 @@ async function safeCancelBrowserDownload(downloadId) {
     if (after && after.state === "complete") {
       return false; // Finished racing with cancel — preserve history & file.
     }
-    if (cancelThrew || (after && after.state === "in_progress")) {
+    if (cancelThrew || after?.state !== "interrupted" ||
+        (after.error && after.error !== "USER_CANCELED")) {
       return false; // Browser refused cancel or download is still active — keep recovery record!
     }
     try { await chrome.downloads.erase({ id: downloadId }); } catch (_) {}
@@ -684,6 +685,7 @@ async function reconcilePendingCaptures() {
     }
 
     const cur = await safeGetDownloadItem(dlId);
+    if (cur === undefined) continue; // Failed search is not a missing download.
     if (!cur || cur.state === "complete" || cur.state === "interrupted") {
       await sendNativeRpc(
         "cancelCapture",
@@ -698,6 +700,7 @@ async function reconcilePendingCaptures() {
     const statusResp = await sendNativeRpc(age >= PENDING_TTL_MS ? "cancelCapture" : "getCaptureStatus",
       { captureId, requestKey: meta.requestId, reason: 'EXTENSION_TIMEOUT' }, 3000);
     if (statusResp?.status === 'COMMITTING') continue;
+    if (!statusResp?.ok && statusResp?.status !== 'APP_NOT_RUNNING' && age < PENDING_TTL_MS) continue;
     if (
       statusResp?.ok === true &&
       statusResp.status === "COMMITTED" &&
@@ -728,6 +731,7 @@ async function awaitPendingCapture(captureId, downloadId, deadline) {
     if (!(captureId in map)) return; // Already resolved by watchdog/reconciler.
 
     const cur = await safeGetDownloadItem(downloadId);
+    if (cur === undefined) continue; // Failed search is not a missing download.
     if (!cur || cur.state === "complete" || cur.state === "interrupted") {
       await sendNativeRpc(
         "cancelCapture",
@@ -948,16 +952,30 @@ if (chrome.downloads?.onCreated) {
     activeCaptureIds.add(item.id);
     const requestId = generateRequestId();
     const intent = {requestId, createdAt: Date.now(), state: 'HANDING_OFF'};
-    await savePendingCapture(requestId, item.id, intent);
-    const pausedByUs = await safePauseBrowserDownload(item.id);
-    if (!pausedByUs) {
-      activeCaptureIds.delete(item.id);
-      await removePendingCapture(requestId);
-      return;
-    }
-    const cookies = await getScopedCookieHeader(targetUrl);
-
+    // Start pausing now. Offer ownership only after saving the recovery record.
+    const pausing = safePauseBrowserDownload(item.id);
     try {
+      try {
+        await savePendingCapture(requestId, item.id, intent);
+      } catch (_) {
+        if (await pausing) await safeResumeBrowserDownload(item.id);
+        return;
+      }
+      const pausedByUs = await pausing;
+      if (!pausedByUs) {
+        await removePendingCapture(requestId);
+        return;
+      }
+      const cookies = await getScopedCookieHeader(targetUrl);
+      const current = await safeGetDownloadItem(item.id);
+      if (!current || current.state !== 'in_progress' || !current.paused) {
+        if (current === undefined) {
+          // No RPC was sent. Return the browser's transfer on failed search.
+          try { await chrome.downloads.resume(item.id); } catch (_) { return; }
+        }
+        await removePendingCapture(requestId);
+        return;
+      }
       const resp = await sendNativeRpc("enqueueDownload", {
         url: targetUrl,
         kind: ext === "torrent" ? "torrent" : "download",

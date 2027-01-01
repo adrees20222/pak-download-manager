@@ -1,3 +1,4 @@
+import 'services/capture_lease.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -269,14 +270,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _beginConfirmation(String? id) {
     if (id == null || id.isEmpty) return true;
     final entry = _pendingCaptures[id];
-    if (entry == null || entry['status'] != 'PENDING_CAPTURE') return false;
-    if (DateTime.now().millisecondsSinceEpoch >= (entry['expiresAt'] as int)) {
-      entry['status'] = 'EXPIRED';
-      _closePendingPopup(entry);
-      return false;
-    }
-    entry['status'] = 'COMMITTING';
-    return true;
+    if (entry == null) return false;
+    final started = CaptureLease.begin(entry, DateTime.now().millisecondsSinceEpoch);
+    if (entry['status'] == 'EXPIRED') _closePendingPopup(entry);
+    return started;
   }
 
   void _prunePendingCaptures() {
@@ -290,13 +287,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     _pendingCaptures.removeWhere(
       (_, v) {
+        if (v['status'] == 'COMMITTING') return false;
         final expired = (now - ((v['createdAt'] as int?) ?? 0)) > 5 * 60 * 1000;
         if (expired) _closePendingPopup(v);
         return expired;
       },
     );
     while (_pendingCaptures.length > 128) {
-      final oldestKey = _pendingCaptures.keys.first;
+      final oldestKey = _pendingCaptures.keys.firstWhere(
+        (k) => _pendingCaptures[k]?['status'] != 'COMMITTING',
+        orElse: () => '',
+      );
+      if (oldestKey.isEmpty) break;
       _closePendingPopup(_pendingCaptures.remove(oldestKey));
     }
   }
@@ -310,6 +312,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (captureId == null || captureId.isEmpty) return;
     final entry = _pendingCaptures[captureId];
     if (entry == null) return;
+    if (status == 'ERROR' && errorCode == 'STORAGE_ERROR') {
+      CaptureLease.saveFailed(entry, DateTime.now().millisecondsSinceEpoch);
+      return;
+    }
     entry['status'] = status;
     if (taskId != null) entry['taskId'] = taskId;
     if (errorCode != null) entry['errorCode'] = errorCode;
@@ -922,6 +928,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // Confirmed downloads coming back from the separate popup window.
     // Persist durably BEFORE returning ok & transitioning captureId -> COMMITTED.
     if (payload['confirmed'] == true) {
+      // A dropped HTTP success response must not create another task on retry.
+      final prior = _pendingCaptures[captureId];
+      if (prior?['status'] == 'COMMITTED' && prior?['taskId'] != null) {
+        return {'ok': true, 'taskId': prior!['taskId']};
+      }
       if (!_beginConfirmation(captureId)) {
         return {'ok':false,'error':'CAPTURE_EXPIRED'};
       }

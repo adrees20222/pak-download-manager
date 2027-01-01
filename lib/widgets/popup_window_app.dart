@@ -87,6 +87,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
 
   bool _loading = false;
   bool _submitting = false;
+  bool _expired = false;
   bool _userEditedName = false;
   bool _usePixeldrainFastMirror = false;
   String? _error;
@@ -374,7 +375,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
   }
 
   Future<void> _startDownload({bool queueOnly = false}) async {
-    if (_submitting) return;
+    if (_submitting || _expired) return;
     setState(() => _submitting = true);
     try {
       final targetUrl = _selectedFormat?.directUrl.isNotEmpty == true
@@ -472,15 +473,16 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
           respBody.contains('CAPTURE_EXPIRED')) {
         if (mounted) {
           setState(() {
-            _error =
-                'Capture timed out — your browser has already resumed the download.';
+            _expired = true;
+            _error = 'Capture expired. Check your browser downloads before trying again.';
             _submitting = false;
           });
         }
         return;
       }
 
-      if (statusCode < 200 || statusCode >= 300) {
+      if (statusCode < 200 || statusCode >= 300 ||
+          (respBody.isNotEmpty && jsonDecode(respBody)['ok'] == false)) {
         throw HttpException(
           'Main window rejected capture (HTTP $statusCode): $respBody',
         );
@@ -737,7 +739,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                 ),
                 const SizedBox(width: 8),
                 OutlinedButton.icon(
-                  onPressed: (_submitting ||
+                  onPressed: (_expired || _submitting ||
                           (_kind == 'media' && (_loading || _inspect == null)))
                       ? null
                       : () => _startDownload(queueOnly: true),
@@ -746,7 +748,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                 ),
                 const SizedBox(width: 8),
                 FilledButton.icon(
-                  onPressed: (_submitting ||
+                  onPressed: (_expired || _submitting ||
                           (_kind == 'media' && (_loading || _inspect == null)))
                       ? null
                       : () => _startDownload(queueOnly: false),

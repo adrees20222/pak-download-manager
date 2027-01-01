@@ -1,3 +1,4 @@
+import 'package:pak_download_manager/services/capture_lease.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -47,6 +48,17 @@ class _FakeTorrentController extends DownloadController {
 }
 
 void main() {
+  test('failed commit can retry once within the original lease only', () {
+    final record = <String,dynamic>{'status':'PENDING_CAPTURE','expiresAt':90};
+    expect(CaptureLease.begin(record, 85), isTrue);
+    expect(CaptureLease.begin(record, 86), isFalse);
+    CaptureLease.saveFailed(record, 88);
+    expect(CaptureLease.begin(record, 89), isTrue);
+    CaptureLease.saveFailed(record, 91);
+    expect(CaptureLease.begin(record, 92), isFalse);
+    expect(record['status'], 'EXPIRED');
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
 
   tearDown(() {
@@ -135,6 +147,45 @@ void main() {
 
     expect(closed, isFalse);
     expect(find.textContaining('Failed to queue download'), findsOneWidget);
+  });
+
+  testWidgets(
+      'INVARIANT #16: Expired browser lease locks both submit buttons',
+      (tester) async {
+    const testToken = '0123456789abcdef0123456789abcdef';
+    var closed = false;
+
+    await tester.pumpWidget(
+      PopupWindowApp(
+        payload: const {
+          'kind': 'download',
+          'url': 'https://example.org/Ubuntu.iso',
+          'filename': 'Ubuntu.iso',
+          'fileSize': 10485760,
+        },
+        ipcTokenOverrideForTest: testToken,
+        ipcTransportForTest: (method, path, body) async {
+          if (method == 'POST' && path == '/capture') {
+            return (
+              statusCode: HttpStatus.conflict,
+              body: <String, dynamic>{'ok': false, 'error': 'CAPTURE_EXPIRED'},
+            );
+          }
+          return (statusCode: HttpStatus.notFound, body: <String, dynamic>{});
+        },
+        onCloseForTest: () => closed = true,
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.text('Start Download'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(closed, isFalse);
+    expect(find.textContaining('Capture expired'), findsOneWidget);
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton,'Start Download')).onPressed, isNull);
+    expect(tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton,'Download Later')).onPressed, isNull);
   });
 
   test('BUG 07 & BUG 09: Bundle Pause/Resume stays race-free and Retry Failed re-fetches only failed assets',

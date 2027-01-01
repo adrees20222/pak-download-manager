@@ -480,6 +480,28 @@ async function runTests() {
     console.log("[PASS] Excluded original URL remains excluded after CDN redirect");
   }
 
+  for (const mode of ["failed", "gone", "foreign-interruption"]) {
+    const env = createEnv({downloads: {97:{id:97,state:'in_progress',paused:true}},nativeHandler:()=>({})});
+    let reads = 0;
+    env.ctx.chrome.downloads.search = async () => {
+      if (reads++ === 0) return [env.downloads[97]];
+      if (mode === 'failed') throw Error('lookup failed');
+      return mode === 'gone' ? [] : [{state:'interrupted',error:'SERVER_FAILED'}];
+    };
+    assert.equal(await env.ctx.safeCancelBrowserDownload(97), false);
+    assert.deepEqual(env.calls.erased, []);
+    console.log('[PASS] Keep history after cancel: ' + mode);
+  }
+  {
+    const item = {id:98,url:"https://example.org/a.zip",filename:"a.zip",state:"in_progress",fileSize:5000000};
+    const env=createEnv({downloads:{98:item}, nativeHandler:()=>{throw Error("unexpected RPC");}});
+    env.ctx.chrome.storage.local.set=async()=>{throw Error("disk full");};
+    await env.listeners.onCreated[0](item);
+    assert.deepEqual(env.calls.resumed,[98]);
+    assert.equal(item.paused,false);
+    console.log('[PASS] Failed recovery write returns ownership before handoff');
+  }
+
   console.log("ALL EXTENSION HANDOFF & RESTART RECOVERY TESTS PASSED!");
 }
 

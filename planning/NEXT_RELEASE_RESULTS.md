@@ -34,3 +34,10 @@
 - [x] Removed implicit browser database selection from the download worker. Only cookies supplied with the task are used. No automatic profile switching. Original and final failure categories are retained without raw stderr paths.
 - [ ] Live playlist and fragment throughput comparison still pending. No inference about the cause of all previously reported 403s. No change to the default fragment count.
 - Phase 1 GitHub CI passed on 01a1d44.
+
+## 3 · Capture ownership
+
+- [x] Phase 0 reproduction now passes. Cancel must be confirmed, failed searches retain the record, and a failed initial storage write gives control back before sending a desktop request.
+- [x] Save failure returns to the original pending lease. Duplicate confirmations cannot start a second write. Expired popups disable both actions.
+- [x] 15 Flutter popup and IPC tests, all four extension suites and six JS syntax checks passed locally. The handoff suite includes 20 cases.
+- [ ] Actual Save As ON/OFF, browser restart and concurrent download managers still require browser-level verification. Mock timing does not prove suppression of a native prompt.
