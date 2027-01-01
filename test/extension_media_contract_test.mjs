@@ -165,6 +165,68 @@ async function run() {
   assert.equal(lastRpc.payload.pageTitle, "Sample Documentary");
   console.log("[PASS] downloadSniffed forwards sanitized pageTitle to desktop RPC");
 
+  // 7. 26 MP4 reports cap cleanly to MAX_VISIBLE_MEDIA (6), matching badge count
+  for (let i = 1; i <= 26; i++) {
+    onMessage(
+      { action: "reportSniffedMedia", url: `https://media.example.org/clip${i}.mp4`, title: `Clip ${i}` },
+      { tab: { id: 8, url: "https://watch.example.org/feed" }, frameId: 0 },
+      () => {}
+    );
+  }
+  let capResp = null;
+  onMessage({ action: "getSniffedMedia", tabId: 8 }, { tab: { id: 8 } }, (r) => { capResp = r; });
+  assert.equal(capResp.items.length, 6, "Menu list must cap cleanly to 6 items");
+  assert.equal(badgeTexts[8], "6", "Badge count must match capped menu count");
+  console.log("[PASS] 26 MP4 reports cap cleanly to 6 items matching badge");
+
+  // 8. Same path with ?quality=720 (frame 1) & ?quality=1080 (frame 2) stay distinct
+  onMessage(
+    { action: "reportSniffedMedia", url: "https://media.example.org/video/index.m3u8?quality=720", title: "720" },
+    { tab: { id: 9, url: "https://watch.example.org/demo" }, frameId: 1 },
+    () => {}
+  );
+  onMessage(
+    { action: "reportSniffedMedia", url: "https://media.example.org/video/index.m3u8?quality=1080", title: "1080" },
+    { tab: { id: 9, url: "https://watch.example.org/demo" }, frameId: 2 },
+    () => {}
+  );
+  let qResp = null;
+  onMessage({ action: "getSniffedMedia", tabId: 9 }, { tab: { id: 9 } }, (r) => { qResp = r; });
+  assert.equal(qResp.items.length, 2, "Distinct quality query variants across frames must be preserved");
+  console.log("[PASS] Same-path quality query variants across frames preserved");
+
+  // 9. Standalone short.ts (1 MB) & game-1.ts (50 MB) kept; live/00452.ts & partial Content-Range hidden
+  assert.equal(
+    ctx.classifyMediaResponse("https://media.example.org/short.ts", [
+      { name: "Content-Type", value: "video/mp2t" },
+      { name: "Content-Length", value: String(1048576) },
+    ])?.kindLabel,
+    "Video (TS)"
+  );
+  assert.equal(
+    ctx.classifyMediaResponse("https://media.example.org/game-1.ts", [
+      { name: "Content-Type", value: "video/mp2t" },
+      { name: "Content-Length", value: String(52428800) },
+    ])?.kindLabel,
+    "Video (TS)"
+  );
+  assert.equal(
+    ctx.classifyMediaResponse("https://media.example.org/live/00452.ts", [
+      { name: "Content-Type", value: "video/mp2t" },
+      { name: "Content-Length", value: String(4028000) },
+    ]),
+    null
+  );
+  assert.equal(
+    ctx.classifyMediaResponse("https://media.example.org/stream/sample.mp4", [
+      { name: "Content-Type", value: "video/mp4" },
+      { name: "Content-Length", value: "900000" },
+      { name: "Content-Range", value: "bytes 0-899999/22000000" },
+    ]),
+    null
+  );
+  console.log("[PASS] Standalone .ts kept; live numeric .ts & partial Content-Range MP4 hidden");
+
   console.log("ALL EXTENSION MEDIA CONTRACT TESTS PASSED!");
 }
 

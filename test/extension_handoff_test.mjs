@@ -402,6 +402,84 @@ async function runTests() {
     console.log("[PASS] Coexistence: another download manager's transfer is not hijacked");
   }
 
+  // 14. SAFETY (#04): Browser cancel() rejection must return false & NEVER erase history
+  {
+    const env = createEnv({
+      downloads: { 94: { id: 94, state: "in_progress", paused: true } },
+    });
+    env.ctx.chrome.downloads.cancel = async () => {
+      throw new Error("browser refused cancel");
+    };
+    const cancelled = await env.ctx.safeCancelBrowserDownload(94);
+    assert.equal(cancelled, false, "Must return false when cancel() throws");
+    assert.equal(env.downloads[94].state, "in_progress");
+    assert.deepEqual(env.calls.erased, [], "Must NEVER erase history when cancel failed");
+    console.log("[PASS] Browser cancel() rejection returns false & preserves history");
+  }
+
+  // 15. Wildcard extension rule (`r0*`) matches `file.r01`
+  {
+    let nativeCalled = false;
+    const env = createEnv({
+      downloads: {
+        95: {
+          id: 95,
+          url: "https://example.org/part.r01",
+          filename: "part.r01",
+          fileSize: 5 * 1024 * 1024,
+          state: "in_progress",
+          paused: false,
+        },
+      },
+      nativeHandler: (_h, req) => {
+        if (req.action === "getConfig") {
+          return { ok: true, protocolVersion: 3, status: "OK", config: { captureExts: ["r0*"], excludePatterns: [] } };
+        }
+        nativeCalled = true;
+        return { ok: true, protocolVersion: 3, status: "TASK_ACCEPTED", taskId: "95" };
+      },
+    });
+    await env.ctx.syncDesktopConfig();
+    await env.listeners.onCreated[0](env.downloads[95]);
+    assert.equal(nativeCalled, true, "Wildcard r0* rule must capture .r01");
+    console.log("[PASS] Wildcard r0* rule captures .r01");
+  }
+
+  // 16. Excluded original URL redirecting to allowed CDN finalUrl must NOT be captured
+  {
+    let nativeCalled = false;
+    const env = createEnv({
+      downloads: {
+        96: {
+          id: 96,
+          url: "https://blocked.example.org/download.zip",
+          finalUrl: "https://cdn.allowed.net/download.zip",
+          filename: "download.zip",
+          fileSize: 7 * 1024 * 1024,
+          state: "in_progress",
+          paused: false,
+        },
+      },
+      nativeHandler: (_h, req) => {
+        if (req.action === "getConfig") {
+          return {
+            ok: true,
+            protocolVersion: 3,
+            status: "OK",
+            config: { captureExts: ["zip"], excludePatterns: ["*blocked.example.org/*"] },
+          };
+        }
+        nativeCalled = true;
+        return { ok: true, protocolVersion: 3, status: "TASK_ACCEPTED", taskId: "96" };
+      },
+    });
+    await env.ctx.syncDesktopConfig();
+    await env.listeners.onCreated[0](env.downloads[96]);
+    assert.equal(nativeCalled, false, "Excluded original URL must stay excluded after CDN redirect");
+    assert.deepEqual(env.calls.paused, []);
+    console.log("[PASS] Excluded original URL remains excluded after CDN redirect");
+  }
+
   console.log("ALL EXTENSION HANDOFF & RESTART RECOVERY TESTS PASSED!");
 }
 

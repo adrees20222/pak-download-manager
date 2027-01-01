@@ -243,10 +243,14 @@ async function syncDesktopConfig() {
   }
 }
 
+const MAX_VISIBLE_MEDIA = 6;
+
 function getFilteredTabMedia(tabId) {
   const map = typeof tabId === "number" ? tabMedia.get(tabId) : null;
   if (!map || map.size === 0) return [];
-  return Array.from(map.values()).reverse();
+  // INVARIANT (#05): Return ONE unified capped list for badge, floating button,
+  // dropdown menu, and toolbar popup so counts and items always match exactly.
+  return Array.from(map.values()).reverse().slice(0, MAX_VISIBLE_MEDIA);
 }
 
 function updateTabBadge(tabId) {
@@ -272,14 +276,21 @@ function extractQualityLabel(url) {
   return "";
 }
 
-function mediaDedupKey(url) {
+function mediaDedupKey(url, frameId = 0) {
   try {
     const u = new URL(String(url || ""));
-    // Keep origin + full path (preserves distinct 720p/index.m3u8 vs 1080p/index.m3u8)
-    // while ignoring volatile cache-busting params if path is identical.
-    return `${u.origin}${u.pathname}`.toLowerCase();
+    // Keep frameId + origin + path + quality-bearing query params so
+    // `index.m3u8?quality=720` and `index.m3u8?quality=1080` stay distinct
+    // while ignoring volatile auth/cache-buster params.
+    const qualParams = [];
+    for (const k of ["quality", "res", "resolution", "itag", "fmt", "height"]) {
+      const v = u.searchParams.get(k);
+      if (v) qualParams.push(`${k}=${v.toLowerCase()}`);
+    }
+    const qSuffix = qualParams.length > 0 ? `?${qualParams.join("&")}` : "";
+    return `${Number(frameId) || 0}|${u.origin}${u.pathname}${qSuffix}`.toLowerCase();
   } catch (_) {
-    return String(url || "").toLowerCase();
+    return `${Number(frameId) || 0}|${String(url || "").toLowerCase()}`;
   }
 }
 
@@ -333,12 +344,27 @@ function classifyMediaResponse(url, headers) {
 
   let ct = "";
   let cd = "";
+  let contentRange = "";
   let len = 0;
   for (const h of headers || []) {
     const n = (h.name || "").toLowerCase();
     if (n === "content-type") ct = (h.value || "").toLowerCase();
     if (n === "content-disposition") cd = (h.value || "").toLowerCase();
+    if (n === "content-range") contentRange = (h.value || "").toLowerCase();
     if (n === "content-length") len = parseInt(h.value || "0", 10) || 0;
+  }
+
+  // Filter partial MP4/video byte-range chunks (e.g. `bytes 0-899999/22000000`)
+  if (contentRange) {
+    const crMatch = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(contentRange);
+    if (crMatch) {
+      const start = parseInt(crMatch[1], 10);
+      const end = parseInt(crMatch[2], 10);
+      const total = crMatch[3] === "*" ? 0 : parseInt(crMatch[3], 10);
+      if (start > 0 || (total > 0 && end + 1 < total)) {
+        return null;
+      }
+    }
   }
 
   const isTorrent = ct.includes("bittorrent") || /\.torrent(\?|$)/i.test(lower);
@@ -347,11 +373,14 @@ function classifyMediaResponse(url, headers) {
   const isTsUrl = /\.(ts|m2ts)(\?|$)/i.test(lower) || ct.includes("mp2t");
 
   if (isTsUrl && !isHls && !isDash && !isTorrent) {
+    // Hide clear HLS segment naming patterns while preserving genuine standalone
+    // `.ts` recordings (e.g. `short.ts`, `game-1.ts`, `broadcast_movie.ts`).
     const looksLikeHlsSegment =
       /(?:^|[/_-])(seg|segment|chunk|frag|part|hls)[_-]?\d+\.ts(\?|$)/i.test(lower) ||
-      /-\d+\.ts(\?|$)/i.test(lower) ||
+      /\/\d{4,}\.ts(\?|$)/i.test(lower) ||
+      /\/\d{6,}-\d+\.ts(\?|$)/i.test(lower) ||
       (lower.includes("/hls/") && /\.ts(\?|$)/i.test(lower)) ||
-      (len > 0 && len < 2 * 1024 * 1024);
+      (lower.includes("/live/") && /\d+\.ts(\?|$)/i.test(lower));
     if (looksLikeHlsSegment) {
       return null; // Hide individual HLS .ts segments from media menu
     }
@@ -470,7 +499,8 @@ if (chrome.webRequest) {
         map = new Map();
         tabMedia.set(details.tabId, map);
       }
-      const key = mediaDedupKey(details.url);
+      const fId = reqMeta.frameId || details.frameId || 0;
+      const key = mediaDedupKey(details.url, fId);
       const existing = map.get(key);
       map.set(
         key,
@@ -480,7 +510,7 @@ if (chrome.webRequest) {
           title: existing?.title || "",
           referer: reqMeta.referer || "",
           ua: reqMeta.ua || navigator.userAgent,
-          frameId: reqMeta.frameId || details.frameId || 0,
+          frameId: fId,
         })
       );
       if (map.size > 25) {
@@ -613,20 +643,26 @@ async function safeResumeBrowserDownload(downloadId) {
 }
 
 async function safeCancelBrowserDownload(downloadId) {
-  // SAFETY (#04): Preserve completed browser downloads.
-  // A browser download may finish while cancellation is pending or in flight;
-  // always re-check its final state BEFORE erasing history or claiming success.
+  // SAFETY (#04): Preserve completed AND still-active browser downloads.
+  // Only erase history and return true when cancellation actually succeeded
+  // and final browser state is confirmed `interrupted` (or gone).
   try {
     const before = await safeGetDownloadItem(downloadId);
     if (!before || before.state === "complete") {
       return false; // Already finished in browser — do not erase user's completed file.
     }
+    let cancelThrew = false;
     try {
       await chrome.downloads.cancel(downloadId);
-    } catch (_) {}
+    } catch (_) {
+      cancelThrew = true;
+    }
     const after = await safeGetDownloadItem(downloadId);
     if (after && after.state === "complete") {
       return false; // Finished racing with cancel — preserve history & file.
+    }
+    if (cancelThrew || (after && after.state === "in_progress")) {
+      return false; // Browser refused cancel or download is still active — keep recovery record!
     }
     try { await chrome.downloads.erase({ id: downloadId }); } catch (_) {}
     return true;
@@ -843,6 +879,27 @@ if (chrome.downloads?.onDeterminingFilename) {
   });
 }
 
+function isExtensionCaptured(ext) {
+  if (!ext || captureExts.size === 0) return false;
+  const low = ext.toLowerCase();
+  if (captureExts.has(low)) return true;
+  for (const rule of captureExts) {
+    if (rule.includes("*") || rule.includes("?")) {
+      const re = new RegExp(
+        "^" +
+          rule
+            .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+            .replace(/\*/g, ".*")
+            .replace(/\?/g, ".") +
+          "$",
+        "i"
+      );
+      if (re.test(low)) return true;
+    }
+  }
+  return false;
+}
+
 if (chrome.downloads?.onCreated) {
   chrome.downloads.onCreated.addListener(async (item) => {
     if (!autoCaptureEnabled) return;
@@ -851,11 +908,19 @@ if (chrome.downloads?.onCreated) {
       return; // SAFETY (Safeguard B): Another download manager extension owns this transfer.
     }
     if (activeCaptureIds.has(item.id)) return;
-    const targetUrl = item?.finalUrl || item?.url || "";
+    const origUrl = item?.url || "";
+    const targetUrl = item?.finalUrl || origUrl;
     if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
       return; // Never intercept blob:, data:, or file: downloads
     }
-    if (isExcludedUrl(targetUrl) || isPausedSite(targetUrl)) return;
+    // Check BOTH original URL (before CDN redirect) and final URL against exclusions/paused sites.
+    if (
+      isExcludedUrl(targetUrl) ||
+      isPausedSite(targetUrl) ||
+      (origUrl && (isExcludedUrl(origUrl) || isPausedSite(origUrl)))
+    ) {
+      return;
+    }
 
     // INVARIANT (#04): Strict settings precedence — empty `captureExts` means
     // automatic file-type capture is OFF. Neither file size (>=5 MiB) nor a cached
@@ -867,7 +932,7 @@ if (chrome.downloads?.onCreated) {
     const cleanName = rawItemName || cachedCd;
     const ext = extractExtension(targetUrl, cleanName);
     if (ext === "torrent" && !captureTorrents) return;
-    if (!ext || !captureExts.has(ext)) {
+    if (!isExtensionCaptured(ext)) {
       return;
     }
     const knownSize = typeof item.fileSize === "number" && item.fileSize > 0;
@@ -1044,7 +1109,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           map = new Map();
           tabMedia.set(tid, map);
         }
-        const key = mediaDedupKey(u);
+        const fId = sender.frameId || 0;
+        const key = mediaDedupKey(u, fId);
         const existing = map.get(key);
         map.set(
           key,
@@ -1057,7 +1123,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             title: title || existing?.title || "",
             referer: referer || existing?.referer || "",
             ua: navigator.userAgent || "",
-            frameId: sender.frameId || 0,
+            frameId: fId,
           })
         );
         if (map.size > 25) {

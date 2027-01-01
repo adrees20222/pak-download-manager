@@ -448,21 +448,76 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
 
     final chunks = PlaylistSession.chunkItems(entries, chunkSize: 50);
     var acceptedTotal = 0;
-    for (var c = 0; c < chunks.length; c++) {
-      final res = await widget.controller.addDownloadsBatchDurable(
-        batchKey: 'pl_${s.playlistId}_${DateTime.now().millisecondsSinceEpoch}_$c',
-        entries: chunks[c],
-        saveDir: targetDir,
-        startPaused: schedulePaused,
-        maxParallelOverride: s.concurrency,
-      );
-      acceptedTotal += res.acceptedIds.length;
+    var failedTotal = 0;
+    String? lastError;
+    final acceptedUrls = <String>{};
+    try {
+      for (var c = 0; c < chunks.length; c++) {
+        final chunk = chunks[c];
+        final res = await widget.controller.addDownloadsBatchDurable(
+          batchKey: 'pl_${s.playlistId}_${DateTime.now().millisecondsSinceEpoch}_$c',
+          entries: chunk,
+          saveDir: targetDir,
+          startPaused: schedulePaused,
+          maxParallelOverride: s.concurrency,
+        );
+        if (!res.ok) {
+          failedTotal += chunk.length;
+          lastError ??= res.error ?? 'Failed to save playlist batch to queue.';
+          continue;
+        }
+        acceptedTotal += res.acceptedIds.length;
+        final failedSet = res.failedIndices.toSet();
+        failedTotal += failedSet.length;
+        if (res.error != null && res.error!.isNotEmpty) {
+          lastError ??= res.error;
+        }
+        for (var i = 0; i < chunk.length; i++) {
+          if (!failedSet.contains(i)) {
+            final u = chunk[i]['url']?.toString();
+            if (u != null && u.isNotEmpty) acceptedUrls.add(u);
+          }
+        }
+      }
+    } catch (e) {
+      failedTotal += (entries.length - acceptedTotal).clamp(1, entries.length);
+      lastError = e.toString();
+    } finally {
+      if (mounted) {
+        setState(() {
+          _enqueuing = false;
+        });
+      }
     }
 
     if (!mounted) return;
-    setState(() {
-      _enqueuing = false;
-    });
+
+    // SAFETY (#16): Never clear the playlist session when any items failed to
+    // persist. Unselect only the successfully queued items so the user can
+    // retry the remaining failed items without creating duplicates.
+    if (failedTotal > 0 || acceptedTotal == 0) {
+      final updatedItems = s.items.map((item) {
+        if (acceptedUrls.contains(item.url)) {
+          return item.copyWith(selected: false);
+        }
+        return item;
+      }).toList();
+      final errMsg = acceptedTotal > 0
+          ? 'Queued $acceptedTotal video(s), but $failedTotal failed (${lastError ?? 'storage error'}). Failed items remain selected for Retry.'
+          : 'Could not save playlist to queue (${lastError ?? 'storage error'}). Check storage space and retry.';
+      setState(() {
+        _session = s.copyWith(items: updatedItems);
+        _batchBanner = errMsg;
+      });
+      await _persistSession();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(errMsg), duration: const Duration(seconds: 4)),
+        );
+      }
+      return;
+    }
+
     final msg = schedulePaused
         ? 'Scheduled $acceptedTotal video(s) (paused until Scheduler runs).'
         : 'Queued $acceptedTotal video(s) into PakDM Downloads.';

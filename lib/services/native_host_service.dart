@@ -9,6 +9,13 @@ import 'app_profile.dart';
 class NativeHostService {
   static String get hostName => AppProfile.nativeHostName;
   static const String firefoxAddonId = 'pakdm@madreesdigipro.com';
+  static const String firefoxDebugAddonId = 'pakdm-debug@madreesdigipro.com';
+
+  /// COMPATIBILITY (#19): Debug/profile native hosts (`com.pakdm.host.debug`)
+  /// allow ONLY the isolated Firefox debug add-on ID so debug testing never
+  /// touches production Firefox AMO profiles.
+  static String get activeFirefoxAddonId =>
+      AppProfile.isIsolatedTestProfile ? firefoxDebugAddonId : firefoxAddonId;
 
   /// Permanent deterministic Full/Bundled Chromium Extension ID (derived from
   /// RSA public key in `extension/manifest.json`) + official Store IDs.
@@ -145,7 +152,7 @@ class NativeHostService {
           'Pak Download Manager Native Messaging Host$tagSuffix (Firefox)',
       'path': effectiveHostExe,
       'type': 'stdio',
-      'allowed_extensions': [firefoxAddonId],
+      'allowed_extensions': [activeFirefoxAddonId],
     });
     await File(firefoxManifestPath).writeAsString('$firefoxJson\n', flush: true);
     await _regSetDefault(

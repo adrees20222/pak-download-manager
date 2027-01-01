@@ -25,6 +25,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 PrivilegesRequired=admin
+UsedUserAreasWarning=no
 LicenseFile=..\..\LICENSE
 CloseApplications=yes
 RestartApplications=no
@@ -69,10 +70,10 @@ Root: HKLM; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.pakdm.host"
 Root: HKLM; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Mozilla\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.firefox.json"; Flags: uninsdeletekey
-; Official 1-click External Extension auto-prompt (Chrome, Brave, Microsoft Edge):
-Root: HKCU; Subkey: "Software\Google\Chrome\Extensions\{#ChromeStoreExtId}"; ValueType: string; ValueName: "update_url"; ValueData: "https://clients2.google.com/service/update2/crx"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\Extensions\{#ChromeStoreExtId}"; ValueType: string; ValueName: "update_url"; ValueData: "https://clients2.google.com/service/update2/crx"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Microsoft\Edge\Extensions\{#EdgeStoreExtId}"; ValueType: string; ValueName: "update_url"; ValueData: "https://edge.microsoft.com/extensionwebstorebase/v1/crx"; Flags: uninsdeletekey
+; Official 1-click External Extension auto-prompt (HKLM 32-bit view per Chrome/Edge Windows 64-bit docs):
+Root: HKLM32; Subkey: "Software\Google\Chrome\Extensions\{#ChromeStoreExtId}"; ValueType: string; ValueName: "update_url"; ValueData: "https://clients2.google.com/service/update2/crx"; Flags: uninsdeletekey
+Root: HKLM32; Subkey: "Software\BraveSoftware\Brave-Browser\Extensions\{#ChromeStoreExtId}"; ValueType: string; ValueName: "update_url"; ValueData: "https://clients2.google.com/service/update2/crx"; Flags: uninsdeletekey
+Root: HKLM32; Subkey: "Software\Microsoft\Edge\Extensions\{#EdgeStoreExtId}"; ValueType: string; ValueName: "update_url"; ValueData: "https://edge.microsoft.com/extensionwebstorebase/v1/crx"; Flags: uninsdeletekey
 
 [Run]
 #if FileExists("vc_redist.x64.exe")
@@ -171,10 +172,20 @@ var
 procedure StopPakDmProcesses;
 var
   ResultCode: Integer;
+  AppDir: String;
+  PsCmd: String;
 begin
-  // SAFETY (#01): Stop ONLY PakDM's own processes before upgrade/uninstall.
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM pak_download_manager.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM pak-nmhost.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // SAFETY (#01): Stop ONLY PakDM processes whose ExecutablePath lives inside
+  // THIS installation directory `{app}` — never kill isolated debug copies or
+  // unrelated processes.
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  StringChangeEx(AppDir, '''', '''''', True);
+  PsCmd := '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
+    '$p=''' + AppDir + '''; ' +
+    'Get-CimInstance Win32_Process | Where-Object { ' +
+    '$_.ExecutablePath -and $_.ExecutablePath.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) ' +
+    '} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure CleanupLegacyAppDataUninstallEntry;
@@ -263,9 +274,11 @@ begin
 
     if CleanUninstallRequested then
     begin
-      // SAFETY (#01): Only remove PakDM-owned per-user app-data & cache dirs.
+      // SAFETY (#01): Only remove PakDM-owned per-user app-data & cache dirs
+      // (including production `%APPDATA%\pak_download_manager`).
       // NEVER touch user Downloads, Documents, or other users' profiles.
       DelTree(ExpandConstant('{localappdata}\Pak Download Manager'), True, True, True);
+      DelTree(ExpandConstant('{userappdata}\pak_download_manager'), True, True, True);
       DelTree(ExpandConstant('{userappdata}\com.madreesdigipro\pak_download_manager'), True, True, True);
       DelTree(ExpandConstant('{localappdata}\com.madreesdigipro\pak_download_manager'), True, True, True);
     end;

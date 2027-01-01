@@ -732,6 +732,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _routeUserInput(
     String rawInput, {
     bool fromShare = false,
+    bool Function()? isCurrentShare,
     VoidCallback? onFlowFinished,
   }) async {
     final trimmed = rawInput.trim();
@@ -741,8 +742,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
 
     final decision = await UrlRouter.resolveOnSubmit(trimmed);
-    if (!mounted) {
-      onFlowFinished?.call();
+    // INVARIANT (#07): Re-verify this Share is still the latest after async
+    // network resolution so a slow Link A never opens on top of a newer Link B.
+    if (!mounted || (isCurrentShare != null && !isCurrentShare())) {
       return;
     }
 
@@ -868,6 +870,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       unawaited(_routeUserInput(
         url,
         fromShare: true,
+        isCurrentShare: () => seq == _shareSeq,
         onFlowFinished: () {
           if (!mounted || seq != _shareSeq) return;
           _shareOverlayMode = false;
