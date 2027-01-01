@@ -57,6 +57,7 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
   late int _connections;
   int _limitKbps = 0;
   bool _submitting = false;
+  String? _submitError;
   bool _inspectingPixeldrain = false;
   bool _usePixeldrainFastMirror = false;
   bool _userEditedName = false;
@@ -183,11 +184,14 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
     super.dispose();
   }
 
-  void _submit() {
+  Future<void> _submit() async {
     if (_submitting) return;
     final url = _urlCtrl.text.trim();
     if (url.isEmpty) return;
-    setState(() => _submitting = true);
+    setState(() {
+      _submitting = true;
+      _submitError = null;
+    });
     if (url.startsWith('magnet:') || url.toLowerCase().endsWith('.torrent')) {
       Navigator.of(context).pop();
       TorrentPickerDialog.show(
@@ -213,32 +217,53 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
     final rootCtx = nav.context;
     final messenger = ScaffoldMessenger.maybeOf(context);
     final isPd = PixeldrainService.isPixeldrainFileUrl(url);
-    final uiId = widget.controller.addDownload(
-      url: url,
-      filename: _nameCtrl.text,
-      saveDir: _dirCtrl.text,
-      maxConnections: _connections,
-      speedLimitKbps: _limitKbps,
-      expectedSha256: _shaCtrl.text,
-      usePixeldrainFastMirror: isPd ? _usePixeldrainFastMirror : null,
-    );
-    nav.pop();
-    if (uiId > 0) {
-      messenger?.showSnackBar(
-        const SnackBar(
-          content: Text('Download started — tap Downloads icon to view'),
-          duration: Duration(seconds: 3),
-        ),
+    // SAFETY (#16): Confirm durable queue persistence BEFORE closing Details.
+    // On storage/write error, stay open so the user can retry without losing input.
+    int uiId = -1;
+    try {
+      uiId = await widget.controller.addDownloadDurable(
+        url: url,
+        filename: _nameCtrl.text,
+        saveDir: _dirCtrl.text,
+        maxConnections: _connections,
+        speedLimitBps: _limitKbps > 0 ? _limitKbps * 1024 : 0,
+        expectedSha256: _shaCtrl.text,
+        usePixeldrainFastMirror: isPd ? _usePixeldrainFastMirror : null,
       );
-      if (DownloadLaunchPolicy.shouldShowProgressDialogAfterStart &&
-          rootCtx.mounted) {
-        DownloadProgressDialog.show(
-          rootCtx,
-          controller: widget.controller,
-          uiId: uiId,
-          onOpenMainWindow: widget.onOpenMainWindow,
-        );
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _submitError = 'Failed to save download: $e';
+        });
       }
+      return;
+    }
+    if (uiId <= 0) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _submitError =
+              'Could not save download to queue. Check URL and storage space, then retry.';
+        });
+      }
+      return;
+    }
+    if (mounted) nav.pop();
+    messenger?.showSnackBar(
+      const SnackBar(
+        content: Text('Download started — tap Downloads icon to view'),
+        duration: Duration(seconds: 3),
+      ),
+    );
+    if (DownloadLaunchPolicy.shouldShowProgressDialogAfterStart &&
+        rootCtx.mounted) {
+      DownloadProgressDialog.show(
+        rootCtx,
+        controller: widget.controller,
+        uiId: uiId,
+        onOpenMainWindow: widget.onOpenMainWindow,
+      );
     }
   }
 
@@ -368,6 +393,16 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
                   border: OutlineInputBorder(),
                 ),
               ),
+              if (_submitError != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _submitError!,
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.error,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
             ],
           ),
         ),

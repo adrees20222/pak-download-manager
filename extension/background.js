@@ -522,12 +522,21 @@ async function safeResumeBrowserDownload(downloadId) {
 }
 
 async function safeCancelBrowserDownload(downloadId) {
+  // SAFETY (#04): Preserve completed browser downloads.
+  // A browser download may finish while cancellation is pending or in flight;
+  // always re-check its final state BEFORE erasing history or claiming success.
   try {
-    const cur = await safeGetDownloadItem(downloadId);
-    if (cur && cur.state === "complete") {
-      return; // Already finished in browser — do not erase user's completed file.
+    const before = await safeGetDownloadItem(downloadId);
+    if (!before || before.state === "complete") {
+      return false; // Already finished in browser — do not erase user's completed file.
     }
-    await chrome.downloads.cancel(downloadId);
+    try {
+      await chrome.downloads.cancel(downloadId);
+    } catch (_) {}
+    const after = await safeGetDownloadItem(downloadId);
+    if (after && after.state === "complete") {
+      return false; // Finished racing with cancel — preserve history & file.
+    }
     try { await chrome.downloads.erase({ id: downloadId }); } catch (_) {}
     return true;
   } catch (_) { return false; }
@@ -658,6 +667,28 @@ chrome.storage.onChanged.addListener((changes) => {
 
 const activeCaptureIds = new Set();
 const cdFilenameCache = new Map();
+const CD_CACHE_TTL_MS = 60 * 1000;
+
+function isPausedSite(url) {
+  if (!url || pausedSites.size === 0) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    for (const s of pausedSites) {
+      if (host === s || host.endsWith(`.${s}`)) return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function getFreshCachedCdName(url) {
+  const rec = cdFilenameCache.get(url);
+  if (!rec) return "";
+  if (Date.now() - rec.at > CD_CACHE_TTL_MS) {
+    cdFilenameCache.delete(url);
+    return "";
+  }
+  return rec.name || "";
+}
 
 function parseCdHeader(value) {
   if (!value) return "";
@@ -702,23 +733,57 @@ if (chrome.webRequest?.onHeadersReceived) {
   );
 }
 
+// COMPATIBILITY (#04): Observe Chrome/Edge filename determination without ever
+// blocking Chrome's 15s internal timeout. Call suggest() synchronously once so
+// the resolved filename is cached for extension classification while global
+// Save As settings remain completely untouched.
+if (chrome.downloads?.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    try {
+      const targetUrl = item?.finalUrl || item?.url || "";
+      const suggested = item?.filename ? item.filename.split(/[/\\]/).pop() || "" : "";
+      if (targetUrl && suggested) {
+        cdFilenameCache.set(targetUrl, { name: suggested, at: Date.now() });
+      }
+    } catch (_) {}
+    try {
+      suggest();
+    } catch (_) {}
+  });
+}
+
 if (chrome.downloads?.onCreated) {
   chrome.downloads.onCreated.addListener(async (item) => {
     if (!autoCaptureEnabled) return;
     if (item.state === "complete") return; // Never duplicate an already-finished download.
+    if (item.byExtensionId && item.byExtensionId !== chrome.runtime?.id) {
+      return; // SAFETY (Safeguard B): Another download manager extension owns this transfer.
+    }
     if (activeCaptureIds.has(item.id)) return;
     const targetUrl = item?.finalUrl || item?.url || "";
     if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
       return; // Never intercept blob:, data:, or file: downloads
     }
-    if (isExcludedUrl(targetUrl)) return;
+    if (isExcludedUrl(targetUrl) || isPausedSite(targetUrl)) return;
 
-    const cachedCd = cdFilenameCache.get(targetUrl)?.name || "";
+    // INVARIANT (#04): Strict settings precedence — empty `captureExts` means
+    // automatic file-type capture is OFF. Neither file size (>=5 MiB) nor a cached
+    // Content-Disposition filename may override disabled types or empty config.
+    if (captureExts.size === 0) return;
+
+    const cachedCd = getFreshCachedCdName(targetUrl);
     const rawItemName = item.filename ? item.filename.split(/[/\\]/).pop() || "" : "";
     const cleanName = rawItemName || cachedCd;
     const ext = extractExtension(targetUrl, cleanName);
-    const largeFile = typeof item.fileSize === "number" && item.fileSize >= 5 * 1024 * 1024;
-    if (!captureExts.has(ext) && !largeFile && !cachedCd) {
+    if (ext === "torrent" && !captureTorrents) return;
+    if (!ext || !captureExts.has(ext)) {
+      return;
+    }
+    const knownSize = typeof item.fileSize === "number" && item.fileSize > 0;
+    if (knownSize && minSizeKb > 0 && item.fileSize < minSizeKb * 1024) {
+      return;
+    }
+    if (!knownSize && !captureUnknownSize) {
       return;
     }
 

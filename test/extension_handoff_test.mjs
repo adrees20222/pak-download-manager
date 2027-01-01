@@ -121,9 +121,10 @@ function createEnv({ nativeHandler, initialStorage = {}, downloads = {} }) {
     Boolean,
     JSON,
     Math,
+    URL,
   });
   vm.runInContext(bgSource, ctx);
-  return { listeners, calls, storageData, downloads };
+  return { listeners, calls, storageData, downloads, ctx };
 }
 
 async function runTests() {
@@ -332,6 +333,73 @@ async function runTests() {
     assert.deepEqual(env.calls.resumed, [], "Must stay pending before 90s expiry");
     assert.ok("cap_89s" in env.storageData.pakdmPendingCaptures);
     console.log("[PASS] Pre-90s pending capture stays intact until deadline");
+  }
+
+  // 11. SAFETY (#04): Download completing DURING cancel must NOT erase browser history
+  {
+    const env = createEnv({
+      downloads: { 91: { id: 91, state: "in_progress", paused: true } },
+    });
+    const origCancel = env.ctx.chrome.downloads.cancel;
+    env.ctx.chrome.downloads.cancel = async (id) => {
+      await origCancel(id);
+      env.downloads[id].state = "complete"; // Real browser leaves completed download as "complete"
+    };
+    const cancelled = await env.ctx.safeCancelBrowserDownload(91);
+    assert.equal(cancelled, false, "Must report false when download completed during cancel");
+    assert.deepEqual(env.calls.erased, [], "Must NEVER erase completed browser download history");
+    console.log("[PASS] Completed-during-cancel race preserves browser download history");
+  }
+
+  // 12. INVARIANT (#04): Disabled file type (>= 6 MiB) must NOT be captured
+  {
+    let nativeCalled = false;
+    const env = createEnv({
+      downloads: {
+        92: {
+          id: 92,
+          url: "https://example.org/payload.bin",
+          filename: "payload.bin",
+          fileSize: 6 * 1024 * 1024,
+          state: "in_progress",
+          paused: false,
+        },
+      },
+      nativeHandler: () => {
+        nativeCalled = true;
+        return { ok: true, protocolVersion: 3, status: "TASK_ACCEPTED", taskId: "92" };
+      },
+    });
+    await env.listeners.onCreated[0](env.downloads[92]);
+    assert.equal(nativeCalled, false, "Disabled .bin must not be captured even at 6 MiB");
+    assert.deepEqual(env.calls.paused, []);
+    console.log("[PASS] Disabled file type (6 MiB) is not captured");
+  }
+
+  // 13. Safeguard B: Download created by another extension (IDM/Mister) must NOT be hijacked
+  {
+    let nativeCalled = false;
+    const env = createEnv({
+      downloads: {
+        93: {
+          id: 93,
+          url: "https://example.org/archive.zip",
+          filename: "archive.zip",
+          fileSize: 10 * 1024 * 1024,
+          state: "in_progress",
+          paused: false,
+          byExtensionId: "other_download_manager_ext_id",
+        },
+      },
+      nativeHandler: () => {
+        nativeCalled = true;
+        return { ok: true, protocolVersion: 3, status: "TASK_ACCEPTED", taskId: "93" };
+      },
+    });
+    await env.listeners.onCreated[0](env.downloads[93]);
+    assert.equal(nativeCalled, false, "Must not hijack downloads owned by another manager");
+    assert.deepEqual(env.calls.paused, []);
+    console.log("[PASS] Coexistence: another download manager's transfer is not hijacked");
   }
 
   console.log("ALL EXTENSION HANDOFF & RESTART RECOVERY TESTS PASSED!");

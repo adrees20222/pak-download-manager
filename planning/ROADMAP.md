@@ -21,9 +21,9 @@
 | ID | Area | Improvement | Priority | Stage | Status |
 |---:|---|---|---:|---:|---|
 | 01 | Windows | Professional `Program Files` Installer, AppData Migration & Clean Uninstall | P1 | 8 | ⬜ Planned |
-| 02 | Windows | Remove Standalone "Download in Background" 2nd Popup | P0 | 2 | ⬜ Planned |
+| 02 | Windows | Remove Standalone "Download in Background" 2nd Popup | P0 | 2 | 🟡 Ready to Test |
 | 03 | Shared | Flat Category Folders (`Downloads\PakDM Video`, `PakDM Music`, etc.) | P1 | 7 | ⬜ Planned |
-| 04 | Extension | Browser vs PakDM Double Popup Prevention (Single Confirmed Owner) | P0 | 2 | ⬜ Planned |
+| 04 | Extension | Browser vs PakDM Double Popup Prevention (Single Confirmed Owner) | P0 | 2 | 🟡 Ready to Test |
 | 05 | Extension | Clean Media Menu (Fix `[undefined]`, Hide HLS Chunks, Clean Qualities) | P0 | 3 | ⬜ Planned |
 | 06 | Android | Share Dismissal Fix (Back Button & Outside Tap Never Stuck) | P0 | 5 | ⬜ Planned |
 | 07 | Android | Consecutive Multi-Share Handling (No Stale Popup / No Silent Drop) | P0 | 5 | ⬜ Planned |
@@ -35,7 +35,7 @@
 | 13 | Shared | Lazy Browser & Adblock Init (Active on First Page, No Warm Tab Loss) | P1 | 6 | ⬜ Planned |
 | 14 | Shared | Bounded Media/Filename Caches + Safe Dead-Code Cleanup | P1 | 6 | ⬜ Planned |
 | 15 | Android | APK Size Reduction (`40.93 MiB` → Experimental `20–28 MiB`, Smoothness First) | P2 | 9 | 🧪 Experiment |
-| 16 | Shared | Durable Queue Save Confirmation Before Closing Details Popup (All 5 Paths) | P0 | 2 | ⬜ Planned |
+| 16 | Shared | Durable Queue Save Confirmation Before Closing Details Popup (All 5 Paths) | P0 | 2 | 🟡 Ready to Test |
 | 17 | Extension | Future-Proof Extension Compatibility (Protocol v3, Thin Bridge, Desktop Rules) | P0 | 1 | 🟡 Ready to Test |
 | 18 | All | Full Real-World Physical Verification & Regression Audit | Mandatory | 9 | ⬜ Planned |
 | 19 | Extension | Browser Manifest Compatibility Lock (Firefox MV2, Chrome/Edge/Brave MV3) | P0 | 1 | ✅ Verified |

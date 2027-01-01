@@ -54,9 +54,55 @@ void main() {
     AppProfile.clearOverridesForTest();
   });
 
-  testWidgets('BUG 06: PopupWindowApp switches to standalone progress view when main window is in tray',
+  testWidgets(
+      'INVARIANT #02/#16: PopupWindowApp closes immediately after durable Start (no 2nd progress popup)',
       (tester) async {
-    final actions = <Map<String, dynamic>>[];
+    const testToken = '0123456789abcdef0123456789abcdef';
+    var closed = false;
+    var capturePosts = 0;
+
+    await tester.pumpWidget(
+      PopupWindowApp(
+        payload: const {
+          'kind': 'download',
+          'url': 'https://example.org/Ubuntu.iso',
+          'filename': 'Ubuntu.iso',
+          'fileSize': 10485760,
+        },
+        ipcTokenOverrideForTest: testToken,
+        ipcTransportForTest: (method, path, body) async {
+          if (method == 'POST' && path == '/capture') {
+            capturePosts++;
+            return (
+              statusCode: HttpStatus.ok,
+              body: <String, dynamic>{
+                'ok': true,
+                'taskId': '42',
+                'mainWindowHidden': true,
+              },
+            );
+          }
+          return (statusCode: HttpStatus.notFound, body: <String, dynamic>{});
+        },
+        onCloseForTest: () => closed = true,
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.text('Start Download'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // Must close immediately once durable save is confirmed (zero 2nd progress popup)
+    expect(capturePosts, 1);
+    expect(closed, isTrue);
+    expect(find.text('Download in Background'), findsNothing);
+    expect(find.text('Open Main Window'), findsNothing);
+  });
+
+  testWidgets(
+      'INVARIANT #16: PopupWindowApp stays open with error on durable queue save failure',
+      (tester) async {
     const testToken = '0123456789abcdef0123456789abcdef';
     var closed = false;
 
@@ -72,34 +118,9 @@ void main() {
         ipcTransportForTest: (method, path, body) async {
           if (method == 'POST' && path == '/capture') {
             return (
-              statusCode: HttpStatus.ok,
-              body: <String, dynamic>{
-                'ok': true,
-                'taskId': '42',
-                'mainWindowHidden': true,
-              },
+              statusCode: HttpStatus.internalServerError,
+              body: <String, dynamic>{'ok': false, 'error': 'Disk full'},
             );
-          }
-          if (method == 'GET' && path == '/tasks/42/progress') {
-            return (
-              statusCode: HttpStatus.ok,
-              body: <String, dynamic>{
-                'ok': true,
-                'task': {
-                    'uiId': 42,
-                    'filename': 'Ubuntu.iso',
-                    'url': 'https://example.org/Ubuntu.iso',
-                    'status': 'running',
-                    'downloadedBytes': 5242880,
-                    'totalBytes': 10485760,
-                    'speedBps': 1048576,
-                  },
-              },
-            );
-          }
-          if (method == 'POST' && path == '/action' && body != null) {
-            actions.add(body);
-            return (statusCode: HttpStatus.ok, body: <String, dynamic>{'ok': true});
           }
           return (statusCode: HttpStatus.notFound, body: <String, dynamic>{});
         },
@@ -112,22 +133,8 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
 
-    // Popup must NOT close immediately; it must display standalone progress controls
     expect(closed, isFalse);
-    expect(find.text('Downloading'), findsOneWidget);
-    expect(find.text('Download in Background'), findsOneWidget);
-    expect(find.text('Open Main Window'), findsOneWidget);
-    expect(find.text('Pause'), findsOneWidget);
-
-    // Clicking Open Main Window sends showMain with uiId=42 and closes popup
-    await tester.tap(find.text('Open Main Window'));
-    await tester.pump();
-
-    expect(closed, isTrue);
-    expect(
-      actions.any((a) => a['action'] == 'showMain' && a['uiId'] == 42),
-      isTrue,
-    );
+    expect(find.textContaining('Failed to queue download'), findsOneWidget);
   });
 
   test('BUG 07 & BUG 09: Bundle Pause/Resume stays race-free and Retry Failed re-fetches only failed assets',

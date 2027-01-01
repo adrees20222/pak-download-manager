@@ -60,6 +60,7 @@ class MediaDownloadDialog extends StatefulWidget {
 class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
   late final TextEditingController _urlCtrl;
   bool _loading = false;
+  bool _submitting = false;
   String? _error;
   MediaInspectionResult? _result;
   String? _playlistRedirectUrl;
@@ -258,48 +259,74 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
       return;
     }
 
-    if (res.formats.isEmpty) return;
+    if (_submitting || res.formats.isEmpty) return;
     final fmt = res.formats[_selectedFormatIdx];
     final safeTitle = MediaService.sanitizeTitle(res.title);
+
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
 
     final nav = Navigator.of(context);
     final rootCtx = nav.context;
     final messenger = ScaffoldMessenger.maybeOf(context);
-    nav.pop();
+
+    // SAFETY (#16): Confirm durable queue save BEFORE closing the Details dialog
+    // or removing `replaceItem` (preserves original task on retry/disk failure).
+    int uiId = -1;
+    try {
+      uiId = await widget.controller.addDownloadDurable(
+        url: fmt.directUrl,
+        filename: '$safeTitle.${fmt.extension}',
+        audioUrl: fmt.audioUrl,
+        sourcePageUrl: _urlCtrl.text.trim(),
+        ytDlpFormat: fmt.formatSelector,
+        userAgent: fmt.userAgent,
+        referer: fmt.referer,
+        cookies: fmt.cookies,
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _error = 'Failed to save download to queue: $e';
+        });
+      }
+      return;
+    }
+
+    if (uiId <= 0) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _error = 'Could not save download to queue. Check storage space and retry.';
+        });
+      }
+      return;
+    }
+
     if (widget.replaceItem != null) {
       widget.controller.removeItem(widget.replaceItem!);
     }
-    final uiId = widget.controller.addDownload(
-      url: fmt.directUrl,
-      filename: '$safeTitle.${fmt.extension}',
-      audioUrl: fmt.audioUrl,
-      sourcePageUrl: _urlCtrl.text.trim(),
-      ytDlpFormat: fmt.formatSelector,
-      userAgent: fmt.userAgent,
-      referer: fmt.referer,
-      cookies: fmt.cookies,
+    if (mounted) nav.pop();
+    messenger?.showSnackBar(
+      const SnackBar(
+        content: Text('Download started — tap Downloads icon to view'),
+        duration: Duration(seconds: 3),
+      ),
     );
-    if (uiId > 0) {
-      messenger?.showSnackBar(
-        const SnackBar(
-          content: Text('Download started — tap Downloads icon to view'),
-          duration: Duration(seconds: 3),
-        ),
+    if (DownloadLaunchPolicy.shouldShowProgressDialogAfterStart &&
+        rootCtx.mounted) {
+      await DownloadProgressDialog.show(
+        rootCtx,
+        controller: widget.controller,
+        uiId: uiId,
+        fromShare: widget.fromShare,
+        onOpenMainWindow: widget.onOpenMainWindow,
       );
-      if (DownloadLaunchPolicy.shouldShowProgressDialogAfterStart &&
-          rootCtx.mounted) {
-        await DownloadProgressDialog.show(
-          rootCtx,
-          controller: widget.controller,
-          uiId: uiId,
-          fromShare: widget.fromShare,
-          onOpenMainWindow: widget.onOpenMainWindow,
-        );
-      }
-      widget.onFlowFinished?.call();
-    } else {
-      widget.onFlowFinished?.call();
     }
+    widget.onFlowFinished?.call();
   }
 
   @override
