@@ -244,13 +244,43 @@ async function syncDesktopConfig() {
 }
 
 const MAX_VISIBLE_MEDIA = 6;
+const rejectedMediaByTab = new Map(); // tabId -> Set<dedupKey>
 
-function getFilteredTabMedia(tabId) {
+function markRejectedMedia(tabId, url, frameId = 0) {
+  if (typeof tabId !== "number" || tabId < 0 || !url) return;
+  let set = rejectedMediaByTab.get(tabId);
+  if (!set) {
+    set = new Set();
+    rejectedMediaByTab.set(tabId, set);
+  }
+  set.add(mediaDedupKey(url, frameId));
+  if (set.size > 120) {
+    set.delete(set.values().next().value);
+  }
+}
+
+function isRejectedMedia(tabId, url, frameId = 0) {
+  const set = rejectedMediaByTab.get(tabId);
+  if (!set || set.size === 0) return false;
+  return set.has(mediaDedupKey(url, frameId)) || set.has(mediaDedupKey(url, 0));
+}
+
+function getFilteredTabMedia(tabId, { pageUrl = "" } = {}) {
   const map = typeof tabId === "number" ? tabMedia.get(tabId) : null;
   if (!map || map.size === 0) return [];
+  let list = Array.from(map.values()).reverse();
+  if (pageUrl) {
+    const cleanPage = String(pageUrl).split("#")[0];
+    const matching = list.filter(
+      (it) => !it.pageUrl || String(it.pageUrl).split("#")[0] === cleanPage
+    );
+    if (matching.length > 0 || list.every((it) => Boolean(it.pageUrl))) {
+      list = matching;
+    }
+  }
   // INVARIANT (#05): Return ONE unified capped list for badge, floating button,
   // dropdown menu, and toolbar popup so counts and items always match exactly.
-  return Array.from(map.values()).reverse().slice(0, MAX_VISIBLE_MEDIA);
+  return list.slice(0, MAX_VISIBLE_MEDIA);
 }
 
 function updateTabBadge(tabId) {
@@ -267,6 +297,23 @@ function updateTabBadge(tabId) {
 
 function extractQualityLabel(url) {
   const s = String(url || "").toLowerCase();
+  const mapHeight = (raw) => {
+    const v = String(raw || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (v === "2160" || v === "2160p" || v === "4k" || v === "uhd") return "2160p 4K";
+    if (v === "1440" || v === "1440p" || v === "2k" || v === "qhd") return "1440p";
+    if (v === "1080" || v === "1080p" || v === "fhd") return "1080p HD";
+    if (v === "720" || v === "720p" || v === "hd") return "720p HD";
+    if (v === "480" || v === "480p" || v === "sd") return "480p";
+    if (v === "360" || v === "360p") return "360p";
+    return "";
+  };
+  try {
+    const u = new URL(String(url || ""));
+    for (const k of ["quality", "res", "resolution", "height", "q"]) {
+      const hit = mapHeight(u.searchParams.get(k));
+      if (hit) return hit;
+    }
+  } catch (_) {}
   if (/(?:^|[/_.-])(2160p|4k)(?:[/_.-]|$|\?)/i.test(s)) return "2160p 4K";
   if (/(?:^|[/_.-])(1440p|2k)(?:[/_.-]|$|\?)/i.test(s)) return "1440p";
   if (/(?:^|[/_.-])1080p(?:[/_.-]|$|\?)/i.test(s)) return "1080p HD";
@@ -299,6 +346,7 @@ function normalizeMediaRecord({
   info,
   title = "",
   referer = "",
+  pageUrl = "",
   ua = "",
   frameId = 0,
 }) {
@@ -316,6 +364,7 @@ function normalizeMediaRecord({
     size: normalizedSize,
     title: cleanTitle,
     referer: String(referer || ""),
+    pageUrl: String(pageUrl || ""),
     ua: String(ua || navigator.userAgent || ""),
     frameId: Number(frameId) || 0,
     ts: Date.now(),
@@ -475,7 +524,23 @@ if (chrome.webRequest) {
         return;
       }
       const info = classifyMediaResponse(details.url, details.responseHeaders);
-      if (!info) return;
+      if (!info) {
+        // RECONCILIATION (#12): Remember rejected partial-range or tiny probes so
+        // URL-only `page_hook.js` reports cannot re-introduce them into the menu.
+        const hasPartialRange = (details.responseHeaders || []).some((h) => {
+          if ((h.name || "").toLowerCase() !== "content-range") return false;
+          const m = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(h.value || "");
+          if (!m) return false;
+          const start = parseInt(m[1], 10);
+          const end = parseInt(m[2], 10);
+          const total = m[3] === "*" ? 0 : parseInt(m[3], 10);
+          return start > 0 || (total > 0 && end + 1 < total);
+        });
+        if (hasPartialRange) {
+          markRejectedMedia(details.tabId, details.url, details.frameId || 0);
+        }
+        return;
+      }
 
       const reqMeta = reqHeadersByReqId.get(details.requestId) || {};
       reqHeadersByReqId.delete(details.requestId);
@@ -526,11 +591,13 @@ if (chrome.webRequest) {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMedia.delete(tabId);
+  rejectedMediaByTab.delete(tabId);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.url) {
     tabMedia.delete(tabId);
+    rejectedMediaByTab.delete(tabId);
     updateTabBadge(tabId);
   }
 });
@@ -1105,9 +1172,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.action === "clearTabMedia") {
+    const tid = typeof msg.tabId === "number" ? msg.tabId : sender.tab?.id;
+    if (typeof tid === "number" && tid >= 0) {
+      tabMedia.delete(tid);
+      rejectedMediaByTab.delete(tid);
+      updateTabBadge(tid);
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (msg.action === "getSniffedMedia") {
     const tid = typeof msg.tabId === "number" ? msg.tabId : sender.tab?.id;
-    const items = getFilteredTabMedia(tid);
+    const items = getFilteredTabMedia(tid, {
+      pageUrl: msg.pageUrl || sender.tab?.url || "",
+    });
     sendResponse({ ok: true, items });
     return false;
   }
@@ -1115,10 +1195,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === "reportSniffedMedia") {
     const tid = sender.tab?.id;
     const u = String(msg.url || "").trim();
-    if (typeof tid === "number" && tid >= 0 && u && !isStoreRestrictedUrl(u)) {
+    const fId = sender.frameId || 0;
+    if (
+      typeof tid === "number" &&
+      tid >= 0 &&
+      u &&
+      !isStoreRestrictedUrl(u) &&
+      !isRejectedMedia(tid, u, fId)
+    ) {
       const info = classifyMediaResponse(u, []);
       if (info) {
-        const fKey = `${tid}:${sender.frameId || 0}`;
+        const fKey = `${tid}:${fId}`;
         const referer =
           String(msg.referer || frameUrlsByKey.get(fKey) || sender.tab?.url || "");
         const title = String(msg.title || sender.tab?.title || "").trim();
@@ -1127,7 +1214,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           map = new Map();
           tabMedia.set(tid, map);
         }
-        const fId = sender.frameId || 0;
         const key = mediaDedupKey(u, fId);
         const existing = map.get(key);
         map.set(
@@ -1140,6 +1226,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             },
             title: title || existing?.title || "",
             referer: referer || existing?.referer || "",
+            pageUrl: String(msg.pageUrl || sender.tab?.url || ""),
             ua: navigator.userAgent || "",
             frameId: fId,
           })

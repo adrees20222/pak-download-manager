@@ -19,6 +19,145 @@
   let isDragging = false;
   let wasDragged = false;
   let sniffedCount = 0;
+  let lastObservedHref = location.href;
+  let pillHintUntil = 0;
+  let pillHintText = "";
+
+  const TRACKING_PARAMS = new Set([
+    "__cft__[0]",
+    "__tn__",
+    "ref",
+    "notif_id",
+    "notif_t",
+    "mibextid",
+    "rdid",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "fbclid",
+  ]);
+
+  function isBareSocialFeedUrl(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || ""), location.href);
+      const host = u.hostname.toLowerCase().replace(/^(www|m|mobile|web)\./, "");
+      const segs = u.pathname
+        .split("/")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const qp = u.searchParams;
+      if (host === "facebook.com" || host === "fb.com") {
+        if (qp.has("v") || qp.has("story_fbid") || qp.has("fbid")) return false;
+        return (
+          segs.length === 0 ||
+          (segs.length === 1 &&
+            ["home.php", "watch", "reels", "reel", "video", "videos", "feed"].includes(
+              segs[0]
+            ))
+        );
+      }
+      if (host === "instagram.com") {
+        return (
+          segs.length === 0 ||
+          (segs.length === 1 && ["explore", "reels", "reel", "direct"].includes(segs[0]))
+        );
+      }
+      if (host === "x.com" || host === "twitter.com") {
+        return (
+          segs.length === 0 ||
+          (segs.length === 1 && ["home", "explore", "notifications", "messages"].includes(segs[0]))
+        );
+      }
+      if (host === "tiktok.com") {
+        return (
+          segs.length === 0 ||
+          (segs.length === 1 && ["foryou", "following", "explore", "friends", "live"].includes(segs[0]))
+        );
+      }
+      if (host === "reddit.com") {
+        return (
+          segs.length === 0 ||
+          (segs.length === 1 && ["hot", "new", "top", "popular", "all"].includes(segs[0])) ||
+          (segs.length === 2 && segs[0] === "r")
+        );
+      }
+      if (host === "youtube.com") {
+        if (qp.has("v") || qp.has("list")) return false;
+        return (
+          segs.length === 0 ||
+          (segs.length === 1 && ["shorts", "feed", "subscriptions", "results", "explore"].includes(segs[0])) ||
+          (segs.length === 2 && segs[0] === "feed")
+        );
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function cleanPermalink(rawHref) {
+    try {
+      const u = new URL(String(rawHref || ""), location.href);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      for (const k of Array.from(u.searchParams.keys())) {
+        if (TRACKING_PARAMS.has(k.toLowerCase()) || k.startsWith("__cft__")) {
+          u.searchParams.delete(k);
+        }
+      }
+      u.hash = "";
+      return u.toString();
+    } catch (_) {
+      return "";
+    }
+  }
+
+  // FEED PERMALINK (#10): Walk up from the active <video> to its enclosing post
+  // card and return a single unambiguous post/video permalink so feed clicks
+  // never send `facebook.com/` or a stale cached stream from another post.
+  function resolveEnclosingPostPermalink(videoEl) {
+    if (!videoEl || typeof videoEl.closest !== "function") return null;
+    const container =
+      videoEl.closest('[role="article"], article, [data-pagelet*="FeedUnit"], shreddit-post') ||
+      videoEl.parentElement;
+    if (!container || typeof container.querySelectorAll !== "function") return null;
+
+    const host = location.hostname.toLowerCase().replace(/^(www|m|mobile|web)\./, "");
+    const patterns =
+      host === "facebook.com" || host === "fb.com"
+        ? [/\/reel\/\d+/i, /\/videos\/\d+/i, /\/watch\/?\?.*v=\d+/i, /story_fbid=/i, /\/posts\//i]
+        : host === "x.com" || host === "twitter.com"
+          ? [/\/status\/\d+/i]
+          : host === "reddit.com"
+            ? [/\/comments\/[a-z0-9]+/i]
+            : host === "instagram.com"
+              ? [/\/reel\/[a-zA-Z0-9_-]+/i, /\/p\/[a-zA-Z0-9_-]+/i]
+              : [];
+    if (patterns.length === 0) return null;
+
+    const found = new Set();
+    container.querySelectorAll("a[href]").forEach((a) => {
+      const cleaned = cleanPermalink(a.getAttribute("href") || a.href || "");
+      if (!cleaned) return;
+      if (patterns.some((re) => re.test(cleaned))) {
+        found.add(cleaned);
+      }
+    });
+    if (found.size === 1) {
+      return Array.from(found)[0];
+    }
+    return null;
+  }
+
+  function showPillHint(text) {
+    pillHintText = text;
+    pillHintUntil = Date.now() + 2800;
+    updatePill();
+    setTimeout(updatePill, 2900);
+  }
+
+  window.__pakdmPlayerHelpers = {
+    isBareSocialFeedUrl,
+    cleanPermalink,
+    resolveEnclosingPostPermalink,
+  };
 
   function hasRuntime() {
     return typeof chrome !== "undefined" && !!chrome.runtime && !!chrome.runtime.id;
@@ -54,6 +193,7 @@
       action: "reportSniffedMedia",
       url: u,
       referer: String(e.data.referer || location.href),
+      pageUrl: location.href,
       title: String(e.data.title || document.title || "")
     });
   });
@@ -85,7 +225,7 @@
     return "";
   }
 
-  function openStreamMenu(items) {
+  function openStreamMenu(items, { showAll = false } = {}) {
     closeMenu();
     if (!pill) return;
     menu = document.createElement("div");
@@ -96,7 +236,8 @@
     title.textContent = `PakDM Detected Media (${items.length})`;
     menu.appendChild(title);
 
-    items.slice(0, 10).forEach((it) => {
+    const visibleItems = showAll ? items.slice(0, 10) : items.slice(0, 4);
+    visibleItems.forEach((it) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "pakdm-stream-item";
@@ -122,6 +263,18 @@
       });
       menu.appendChild(btn);
     });
+
+    if (!showAll && items.length > 4) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "pakdm-stream-item";
+      moreBtn.textContent = `More options (${items.length - 4} more)`;
+      moreBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openStreamMenu(items, { showAll: true });
+      });
+      menu.appendChild(moreBtn);
+    }
 
     const pageBtn = document.createElement("button");
     pageBtn.type = "button";
@@ -207,7 +360,35 @@
         return;
       }
 
-      safeSend({ action: "getSniffedMedia" }, (res) => {
+      const vSrc = activeVideo?.currentSrc || activeVideo?.src || "";
+      if (vSrc && vSrc.startsWith("http")) {
+        safeSend({
+          action: "downloadDirect",
+          url: vSrc,
+          pageTitle: document.title || "",
+          tabUrl: location.href,
+          source: "floating_button"
+        });
+        return;
+      }
+
+      if (isBareSocialFeedUrl(location.href)) {
+        const postUrl = resolveEnclosingPostPermalink(activeVideo);
+        if (postUrl) {
+          safeSend({
+            action: "downloadMedia",
+            url: postUrl,
+            pageTitle: document.title || "",
+            tabUrl: postUrl,
+            source: "floating_button"
+          });
+        } else {
+          showPillHint("Open post/Reel directly");
+        }
+        return;
+      }
+
+      safeSend({ action: "getSniffedMedia", pageUrl: location.href }, (res) => {
         const items = res?.items || [];
         if (items.length > 1) {
           openStreamMenu(items);
@@ -223,24 +404,13 @@
           });
           return;
         }
-        const vSrc = activeVideo?.currentSrc || activeVideo?.src || "";
-        if (vSrc && vSrc.startsWith("http")) {
-          safeSend({
-            action: "downloadDirect",
-            url: vSrc,
-            pageTitle: document.title || "",
-            tabUrl: location.href,
-            source: "floating_button"
-          });
-        } else {
-          safeSend({
-            action: "downloadMedia",
-            url: location.href,
-            pageTitle: document.title || "",
-            tabUrl: location.href,
-            source: "floating_button"
-          });
-        }
+        safeSend({
+          action: "downloadMedia",
+          url: location.href,
+          pageTitle: document.title || "",
+          tabUrl: location.href,
+          source: "floating_button"
+        });
       });
     });
 
@@ -281,10 +451,15 @@
 
     const p = ensurePill();
     p.style.display = "inline-flex";
-    p.textContent =
-      sniffedCount > 0
-        ? `⬇ Download with PakDM (${sniffedCount})`
-        : "⬇ Download with PakDM";
+    if (pillHintText && Date.now() < pillHintUntil) {
+      p.textContent = pillHintText;
+    } else {
+      const feedMode = isBareSocialFeedUrl(location.href);
+      p.textContent =
+        !feedMode && sniffedCount > 0
+          ? `⬇ Download with PakDM (${sniffedCount})`
+          : "⬇ Download with PakDM";
+    }
 
     if (savedPos) {
       const c = clamp(savedPos.x, savedPos.y);
@@ -319,11 +494,22 @@
   window.addEventListener("resize", updatePill, { passive: true });
 
   setInterval(() => {
+    if (location.href !== lastObservedHref) {
+      lastObservedHref = location.href;
+      sniffedCount = 0;
+      closeMenu();
+      safeSend({ action: "clearTabMedia" });
+    }
     if (isHandledBySiteAdapter()) {
       updatePill();
       return;
     }
-    safeSend({ action: "getSniffedMedia" }, (res) => {
+    if (isBareSocialFeedUrl(location.href)) {
+      sniffedCount = 0;
+      updatePill();
+      return;
+    }
+    safeSend({ action: "getSniffedMedia", pageUrl: location.href }, (res) => {
       sniffedCount = res?.items?.length || 0;
       updatePill();
     });

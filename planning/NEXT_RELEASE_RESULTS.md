@@ -49,3 +49,11 @@
 - [x] Added `MediaService.bareSocialFeedGuidance` guard across `MediaDownloadDialog`, `AddDownloadDialog`, and `PopupWindowApp` so bare social homepages/feeds show clear guidance instead of a misleading login error.
 - [x] 16 focused Flutter tests (`phase4_routing_and_availability_test.dart`, `phase_b_reliability_test.dart`, `next_playlist_reliability_test.dart`) and `flutter analyze` (0 errors/warnings) passed locally.
 - [ ] Live end-to-end check across Windows extension popup, manual add, and Android Share with real playlist/feed URLs remains pending until Phase 6.
+
+## 5 · Active feed permalink, stale cache isolation and clean media menu
+
+- [x] Added enclosing post card permalink resolver (`resolveEnclosingPostPermalink`) and bare social feed guard (`isBareSocialFeedUrl`) in `extension/player_button.js` for Facebook, X, Reddit, and Instagram feeds — ambiguous cards refuse bare homepage submission and show an inline hint instead.
+- [x] Isolated previous-Reel / SPA navigation media caches via `pageUrl` filtering and `clearTabMedia` on URL transitions in `extension/background.js` and `extension/player_button.js`.
+- [x] Added query-param quality label extraction (`?quality=720` → `720p HD`, `?quality=1080` → `1080p HD`, etc.), rejected partial-MP4 reconciliation (`rejectedMediaByTab` blocking `page_hook.js` re-injection), and top-4 meaningful dropdown choices with a "More options" expander.
+- [x] All six extension JS syntax checks and all four Node test suites passed locally (20 handoff cases, 12 media contract cases, 56 active media cases, and store MV3/Firefox MV2/Debug isolation).
+- [ ] Live 4-browser (Chrome, Edge, Brave, Firefox) feed scroll, Reel A → B, and Save As ON/OFF physical verification remains pending.

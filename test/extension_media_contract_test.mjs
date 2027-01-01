@@ -193,7 +193,9 @@ async function run() {
   let qResp = null;
   onMessage({ action: "getSniffedMedia", tabId: 9 }, { tab: { id: 9 } }, (r) => { qResp = r; });
   assert.equal(qResp.items.length, 2, "Distinct quality query variants across frames must be preserved");
-  console.log("[PASS] Same-path quality query variants across frames preserved");
+  const qLabels = Array.from(qResp.items.map((x) => x.qualityLabel)).sort();
+  assert.equal(qLabels.join(","), "1080p HD,720p HD", "Query quality params must produce distinct quality labels");
+  console.log("[PASS] Same-path quality query variants across frames preserved with accurate quality labels");
 
   // 9. Standalone short.ts (1 MB) & game-1.ts (50 MB) kept; live/00452.ts & partial Content-Range hidden
   assert.equal(
@@ -226,6 +228,140 @@ async function run() {
     null
   );
   console.log("[PASS] Standalone .ts kept; live numeric .ts & partial Content-Range MP4 hidden");
+
+  // 10. Rejected partial MP4 cannot be re-injected by URL-only page_hook reportSniffedMedia
+  ctx.markRejectedMedia(10, "https://media.example.org/stream/chunked.mp4", 0);
+  onMessage(
+    { action: "reportSniffedMedia", url: "https://media.example.org/stream/chunked.mp4", title: "Chunked" },
+    { tab: { id: 10, url: "https://watch.example.org/demo" }, frameId: 0 },
+    () => {}
+  );
+  let rejResp = null;
+  onMessage({ action: "getSniffedMedia", tabId: 10 }, { tab: { id: 10 } }, (r) => { rejResp = r; });
+  assert.equal(rejResp.items.length, 0, "Rejected partial MP4 must stay excluded from media menu");
+  console.log("[PASS] Rejected partial MP4 stays excluded when page_hook re-reports URL");
+
+  // 11. Previous-Reel stale cache isolation via pageUrl filter and clearTabMedia
+  onMessage(
+    {
+      action: "reportSniffedMedia",
+      url: "https://media.example.org/reel-a.mp4",
+      pageUrl: "https://www.facebook.com/reel/111111",
+      title: "Reel A",
+    },
+    { tab: { id: 11, url: "https://www.facebook.com/reel/111111" }, frameId: 0 },
+    () => {}
+  );
+  let reelBResp = null;
+  onMessage(
+    { action: "getSniffedMedia", tabId: 11, pageUrl: "https://www.facebook.com/reel/222222" },
+    { tab: { id: 11, url: "https://www.facebook.com/reel/222222" } },
+    (r) => { reelBResp = r; }
+  );
+  assert.equal(reelBResp.items.length, 0, "Reel A stream must not leak into Reel B");
+  onMessage({ action: "clearTabMedia", tabId: 11 }, { tab: { id: 11 } }, () => {});
+  let clearedResp = null;
+  onMessage({ action: "getSniffedMedia", tabId: 11 }, { tab: { id: 11 } }, (r) => { clearedResp = r; });
+  assert.equal(clearedResp.items.length, 0, "clearTabMedia must empty stale tab cache");
+  console.log("[PASS] SPA pageUrl filtering and clearTabMedia isolate previous-Reel streams");
+
+  // 12. player_button.js enclosing post permalink resolver (Facebook, X, Reddit)
+  const playerSrc = fs.readFileSync(path.resolve("extension/player_button.js"), "utf8");
+  function loadPlayerHelpers(href) {
+    const u = new URL(href);
+    const pCtx = {
+      console,
+      URL,
+      Set,
+      Array,
+      Date,
+      Math,
+      RegExp,
+      String,
+      Number,
+      Boolean,
+      setTimeout: () => 0,
+      setInterval: () => 0,
+      location: { href: u.toString(), hostname: u.hostname, pathname: u.pathname },
+      document: {
+        title: "Feed",
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        createElement: () => ({ addEventListener: () => {}, style: {}, appendChild: () => {}, getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }) }),
+        documentElement: { appendChild: () => {} },
+      },
+      window: {
+        innerWidth: 1280,
+        innerHeight: 800,
+        addEventListener: () => {},
+      },
+      chrome: {
+        runtime: { id: "pakdm-test", getManifest: () => ({ manifest_version: 3 }), sendMessage: () => {} },
+        storage: { local: { get: () => {}, set: () => {} } },
+      },
+    };
+    pCtx.window.window = pCtx.window;
+    vm.runInNewContext(playerSrc, pCtx);
+    return pCtx.window.__pakdmPlayerHelpers;
+  }
+
+  const fbH = loadPlayerHelpers("https://www.facebook.com/");
+  assert.equal(fbH.isBareSocialFeedUrl("https://www.facebook.com/"), true);
+  assert.equal(fbH.isBareSocialFeedUrl("https://www.facebook.com/reel/987654321"), false);
+  const fakeFbVideo = {
+    closest: () => ({
+      querySelectorAll: () => [
+        { getAttribute: () => "https://www.facebook.com/reel/987654321?__cft__[0]=abc&__tn__=xyz" },
+      ],
+    }),
+  };
+  assert.equal(
+    fbH.resolveEnclosingPostPermalink(fakeFbVideo),
+    "https://www.facebook.com/reel/987654321",
+    "Facebook feed card must resolve clean Reel permalink"
+  );
+  const ambiguousFbVideo = {
+    closest: () => ({
+      querySelectorAll: () => [
+        { getAttribute: () => "https://www.facebook.com/reel/111111" },
+        { getAttribute: () => "https://www.facebook.com/reel/222222" },
+      ],
+    }),
+  };
+  assert.equal(
+    fbH.resolveEnclosingPostPermalink(ambiguousFbVideo),
+    null,
+    "Ambiguous card with two conflicting post links must return null"
+  );
+
+  const xH = loadPlayerHelpers("https://x.com/home");
+  assert.equal(xH.isBareSocialFeedUrl("https://x.com/home"), true);
+  const fakeXVideo = {
+    closest: () => ({
+      querySelectorAll: () => [
+        { getAttribute: () => "/creator/status/1900123456789?ref=twsrc" },
+      ],
+    }),
+  };
+  assert.equal(
+    xH.resolveEnclosingPostPermalink(fakeXVideo),
+    "https://x.com/creator/status/1900123456789"
+  );
+
+  const redditH = loadPlayerHelpers("https://www.reddit.com/r/flutter/");
+  assert.equal(redditH.isBareSocialFeedUrl("https://www.reddit.com/r/flutter/"), true);
+  const fakeRedditVideo = {
+    closest: () => ({
+      querySelectorAll: () => [
+        { getAttribute: () => "/r/flutter/comments/abc123/demo_post/?utm_source=share" },
+      ],
+    }),
+  };
+  assert.equal(
+    redditH.resolveEnclosingPostPermalink(fakeRedditVideo),
+    "https://www.reddit.com/r/flutter/comments/abc123/demo_post/"
+  );
+  console.log("[PASS] Enclosing feed post permalink resolver verified for Facebook, X and Reddit");
 
   console.log("ALL EXTENSION MEDIA CONTRACT TESTS PASSED!");
 }
