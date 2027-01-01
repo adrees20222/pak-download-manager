@@ -281,7 +281,10 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
             children: [
               TextField(
                 controller: _urlCtrl,
-                autofocus: true,
+                // INVARIANT (#09): Never auto-open the soft keyboard when a URL
+                // is already prefilled (e.g. Android Share or clipboard handoff).
+                autofocus: widget.initialUrl == null ||
+                    widget.initialUrl!.trim().isEmpty,
                 decoration: const InputDecoration(
                   labelText: 'Download URL, Magnet, or .torrent path',
                   hintText: 'https://... or magnet:?xt=urn:btih:...',
@@ -360,38 +363,48 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
                   border: OutlineInputBorder(),
                 ),
               ),
-              const SizedBox(height: 12),
-              Row(
+              const SizedBox(height: 8),
+              ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                childrenPadding: const EdgeInsets.only(bottom: 6),
+                title: const Text(
+                  'Advanced options (Connections, SHA-256)',
+                  style: TextStyle(fontSize: 13),
+                ),
                 children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('Connections: $_connections'),
-                        Slider(
-                          value: _connections.toDouble(),
-                          min: 1,
-                          max: 32,
-                          divisions: 31,
-                          onChanged: (v) =>
-                              setState(() => _connections = v.round()),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Connections: $_connections'),
+                            Slider(
+                              value: _connections.toDouble(),
+                              min: 1,
+                              max: 32,
+                              divisions: 31,
+                              onChanged: (v) =>
+                                  setState(() => _connections = v.round()),
+                            ),
+                          ],
                         ),
-                      ],
+                      ),
+                    ],
+                  ),
+                  TextField(
+                    controller: _shaCtrl,
+                    onChanged: (v) {
+                      _userEditedSha =
+                          v.trim().isNotEmpty && v != _lastAutoSha;
+                    },
+                    decoration: const InputDecoration(
+                      labelText: 'Expected SHA-256 (optional)',
+                      hintText: 'Verify integrity automatically on finish',
+                      border: OutlineInputBorder(),
                     ),
                   ),
                 ],
-              ),
-              TextField(
-                controller: _shaCtrl,
-                onChanged: (v) {
-                  _userEditedSha =
-                      v.trim().isNotEmpty && v != _lastAutoSha;
-                },
-                decoration: const InputDecoration(
-                  labelText: 'Expected SHA-256 (optional)',
-                  hintText: 'Verify integrity automatically on finish',
-                  border: OutlineInputBorder(),
-                ),
               ),
               if (_submitError != null) ...[
                 const SizedBox(height: 10),

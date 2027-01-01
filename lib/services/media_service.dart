@@ -2284,24 +2284,36 @@ class MediaService {
       );
     }
 
+    // INVARIANT (#10): Probe HD & SD content-lengths in parallel (max 2) with
+    // a bounded 4s timeout instead of sequentially (6s + 6s) so social share
+    // dialogs open quickly on mobile.
+    final cleanHd =
+        (hdUrl != null && hdUrl.startsWith('http')) ? hdUrl.replaceAll('&amp;', '&') : null;
+    final cleanSd = (extractedUrl != null &&
+            extractedUrl.startsWith('http') &&
+            extractedUrl != hdUrl)
+        ? extractedUrl.replaceAll('&amp;', '&')
+        : null;
+
+    final sizes = await Future.wait<int?>([
+      if (cleanHd != null) _probeContentLength(cleanHd),
+      if (cleanSd != null) _probeContentLength(cleanSd),
+    ]);
+    var sizeIdx = 0;
     final formats = <MediaFormatOption>[];
-    if (hdUrl != null && hdUrl.startsWith('http')) {
-      final cleanHd = hdUrl.replaceAll('&amp;', '&');
+    if (cleanHd != null) {
       formats.add(MediaFormatOption(
         label: 'HD Video (MP4)',
         extension: 'mp4',
-        sizeBytes: await _probeContentLength(cleanHd),
+        sizeBytes: sizes[sizeIdx++],
         directUrl: cleanHd,
       ));
     }
-    if (extractedUrl != null &&
-        extractedUrl.startsWith('http') &&
-        extractedUrl != hdUrl) {
-      final cleanSd = extractedUrl.replaceAll('&amp;', '&');
+    if (cleanSd != null) {
       formats.add(MediaFormatOption(
-        label: hdUrl != null ? 'SD Video (MP4)' : 'Video (MP4)',
+        label: cleanHd != null ? 'SD Video (MP4)' : 'Video (MP4)',
         extension: 'mp4',
-        sizeBytes: await _probeContentLength(cleanSd),
+        sizeBytes: sizes[sizeIdx++],
         directUrl: cleanSd,
       ));
     }
@@ -2312,7 +2324,7 @@ class MediaService {
   static Future<int?> _probeContentLength(String url) async {
     try {
       final resp =
-          await http.head(Uri.parse(url)).timeout(const Duration(seconds: 6));
+          await http.head(Uri.parse(url)).timeout(const Duration(seconds: 4));
       final len = resp.headers['content-length'];
       return len != null ? int.tryParse(len) : null;
     } catch (_) {

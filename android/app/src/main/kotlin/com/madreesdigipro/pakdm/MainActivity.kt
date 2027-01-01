@@ -141,7 +141,7 @@ class MainActivity : FlutterActivity() {
                         result.success(false)
                     }
                 }
-                "moveTaskToBack" -> {
+                "moveToBack", "moveTaskToBack" -> {
                     val moved = moveTaskToBack(true)
                     if (!moved) {
                         val home = Intent(Intent.ACTION_MAIN).apply {
@@ -457,8 +457,15 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun extractSharedText(intent: Intent?) {
+        // INVARIANT (#07): Consume ACTION_SEND EXTRA_TEXT exactly once so
+        // Activity recreation or launcher reopen never replays a stale share popup.
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            val incoming = intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!incoming.isNullOrBlank()) {
+                sharedText = incoming
+            }
+            intent.removeExtra(Intent.EXTRA_TEXT)
+            intent.action = Intent.ACTION_MAIN
         }
     }
 

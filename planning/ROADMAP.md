@@ -25,11 +25,11 @@
 | 03 | Shared | Flat Category Folders (`Downloads\PakDM Video`, `PakDM Music`, etc.) | P1 | 7 | ⬜ Planned |
 | 04 | Extension | Browser vs PakDM Double Popup Prevention (Single Confirmed Owner) | P0 | 2 | 🟡 Ready to Test |
 | 05 | Extension | Clean Media Menu (Fix `[undefined]`, Hide HLS Chunks, Clean Qualities) | P0 | 3 | 🟡 Ready to Test |
-| 06 | Android | Share Dismissal Fix (Back Button & Outside Tap Never Stuck) | P0 | 5 | ⬜ Planned |
-| 07 | Android | Consecutive Multi-Share Handling (No Stale Popup / No Silent Drop) | P0 | 5 | ⬜ Planned |
-| 08 | Android | Preserve Open Built-in Browser Tabs & State During Share | P0 | 5 | ⬜ Planned |
-| 09 | Android | Lightweight & Compact Share Flow (Fast Startup on Android <15) | P0 | 5 | ⬜ Planned |
-| 10 | Android | Social Videos: Show Qualities First, Fetch Sizes in Parallel (Max 2) | P1 | 5 | ⬜ Planned |
+| 06 | Android | Share Dismissal Fix (Back Button & Outside Tap Never Stuck) | P0 | 5 | 🟡 Ready to Test |
+| 07 | Android | Consecutive Multi-Share Handling (No Stale Popup / No Silent Drop) | P0 | 5 | 🟡 Ready to Test |
+| 08 | Android | Preserve Open Built-in Browser Tabs & State During Share | P0 | 5 | 🟡 Ready to Test |
+| 09 | Android | Lightweight & Compact Share Flow (Fast Startup on Android <15) | P0 | 5 | 🟡 Ready to Test |
+| 10 | Android | Social Videos: Show Qualities First, Fetch Sizes in Parallel (Max 2) | P1 | 5 | 🟡 Ready to Test |
 | 11 | Shared | Smart Idle Polling (Protect Scheduler, Pending Events & Battery/Wi-Fi) | P1 | 6 | ⬜ Planned |
 | 12 | Shared | Per-Row Progress Updates + `_byEngineId` Lookup Map (Smooth 300–1,000 Rows) | P1 | 6 | ⬜ Planned |
 | 13 | Shared | Lazy Browser & Adblock Init (Active on First Page, No Warm Tab Loss) | P1 | 6 | ⬜ Planned |

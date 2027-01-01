@@ -144,6 +144,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _mobileTabIndex = 0; // 0 = Home, 1 = Browser, 2 = Settings
   bool _showMobileDownloads = false;
   bool _shareOverlayMode = false;
+  int _shareSeq = 0;
+  String? _activeShareUrl;
   bool _openedPlaylistFromShare = false;
   VoidCallback? _playlistShareFinishCallback;
   int? _highlightedUiId;
@@ -218,11 +220,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       await AppProfile.assertIsolationBoundaries();
     }
     await _initControllerAndWelcome();
+    // INVARIANT (#09): Check Android Share intent BEFORE starting non-critical
+    // background work (clipboard watcher, OTA check) so shared links open fast.
+    if (Platform.isAndroid) {
+      await _initAndroidShareListener();
+    }
     await _ipc.start();
     if (Platform.isWindows && !Platform.environment.containsKey('FLUTTER_TEST')) {
       unawaited(NativeHostService.syncManifestsAndRegistry());
     }
-    _initAndroidShareListener();
     _initClipboardWatcher();
     if (AppProfile.allowLiveOtaUpdates) {
       _checkUpdatesSilently();
@@ -233,12 +239,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await _controller.init();
     if (!mounted ||
         widget.startMinimized ||
+        _shareOverlayMode ||
         _controller.welcomeShown ||
         Platform.environment.containsKey('FLUTTER_TEST')) {
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _controller.welcomeShown) return;
+      if (!mounted || _shareOverlayMode || _controller.welcomeShown) return;
       _openWelcomeGuide();
     });
   }
@@ -765,27 +772,48 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         onFlowFinished?.call();
       case UrlRouteKind.socialMedia:
       case UrlRouteKind.adaptiveStream:
+        // INVARIANT (#06): Single completion path — whether the user taps
+        // Cancel, presses Android Back, taps outside the dialog, or starts a
+        // download, always finish the share session cleanly UNLESS the user
+        // intentionally navigated into Playlist Downloader.
+        var navigatedIntoApp = false;
+        var flowFinished = false;
+        void finishOnce() {
+          if (flowFinished) return;
+          flowFinished = true;
+          onFlowFinished?.call();
+        }
         await MediaDownloadDialog.show(
           context,
           controller: _controller,
           initialUrl: decision.resolvedUrl ?? decision.normalizedInput,
           fromShare: fromShare,
-          onOpenMainWindow: _openMainWindowForTask,
-          onFlowFinished: onFlowFinished,
-          onOpenPlaylistDownloader: (u) => _openPlaylistDownloaderWithUrl(
-            u,
-            fromShare: fromShare,
-            onFlowFinished: onFlowFinished,
-          ),
+          onOpenMainWindow: (uiId) {
+            navigatedIntoApp = true;
+            _openMainWindowForTask(uiId);
+          },
+          onFlowFinished: finishOnce,
+          onOpenPlaylistDownloader: (u) {
+            navigatedIntoApp = true;
+            _openPlaylistDownloaderWithUrl(
+              u,
+              fromShare: fromShare,
+              onFlowFinished: finishOnce,
+            );
+          },
         );
+        if (!navigatedIntoApp) {
+          finishOnce();
+        }
       case UrlRouteKind.webPage:
       case UrlRouteKind.webSearch:
         setState(() {
           _browserUrl = decision.resolvedUrl ?? decision.normalizedInput;
           _mobileTabIndex = 1;
           _showMobileDownloads = false;
+          _shareOverlayMode = false;
         });
-        onFlowFinished?.call();
+        // Intentional navigation to Built-in Browser keeps the app visible.
       case UrlRouteKind.ambiguousUrl:
         final msg = decision.errorMessage ??
             'Could not determine file type automatically.';
@@ -829,18 +857,27 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final match = RegExp(r'(?:https?://\S+|magnet:\?[^\s]+)').firstMatch(text);
     final url = match?.group(0);
     if (url == null || !mounted) return;
-    setState(() => _shareOverlayMode = true);
+    // INVARIANT (#07): Deduplicate identical open share URLs; when a different
+    // link arrives, bump `_shareSeq` and dismiss any stale dialog so the old
+    // share can never overwrite or minimize the new one.
+    if (_shareOverlayMode && _activeShareUrl == url) return;
+    if (_shareOverlayMode && Navigator.of(context, rootNavigator: true).canPop()) {
+      Navigator.of(context, rootNavigator: true).pop();
+    }
+    final seq = ++_shareSeq;
+    _activeShareUrl = url;
+    _shareOverlayMode = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || seq != _shareSeq) return;
       unawaited(_routeUserInput(
         url,
         fromShare: true,
         onFlowFinished: () {
-          if (mounted) {
-            setState(() => _shareOverlayMode = false);
-            if (Platform.isAndroid) {
-              _shareChannel.invokeMethod('moveToBack').catchError((_) {});
-            }
+          if (!mounted || seq != _shareSeq) return;
+          _shareOverlayMode = false;
+          _activeShareUrl = null;
+          if (Platform.isAndroid) {
+            _shareChannel.invokeMethod('moveTaskToBack').catchError((_) {});
           }
         },
       ));
@@ -1543,21 +1580,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         final showFullTitle = screenWidth >= 1120;
         final showNavLabels = screenWidth >= 960;
         final showInlineTools = screenWidth >= 1200;
-        if (_shareOverlayMode && !isWide) {
-          return const Scaffold(
-            backgroundColor: Colors.black87,
-            body: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  CircularProgressIndicator(),
-                  SizedBox(height: 12),
-                  Text('PakDM - Preparing download...'),
-                ],
-              ),
-            ),
-          );
-        }
+        // INVARIANT (#08 & #09): Never replace the root Scaffold/IndexedStack
+        // with a black "Preparing download..." screen on Android Share — keeping
+        // the live widget tree preserves open Built-in Browser tabs & state.
         final items = _controller.items;
         final limitLabel = _controller.globalSpeedLimitKbps == 0
             ? 'Speed: Max'
