@@ -11,19 +11,20 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-0E7C5B?style=for-the-badge)](LICENSE)
 [![Zero Ads](https://img.shields.io/badge/100%25%20Free-Zero%20Ads%20%7C%20Offline--First-2E7D32?style=for-the-badge)](#privacy--security)
 
-[⬇️ Download v1.7.4](https://github.com/adrees20222/pak-download-manager/releases/tag/v1.7.4) • [🌐 Website](https://adrees20222.github.io/pak-download-manager/) • [🧩 Chrome Web Store](https://chromewebstore.google.com/detail/bcpicljackaecniooofmfemkpndmodkb) • [🦊 Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) • [🌀 Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/nfedpliaohoipmcjbbfmokdbkjljgckl) • [🤝 Support](https://madreesdigipro.blogspot.com/p/support.html) • [☕ Donate](https://madreesdigipro.blogspot.com/p/donate.html)
+[⬇️ Download v1.7.5](https://github.com/adrees20222/pak-download-manager/releases/tag/v1.7.5) • [🌐 Website](https://adrees20222.github.io/pak-download-manager/) • [🆚 IDM Alternative](https://adrees20222.github.io/pak-download-manager/idm-alternative/) • [🧩 Chrome Web Store](https://chromewebstore.google.com/detail/bcpicljackaecniooofmfemkpndmodkb) • [🦊 Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) • [🌀 Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/nfedpliaohoipmcjbbfmokdbkjljgckl) • [🤝 Support](https://madreesdigipro.blogspot.com/p/support.html) • [☕ Donate](https://madreesdigipro.blogspot.com/p/donate.html)
 
 </div>
 
 ---
 
-## What's new in v1.7.4
+## What's new in v1.7.5
 
-- **Smaller downloads.** Windows Setup is 15.45 MiB. The Android ARM64 APK is 34.73 MiB, down from 40.93 MiB.
-- **Windows setup.** The installer defaults to Program Files and offers standard and clean uninstall options.
-- **Fewer interruptions.** The Details window closes after PakDM saves your task. Follow progress in Downloads or the Android notification.
-- **Playlist retries.** If part of a playlist fails to enter the queue, you can retry the remaining selections.
-- **Simpler folders.** With automatic categories on, new downloads go directly into folders such as `Downloads/PakDM Video` and `Downloads/PakDM Documents`.
+- **Half-size Android APKs.** ARM64 APK dropped to **17.60 MiB** (down from 34.73 MiB in v1.7.4 and 40.93 MiB in v1.7.3) and Universal APK dropped to **44.75 MiB** (down from 94.36 MiB), with faster cold startup verified on device.
+- **Pause & resume protection.** Serialized per-task media workers preserve partial downloads on Pause and app restart; staging cleans up only on completion or explicit delete.
+- **PGP-verified `yt-dlp` updates.** Tool updates now verify official OpenPGP-signed SHA-256 checksums (`SHA2-256SUMS.sig`) with atomic backup and rollback on failure.
+- **Playlist reliability & quality ceilings.** Preserves selected quality ceilings (720p stays ≤720p), distinct availability states (`Sign-in Required`, `Check Failed`, `Private`, `Deleted`), per-host backoff, and stable entry identities on retry.
+- **Cleaner Windows upgrade & uninstall.** Safely retires legacy AppData installs and targets exact `com.pakdm` support paths on Clean Uninstall while keeping completed downloads untouched.
+- **Social feed & routing guards.** Full playlists always route to Playlist Downloader, bare social homepages show clear guidance, and **Companion v1.7.6** resolves enclosing feed post permalinks & isolates stale Reel caches.
 
 ## 🎬 Demo & Walkthrough Video (v1.7.3)
 
@@ -51,7 +52,7 @@
 
 ## ⚙️ How It Works (3 Simple Steps)
 
-1. **Install PakDM v1.7.4** using the Windows installer or the Android APK for your device. When updating Android, keep the same APK variant.
+1. **Install PakDM v1.7.5** using the Windows installer or the Android APK for your device. When updating Android, keep the same APK variant.
 2. **Send a link** using PakDM Companion in Chrome, Brave, Firefox or Edge. On Android, choose **Share → PakDM**.
 3. **Check the details** and select **Start Download**. PakDM saves the task and downloads the file in the background.
 
@@ -60,7 +61,7 @@
 ## ✨ Key Features (At a Glance)
 
 - **⚡ Multi-part downloads** use up to 32 connections on supported servers, with pause and resume.
-- **🧩 PakDM Companion v1.7.5** offers a shorter media menu and filters common streaming fragments.
+- **🧩 PakDM Companion v1.7.6** resolves feed post permalinks, isolates previous-Reel caches, filters streaming fragments and shows clean quality labels.
 - **📁 Pixeldrain** supports file previews and SHA-256 verification.
 - **🎬 Playlist Downloader** lets you preview entries, skip known unavailable videos, select a quality and schedule a batch.
 - **🛡️ Built-in browser** includes ad blocking, an element picker, bookmarks and offline study bundles.
@@ -71,7 +72,7 @@
 
 ## 📊 How PakDM Compares
 
-| Feature | **PakDM v1.7.4** | **IDM** | **VidMate / SnapTube** |
+| Feature | **PakDM v1.7.5** | **IDM** | **VidMate / SnapTube** |
 | :--- | :---: | :---: | :---: |
 | **Price & License** | ✅ **100% Free & Open Source (MIT)** | ❌ Paid ($24.95+) | ❌ Closed-Source + Heavy Ads |
 | **Platforms** | ✅ **Windows PC + Android** | ❌ Windows Only | ❌ Android Only |
@@ -86,15 +87,15 @@
 
 ## ⬇️ Download Installers & Store Extensions
 
-Choose a file below or [read the v1.7.4 release notes](https://github.com/adrees20222/pak-download-manager/releases/tag/v1.7.4). PakDM Companion is distributed separately through the browser stores.
+Choose a file below or [read the v1.7.5 release notes](https://github.com/adrees20222/pak-download-manager/releases/tag/v1.7.5). PakDM Companion is distributed separately through the browser stores.
 
 | Platform | File / Store Link | Notes |
 | :--- | :--- | :--- |
-| **🪟 Windows 10/11** | [PakDownloadManager-Setup-v1.7.4.exe](https://github.com/adrees20222/pak-download-manager/releases/download/v1.7.4/PakDownloadManager-Setup-v1.7.4.exe) | 15.45 MiB · Installs in Program Files. Requires administrator approval. |
-| **🤖 Android ARM64** | [pakdm-android-arm64-v8a-v1.7.4.apk](https://github.com/adrees20222/pak-download-manager/releases/download/v1.7.4/pakdm-android-arm64-v8a-v1.7.4.apk) | 34.73 MiB · Recommended for most modern Android phones. |
-| **🤖 Android ARM32** | [pakdm-android-armeabi-v7a-v1.7.4.apk](https://github.com/adrees20222/pak-download-manager/releases/download/v1.7.4/pakdm-android-armeabi-v7a-v1.7.4.apk) | 28.99 MiB · For older 32-bit ARM phones and tablets. |
-| **🤖 Android x86_64** | [pakdm-android-x86_64-v1.7.4.apk](https://github.com/adrees20222/pak-download-manager/releases/download/v1.7.4/pakdm-android-x86_64-v1.7.4.apk) | 37.74 MiB · For x86_64 devices and emulators. |
-| **🤖 Android Universal** | [pakdm-android-universal-v1.7.4.apk](https://github.com/adrees20222/pak-download-manager/releases/download/v1.7.4/pakdm-android-universal-v1.7.4.apk) | 94.36 MiB · Includes all three architectures. Choose this for a first install if you are unsure. |
+| **🪟 Windows 10/11** | [PakDownloadManager-Setup-v1.7.5.exe](https://github.com/adrees20222/pak-download-manager/releases/download/v1.7.5/PakDownloadManager-Setup-v1.7.5.exe) | 15.77 MiB · Installs in Program Files. Requires administrator approval. |
+| **🤖 Android ARM64** | [pakdm-android-arm64-v8a-v1.7.5.apk](https://github.com/adrees20222/pak-download-manager/releases/download/v1.7.5/pakdm-android-arm64-v8a-v1.7.5.apk) | 17.60 MiB · Recommended for most modern Android phones. |
+| **🤖 Android ARM32** | [pakdm-android-armeabi-v7a-v1.7.5.apk](https://github.com/adrees20222/pak-download-manager/releases/download/v1.7.5/pakdm-android-armeabi-v7a-v1.7.5.apk) | 16.17 MiB · For older 32-bit ARM phones and tablets. |
+| **🤖 Android x86_64** | [pakdm-android-x86_64-v1.7.5.apk](https://github.com/adrees20222/pak-download-manager/releases/download/v1.7.5/pakdm-android-x86_64-v1.7.5.apk) | 18.09 MiB · For x86_64 devices and emulators. |
+| **🤖 Android Universal** | [pakdm-android-universal-v1.7.5.apk](https://github.com/adrees20222/pak-download-manager/releases/download/v1.7.5/pakdm-android-universal-v1.7.5.apk) | 44.75 MiB · Includes all three architectures. Choose this for a first install if you are unsure. |
 | **🧩 Chrome / Brave** | [Chrome Web Store](https://chromewebstore.google.com/detail/bcpicljackaecniooofmfemkpndmodkb) | Official 1-click companion |
 | **🦊 Firefox** | [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pak-download-manager/) | Official signed companion |
 | **🌀 Microsoft Edge** | [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/nfedpliaohoipmcjbbfmokdbkjljgckl) | Official Edge companion |

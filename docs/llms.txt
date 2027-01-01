@@ -1,0 +1,25 @@
+# Pak Download Manager (PakDM)
+
+> Free, open-source (MIT), zero-ad, offline-first cross-platform download manager for Windows and Android powered by a native Rust engine and Flutter UI.
+
+## Summary
+- **Current App Release:** v1.7.5 (Windows x64 Setup 15.77 MiB; Android ARM64 APK 17.60 MiB; Android Universal APK 44.75 MiB)
+- **Companion Browser Extension:** v1.7.6 (Chrome Web Store MV3, Microsoft Edge Add-ons MV3, Brave via Chrome Web Store, Mozilla Firefox Add-ons MV2)
+- **License:** MIT License (100% free, no ads, no telemetry)
+- **Author:** Muhammad Adrees (`madreesdigipro`)
+
+## Key Capabilities
+- **High-Speed Rust Engine:** Up to 32 parallel HTTP/HTTPS connections, crash-safe pause/resume, SHA-256 & BLAKE3 verification, speed limiter, and scheduler.
+- **YouTube Playlists & Social Video:** Dedicated Playlist Downloader with availability filtering, quality ceiling preservation (e.g. 720p stays <= 720p), HLS (`.m3u8`) / DASH (`.mpd`) remuxing, TikTok, Instagram Reels, Facebook, X, Reddit, and PGP-verified `yt-dlp` updates.
+- **BitTorrent & Magnet:** Dedicated Torrent Downloader with selective file checklist, BEP-27 private torrent protection, and persistent DHT.
+- **Built-in Ad-Blocking Browser:** Multi-layer Rust adblock engine (`adblock-rust` + EasyList/uBO/ABPindo), interactive Element Picker, bookmarks, and offline study bundles.
+- **Security:** Ed25519-signed OTA manifests, SHA-256 checksums, strict secret/profile isolation.
+
+## Canonical URLs
+- Website: https://adrees20222.github.io/pak-download-manager/
+- IDM Alternative Comparison: https://adrees20222.github.io/pak-download-manager/idm-alternative/
+- YouTube Playlist & HLS Downloader: https://adrees20222.github.io/pak-download-manager/youtube-playlist-downloader/
+- Android Download Manager: https://adrees20222.github.io/pak-download-manager/android-download-manager/
+- Browser Extensions: https://adrees20222.github.io/pak-download-manager/browser-extension/
+- GitHub Repository: https://github.com/adrees20222/pak-download-manager
+- Latest Release: https://github.com/adrees20222/pak-download-manager/releases/latest
