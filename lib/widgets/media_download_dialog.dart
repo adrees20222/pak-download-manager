@@ -134,6 +134,17 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
     final url = _urlCtrl.text.trim();
     if (url.isEmpty) return;
 
+    final feedGuidance = MediaService.bareSocialFeedGuidance(url);
+    if (feedGuidance != null) {
+      setState(() {
+        _loading = false;
+        _error = feedGuidance;
+        _result = null;
+        _playlistRedirectUrl = null;
+      });
+      return;
+    }
+
     final ytClass = MediaService.classifyYouTubeUrl(url);
     if (ytClass.kind == YouTubeUrlKind.fullPlaylist) {
       setState(() {

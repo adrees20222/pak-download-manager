@@ -8,20 +8,36 @@ enum PlaylistAvailabilityState {
   privateVideo,
   deletedVideo,
   blockedOrDrm,
+  loginRequired,
   metadataFailed,
   unavailable,
+  unknown,
 }
 
 extension PlaylistAvailabilityExt on PlaylistAvailabilityState {
-  bool get isBlocked => this != PlaylistAvailabilityState.available;
+  /// Confirmed non-downloadable items that must stay excluded from Select All,
+  /// Range, Invert, Restart, and Scheduler batches.
+  bool get isConfirmedBlocked =>
+      this == PlaylistAvailabilityState.privateVideo ||
+      this == PlaylistAvailabilityState.deletedVideo ||
+      this == PlaylistAvailabilityState.blockedOrDrm ||
+      this == PlaylistAvailabilityState.unavailable;
+
+  /// Items that cannot be blindly queued without user action or re-check.
+  bool get isBlocked =>
+      isConfirmedBlocked ||
+      this == PlaylistAvailabilityState.loginRequired ||
+      this == PlaylistAvailabilityState.metadataFailed;
 
   String get badgeLabel => switch (this) {
         PlaylistAvailabilityState.available => 'Ready',
         PlaylistAvailabilityState.privateVideo => 'Skipped — Private',
         PlaylistAvailabilityState.deletedVideo => 'Skipped — Deleted',
         PlaylistAvailabilityState.blockedOrDrm => 'Skipped — Blocked/DRM',
-        PlaylistAvailabilityState.metadataFailed => 'Metadata Failed',
+        PlaylistAvailabilityState.loginRequired => 'Sign-in Required',
+        PlaylistAvailabilityState.metadataFailed => 'Check Failed',
         PlaylistAvailabilityState.unavailable => 'Skipped — Unavailable',
+        PlaylistAvailabilityState.unknown => 'Unverified',
       };
 
   static PlaylistAvailabilityState fromError(String? error) {
@@ -33,17 +49,28 @@ extension PlaylistAvailabilityExt on PlaylistAvailabilityState {
     if (lower.contains('deleted') || lower.contains('removed')) {
       return PlaylistAvailabilityState.deletedVideo;
     }
+    if (lower.contains('login') ||
+        lower.contains('sign-in') ||
+        lower.contains('sign in') ||
+        lower.contains('age')) {
+      return PlaylistAvailabilityState.loginRequired;
+    }
     if (lower.contains('drm') ||
         lower.contains('geo') ||
         lower.contains('blocked') ||
         lower.contains('country') ||
+        lower.contains('region') ||
         lower.contains('copyright')) {
       return PlaylistAvailabilityState.blockedOrDrm;
     }
     if (lower.contains('timeout') ||
         lower.contains('network') ||
-        lower.contains('metadata')) {
+        lower.contains('metadata') ||
+        lower.contains('check failed')) {
       return PlaylistAvailabilityState.metadataFailed;
+    }
+    if (lower.contains('unknown')) {
+      return PlaylistAvailabilityState.unknown;
     }
     return PlaylistAvailabilityState.unavailable;
   }

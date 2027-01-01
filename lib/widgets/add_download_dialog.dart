@@ -202,6 +202,14 @@ class _AddDownloadDialogState extends State<AddDownloadDialog> {
       );
       return;
     }
+    final feedGuidance = MediaService.bareSocialFeedGuidance(url);
+    if (feedGuidance != null) {
+      setState(() {
+        _submitting = false;
+        _submitError = feedGuidance;
+      });
+      return;
+    }
     if (MediaService.isMediaSiteUrl(url)) {
       Navigator.of(context).pop();
       MediaDownloadDialog.show(

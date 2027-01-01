@@ -602,6 +602,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
       return;
     }
+    if (action == 'open_playlist') {
+      final url = (payload['url'] as String? ?? '').trim();
+      final captureId = (payload['captureId'] as String? ?? '').trim();
+      if (captureId.isNotEmpty &&
+          _pendingCaptures[captureId]?['status'] == 'PENDING_CAPTURE') {
+        _markPendingCapture(captureId, 'DISMISSED');
+      }
+      if (Platform.isWindows) {
+        _windowChannel.invokeMethod('showFullWindow').catchError((_) {});
+      }
+      if (url.isNotEmpty) {
+        _openPlaylistDownloaderWithUrl(url);
+      }
+      return;
+    }
     if (action == 'showMain') {
       _openMainWindowForTask(uiId);
       return;

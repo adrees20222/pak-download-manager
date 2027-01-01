@@ -41,3 +41,11 @@
 - [x] Save failure returns to the original pending lease. Duplicate confirmations cannot start a second write. Expired popups disable both actions.
 - [x] 15 Flutter popup and IPC tests, all four extension suites and six JS syntax checks passed locally. The handoff suite includes 20 cases.
 - [ ] Actual Save As ON/OFF, browser restart and concurrent download managers still require browser-level verification. Mock timing does not prove suppression of a native prompt.
+
+## 4 · Availability, single playlist route and homepage guard
+
+- [x] Preserved distinct playlist availability states (`available`, `privateVideo`, `deletedVideo`, `blockedOrDrm`, `loginRequired`, `metadataFailed`, `unavailable`, `unknown`) so `loginRequired`/`ageRestricted`/`unknown` are no longer flattened into `available`.
+- [x] Standalone `PopupWindowApp` now detects full playlists and routes to `PlaylistDownloaderPage` via `POST /action` (`open_playlist`) instead of bypassing selection/quality with direct `media_playlist` queueing.
+- [x] Added `MediaService.bareSocialFeedGuidance` guard across `MediaDownloadDialog`, `AddDownloadDialog`, and `PopupWindowApp` so bare social homepages/feeds show clear guidance instead of a misleading login error.
+- [x] 16 focused Flutter tests (`phase4_routing_and_availability_test.dart`, `phase_b_reliability_test.dart`, `next_playlist_reliability_test.dart`) and `flutter analyze` (0 errors/warnings) passed locally.
+- [ ] Live end-to-end check across Windows extension popup, manual add, and Android Share with real playlist/feed URLs remains pending until Phase 6.

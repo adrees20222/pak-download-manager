@@ -91,6 +91,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
   bool _userEditedName = false;
   bool _usePixeldrainFastMirror = false;
   String? _error;
+  String? _playlistRedirectUrl;
   int? _fileSizeBytes;
   String? _fileTypeLabel;
   String? _expectedSha256;
@@ -284,11 +285,40 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
   Future<void> _inspectMedia() async {
     final url = _urlCtrl.text.trim();
     if (url.isEmpty) return;
+
+    // GUARD (#11): Bare social homepages/feeds are not downloadable videos.
+    final feedGuidance = MediaService.bareSocialFeedGuidance(url);
+    if (feedGuidance != null) {
+      setState(() {
+        _loading = false;
+        _error = feedGuidance;
+        _inspect = null;
+        _selectedFormat = null;
+        _playlistRedirectUrl = null;
+      });
+      return;
+    }
+
+    // ROUTE (#04): Full playlists always route to Playlist Downloader so
+    // availability filtering, quality ceilings, and selection are never bypassed.
+    final ytClass = MediaService.classifyYouTubeUrl(url);
+    if (ytClass.kind == YouTubeUrlKind.fullPlaylist) {
+      setState(() {
+        _loading = false;
+        _error = null;
+        _inspect = null;
+        _selectedFormat = null;
+        _playlistRedirectUrl = ytClass.canonicalPlaylistUrl ?? url;
+      });
+      return;
+    }
+
     setState(() {
       _loading = true;
       _error = null;
       _inspect = null;
       _selectedFormat = null;
+      _playlistRedirectUrl = null;
     });
     try {
       final rawCookies = widget.payload['cookies']?.toString();
@@ -299,6 +329,14 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
             : null,
       );
       if (!mounted) return;
+      if (res.isPlaylist) {
+        setState(() {
+          _inspect = null;
+          _selectedFormat = null;
+          _playlistRedirectUrl = url;
+        });
+        return;
+      }
       setState(() {
         _inspect = res;
         if (res.formats.isNotEmpty) {
@@ -320,6 +358,18 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  Future<void> _openInPlaylistDownloader() async {
+    final target = (_playlistRedirectUrl ?? _urlCtrl.text).trim();
+    if (target.isEmpty) return;
+    final captureId = widget.payload['captureId']?.toString();
+    await _sendRemoteAction({
+      'action': 'open_playlist',
+      'url': target,
+      if (captureId != null && captureId.isNotEmpty) 'captureId': captureId,
+    });
+    await _closePopupWindow();
   }
 
   Future<void> _openInBuiltInBrowser() async {
@@ -643,6 +693,29 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                 _isPixeldrain
                     ? 'Inspecting Pixeldrain file name, type, size & SHA-256...'
                     : 'Fetching available resolutions & file sizes...',
+              ),
+            ] else if (_playlistRedirectUrl != null) ...[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: cs.primaryContainer,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Playlist detected — open in Playlist Downloader to pick videos, availability filters, and quality.',
+                      style: TextStyle(color: cs.onPrimaryContainer, fontSize: 12),
+                    ),
+                    const SizedBox(height: 10),
+                    FilledButton.icon(
+                      onPressed: _openInPlaylistDownloader,
+                      icon: const Icon(Icons.playlist_play_rounded, size: 18),
+                      label: const Text('Open in Playlist Downloader'),
+                    ),
+                  ],
+                ),
               ),
             ] else if (_error != null) ...[
               Container(

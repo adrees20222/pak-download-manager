@@ -208,9 +208,25 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
       if (res.isPlaylist) {
         for (var i = 0; i < res.playlistEntries.length; i++) {
           final e = res.playlistEntries[i];
-          final avail = e.availability.isConfirmedBlocked
-              ? PlaylistAvailabilityExt.fromError(e.availability.label)
-              : PlaylistAvailabilityState.available;
+          // Preserve distinct availability states instead of collapsing
+          // loginRequired / ageRestricted / unknown into `available`.
+          final avail = switch (e.availability) {
+            PlaylistItemAvailability.available =>
+              PlaylistAvailabilityState.available,
+            PlaylistItemAvailability.privateVideo =>
+              PlaylistAvailabilityState.privateVideo,
+            PlaylistItemAvailability.deleted =>
+              PlaylistAvailabilityState.deletedVideo,
+            PlaylistItemAvailability.regionRestricted =>
+              PlaylistAvailabilityState.blockedOrDrm,
+            PlaylistItemAvailability.loginRequired ||
+            PlaylistItemAvailability.ageRestricted =>
+              PlaylistAvailabilityState.loginRequired,
+            PlaylistItemAvailability.unavailable =>
+              PlaylistAvailabilityState.unavailable,
+            PlaylistItemAvailability.unknown =>
+              PlaylistAvailabilityState.unknown,
+          };
           items.add(
             PlaylistSessionItem(
               index: i + 1,

@@ -267,6 +267,78 @@ class MediaService {
     return match?.group(1);
   }
 
+  /// Detects bare social media homepages or feed roots (e.g. `facebook.com/`,
+  /// `instagram.com/`, `x.com/home`, `tiktok.com/foryou`, `youtube.com/`) that
+  /// do not point to a specific video, Reel, post, or playlist.
+  /// Returns an actionable user message when rejected, or `null` when allowed.
+  static String? bareSocialFeedGuidance(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return null;
+    }
+    final host = uri.host
+        .toLowerCase()
+        .replaceFirst(RegExp(r'^(www|m|mobile|web)\.'), '');
+    final segments = uri.pathSegments
+        .map((s) => s.trim().toLowerCase())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final qp = uri.queryParameters;
+
+    var isBareFeed = false;
+    if (host == 'facebook.com' || host == 'fb.com') {
+      final hasVideoId = qp.containsKey('v') ||
+          qp.containsKey('story_fbid') ||
+          qp.containsKey('fbid');
+      if (!hasVideoId) {
+        isBareFeed = segments.isEmpty ||
+            (segments.length == 1 &&
+                const {
+                  'home.php',
+                  'watch',
+                  'reels',
+                  'reel',
+                  'video',
+                  'videos',
+                  'feed',
+                }.contains(segments.first));
+      }
+    } else if (host == 'instagram.com') {
+      isBareFeed = segments.isEmpty ||
+          (segments.length == 1 &&
+              const {'explore', 'reels', 'reel', 'direct'}
+                  .contains(segments.first));
+    } else if (host == 'x.com' || host == 'twitter.com') {
+      isBareFeed = segments.isEmpty ||
+          (segments.length == 1 &&
+              const {'home', 'explore', 'notifications', 'messages'}
+                  .contains(segments.first));
+    } else if (host == 'tiktok.com') {
+      isBareFeed = segments.isEmpty ||
+          (segments.length == 1 &&
+              const {'foryou', 'following', 'explore', 'friends', 'live'}
+                  .contains(segments.first));
+    } else if (host == 'reddit.com') {
+      isBareFeed = segments.isEmpty ||
+          (segments.length == 1 &&
+              const {'hot', 'new', 'top', 'popular', 'all'}
+                  .contains(segments.first)) ||
+          (segments.length == 2 && segments.first == 'r');
+    } else if (host == 'youtube.com') {
+      final hasTarget = qp.containsKey('v') || qp.containsKey('list');
+      if (!hasTarget) {
+        isBareFeed = segments.isEmpty ||
+            (segments.length == 1 &&
+                const {'shorts', 'feed', 'subscriptions', 'results', 'explore'}
+                    .contains(segments.first)) ||
+            (segments.length == 2 && segments.first == 'feed');
+      }
+    }
+
+    if (!isBareFeed) return null;
+    return 'This is a homepage or feed link, not a specific video. Please open the specific video or Reel directly and share its link again.';
+  }
+
   /// Deterministically classifies YouTube URLs so `watch?v=ID&list=...` always
   /// resolves to the single video by default while `/playlist?list=...` opens
   /// the full Playlist Preview selector.
