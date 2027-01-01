@@ -12,6 +12,9 @@
    - **Root Cause:** `extension/player_button.js` falls back directly to `location.href` when `<video>` uses MSE (`blob:...`) and `getSniffedMedia` has 0 items, without inspecting the enclosing post card DOM.
    - **Planned Fix (Extension `v1.7.6`):** Add a safe enclosing-card permalink resolver in `extension/player_button.js` (walk up to `[role="article"]` / `article` / feed unit and extract clean `/reel/`, `/videos/`, `/watch/?v=`, `story_fbid`, post timestamp link, `/status/`, `/p/`, `/comments/`, stripping tracking query params).
    - **Planned Fix (App `v1.7.5` — no extension update needed):** Add a bare homepage/feed URL guard in `MediaDownloadDialog` / `MediaService` so bare feed URLs show a clear actionable message (*"This is a feed/homepage URL, not a specific video — open the video/reel post directly"*) instead of the generic *"Login or age verification is required"* error.
+2. **Android Compressed APK Experiment (`useLegacyPackaging = true` — `App v1.7.5`):**
+   - **Goal:** Reduce direct GitHub APK download size further (`arm64-v8a`: `34.73 MiB` → ~`18–21 MiB`; `universal`: `94.36 MiB` → ~`50–55 MiB`) by compressing native `.so` libraries inside the APK.
+   - **Benchmark Gate (Before Shipping):** Build on `debug` and physically measure on device: APK size, install time, installed storage footprint, cold-start launch time, Android 15+ 16 KB alignment compatibility, and runtime smoothness. Ship in `v1.7.5` only if physical verification passes cleanly.
 
 ---
 
