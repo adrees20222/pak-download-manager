@@ -30,10 +30,10 @@
 | 08 | Android | Preserve Open Built-in Browser Tabs & State During Share | P0 | 5 | 🟡 Ready to Test |
 | 09 | Android | Lightweight & Compact Share Flow (Fast Startup on Android <15) | P0 | 5 | 🟡 Ready to Test |
 | 10 | Android | Social Videos: Show Qualities First, Fetch Sizes in Parallel (Max 2) | P1 | 5 | 🟡 Ready to Test |
-| 11 | Shared | Smart Idle Polling (Protect Scheduler, Pending Events & Battery/Wi-Fi) | P1 | 6 | ⬜ Planned |
-| 12 | Shared | Per-Row Progress Updates + `_byEngineId` Lookup Map (Smooth 300–1,000 Rows) | P1 | 6 | ⬜ Planned |
-| 13 | Shared | Lazy Browser & Adblock Init (Active on First Page, No Warm Tab Loss) | P1 | 6 | ⬜ Planned |
-| 14 | Shared | Bounded Media/Filename Caches + Safe Dead-Code Cleanup | P1 | 6 | ⬜ Planned |
+| 11 | Shared | Smart Idle Polling (Protect Scheduler, Pending Events & Battery/Wi-Fi) | P1 | 6 | 🟡 Ready to Test |
+| 12 | Shared | Per-Row Progress Updates + `_byEngineId` Lookup Map (Smooth 300–1,000 Rows) | P1 | 6 | 🟡 Ready to Test |
+| 13 | Shared | Lazy Browser & Adblock Init (Active on First Page, No Warm Tab Loss) | P1 | 6 | 🟡 Ready to Test |
+| 14 | Shared | Bounded Media/Filename Caches + Safe Dead-Code Cleanup | P1 | 6 | 🟡 Ready to Test |
 | 15 | Android | APK Size Reduction (`40.93 MiB` → Experimental `20–28 MiB`, Smoothness First) | P2 | 9 | 🧪 Experiment |
 | 16 | Shared | Durable Queue Save Confirmation Before Closing Details Popup (All 5 Paths) | P0 | 2 | 🟡 Ready to Test |
 | 17 | Extension | Future-Proof Extension Compatibility (Protocol v3, Thin Bridge, Desktop Rules) | P0 | 1 | 🟡 Ready to Test |

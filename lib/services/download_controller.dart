@@ -314,9 +314,24 @@ class DownloadController extends ChangeNotifier {
       unawaited(DownloadLaunchPolicy.cleanupOrphanMediaStages(liveUuids));
     }
     _pollTimer?.cancel();
+    var idleTick = 0;
     _pollTimer = Timer.periodic(
       const Duration(milliseconds: 250),
       (_) {
+        // INVARIANT (#11): When truly idle (no running/queued tasks, no pending
+        // Android publish URIs, no active muxing), drop FFI polling from 4 Hz to
+        // 0.5 Hz (every 2s safety fallback) to save battery & CPU while waking
+        // instantly on the next 250ms tick whenever work starts or queues.
+        final isBusy = activeCount > 0 ||
+            queuedCount > 0 ||
+            _pendingUris.isNotEmpty ||
+            _muxingIds.isNotEmpty;
+        if (!isBusy) {
+          idleTick = (idleTick + 1) & 7;
+          if (idleTick != 0) return;
+        } else {
+          idleTick = 0;
+        }
         _drainEngineEvents();
         if (!queueOnlyMode) {
           _promoteQueue();
@@ -4192,7 +4207,29 @@ class DownloadController extends ChangeNotifier {
     _saveState();
   }
 
-  final Map<int,String> _pendingUris = {};
+  final Map<int, String> _pendingUris = {};
+  final Map<int, DownloadItem> _byEngineId = {};
+
+  /// O(1) self-healing lookup by active `engineId` (#12).
+  /// Verifies the cached item still exists in `_byTaskUuid` and still owns
+  /// `engineId` so retries, restores, and deletions never return stale entries.
+  DownloadItem? _lookupByEngineId(int engineId) {
+    final cached = _byEngineId[engineId];
+    if (cached != null &&
+        cached.engineId == engineId &&
+        _byTaskUuid.containsKey(cached.taskUuid)) {
+      return cached;
+    }
+    _byEngineId.remove(engineId);
+    for (final it in _items) {
+      if (it.engineId == engineId) {
+        _byEngineId[engineId] = it;
+        return it;
+      }
+    }
+    return null;
+  }
+
   Future<bool> _finishOutput(String uri,bool publish) async {
     try {
       return await const MethodChannel('com.pakdm/share')
@@ -4219,11 +4256,11 @@ class DownloadController extends ChangeNotifier {
     for (final ev in events) {
       final id = (ev['id'] as num?)?.toInt();
       if (id == null) continue;
-      final idx = _items.indexWhere((i) => i.engineId == id);
+      final item = _lookupByEngineId(id);
       if (const ['cancelled','completed','failed'].contains(ev['type'])) {
         final uri = _pendingUris.remove(id);
         if (uri != null) {
-          final publish = ev['type']=='completed' && idx >= 0;
+          final publish = ev['type']=='completed' && item != null;
           if(!await _finishOutput(uri,publish) && publish) {
             await _finishOutput(uri,false);
             ev['type']='failed';
@@ -4231,7 +4268,6 @@ class DownloadController extends ChangeNotifier {
           }
         }
       }
-      final item = _items.where((i) => i.engineId == id).firstOrNull;
       if (item == null) continue;
 
       // P1-B/P1-C Generation fence: discard stale events from superseded runs.

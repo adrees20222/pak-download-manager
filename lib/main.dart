@@ -38,7 +38,6 @@ import 'package:pak_download_manager/widgets/playlist_downloader_page.dart';
 import 'package:pak_download_manager/widgets/popup_window_app.dart';
 import 'package:pak_download_manager/widgets/scheduler_dialog.dart';
 import 'package:pak_download_manager/widgets/settings_page.dart';
-import 'package:pak_download_manager/widgets/tool_window_app.dart';
 import 'package:pak_download_manager/widgets/torrent_downloader_page.dart';
 import 'package:pak_download_manager/widgets/torrent_picker_dialog.dart';
 import 'package:pak_download_manager/widgets/update_dialog.dart';
@@ -70,10 +69,6 @@ Future<void> main(List<String> args) async {
           // Safely ignore obsolete removed secondary window requests.
           if (tool != null && tool.isNotEmpty) {
             await controller.hide();
-            return;
-          }
-          if (tool != null && tool.isNotEmpty) {
-            runApp(ToolWindowApp(windowController: controller, payload: decoded));
             return;
           }
           if (decoded.containsKey('url')) {
@@ -142,6 +137,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _compactPopupMode = false;
   bool _sidebarCompact = false;
   int _mobileTabIndex = 0; // 0 = Home, 1 = Browser, 2 = Settings
+  bool _browserEverOpened = false;
   bool _showMobileDownloads = false;
   bool _shareOverlayMode = false;
   int _shareSeq = 0;
@@ -2591,21 +2587,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         ],
                   ],
                 ),
-                    BrowserTabView(
-                      controller: _controller,
-                      initialUrl: _browserUrl,
-                      onViewDownload: _viewAndHighlightDownload,
-                      onRecoveryCandidateCaptured: _handleRecoveryCandidate,
-                      onPasteRecoveryUrl: (session) async {
-                        final item = _controller.findByTaskUuid(session.taskUuid);
-                        if (item != null && mounted) {
-                          await _showAddressRefreshSheet(
-                            session: session,
-                            item: item,
+                    // INVARIANT (#13): Lazy-mount BrowserTabView on first Browser
+                    // visit so cold Share / Downloads launches skip WebView &
+                    // 5 MB Adblock `.dat` startup cost, while keeping warm tabs
+                    // alive in IndexedStack once opened.
+                    if (_browserEverOpened || _mobileTabIndex == 1)
+                      Builder(
+                        builder: (context) {
+                          _browserEverOpened = true;
+                          return BrowserTabView(
+                            controller: _controller,
+                            initialUrl: _browserUrl,
+                            onViewDownload: _viewAndHighlightDownload,
+                            onRecoveryCandidateCaptured: _handleRecoveryCandidate,
+                            onPasteRecoveryUrl: (session) async {
+                              final item =
+                                  _controller.findByTaskUuid(session.taskUuid);
+                              if (item != null && mounted) {
+                                await _showAddressRefreshSheet(
+                                  session: session,
+                                  item: item,
+                                );
+                              }
+                            },
                           );
-                        }
-                      },
-                    ),
+                        },
+                      )
+                    else
+                      const SizedBox.shrink(),
                     if (_mobileTabIndex == 2)
                       SettingsPage(
                         controller: _controller,

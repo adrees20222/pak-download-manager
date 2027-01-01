@@ -495,7 +495,21 @@ class MediaService {
     return buf.toString();
   }
 
+  static const int maxCacheEntries = 64;
+  static const Duration _cacheTtl = Duration(minutes: 15);
   static final Map<String, ({DateTime at, MediaInspectionResult result})> _cache = {};
+
+  /// Bounded metadata cache insert (#14): evicts expired entries first, then
+  /// oldest entries beyond [maxCacheEntries] so long sessions never leak RAM.
+  static void _putCache(String key, MediaInspectionResult result) {
+    final now = DateTime.now();
+    _cache.removeWhere((_, v) => now.difference(v.at) >= _cacheTtl);
+    _cache.remove(key);
+    _cache[key] = (at: now, result: result);
+    while (_cache.length > maxCacheEntries) {
+      _cache.remove(_cache.keys.first);
+    }
+  }
 
   /// Inspects a YouTube, TikTok, Instagram, or Facebook URL and returns
   /// available resolutions with exact file sizes (or playlist items).
@@ -539,7 +553,7 @@ class MediaService {
           cookies: cookies,
           allowPlaylist: false,
         );
-        if (!hasCookies) _cache[cacheKey] = (at: DateTime.now(), result: res);
+        if (!hasCookies) _putCache(cacheKey, res);
         return res;
       } catch (e) {
         ytDlpErr = e;
@@ -549,7 +563,7 @@ class MediaService {
     if (isYouTube && !shouldExtractPlaylist) {
       try {
         res = await _inspectYouTube(effectiveUrl, allowPlaylist: false);
-        if (!hasCookies) _cache[cacheKey] = (at: DateTime.now(), result: res);
+        if (!hasCookies) _putCache(cacheKey, res);
         return res;
       } catch (e) {
         if (ytDlpErr != null) {
@@ -560,7 +574,7 @@ class MediaService {
     } else if (host.contains('instagram.com')) {
       try {
         res = await _inspectInstagram(effectiveUrl, cookies: cookies);
-        if (!hasCookies) _cache[cacheKey] = (at: DateTime.now(), result: res);
+        if (!hasCookies) _putCache(cacheKey, res);
         return res;
       } catch (e) {
         instagramErr = e;
@@ -575,7 +589,7 @@ class MediaService {
           cookies: cookies,
           allowPlaylist: shouldExtractPlaylist,
         );
-        if (!hasCookies) _cache[cacheKey] = (at: DateTime.now(), result: res);
+        if (!hasCookies) _putCache(cacheKey, res);
         return res;
       } catch (_) {
         // Fall through to pure-Dart extractors if yt-dlp fails.
@@ -602,7 +616,7 @@ class MediaService {
     } else {
       res = await _inspectGenericSocial(effectiveUrl);
     }
-    if (!hasCookies) _cache[cacheKey] = (at: DateTime.now(), result: res);
+    if (!hasCookies) _putCache(cacheKey, res);
     return res;
   }
 
