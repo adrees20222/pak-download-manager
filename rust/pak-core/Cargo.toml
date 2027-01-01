@@ -7,7 +7,10 @@ description = "Core multi-segment download engine for Pak Download Manager"
 
 [lib]
 name = "pak_core"
-crate-type = ["cdylib", "rlib"]
+# INVARIANT (#15): `pak-ffi` statically links `pak-core` as an `rlib`; Dart only
+# loads `libpak_ffi.so` / `pak_ffi.dll`. Omitting `cdylib` avoids shipping an
+# unused 0.81 MiB `libpak_core.so` per ABI in Android APKs.
+crate-type = ["rlib"]
 
 [dependencies]
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver"] }

@@ -126,7 +126,9 @@ void main() {
       ctrl.dispose();
     } finally {
       AppProfile.clearOverridesForTest();
-      await tmp.delete(recursive: true);
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
     }
   });
 
@@ -189,7 +191,9 @@ void main() {
       reloaded.dispose();
     } finally {
       AppProfile.clearOverridesForTest();
-      await tmp.delete(recursive: true);
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
     }
   });
 

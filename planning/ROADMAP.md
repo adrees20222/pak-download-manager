@@ -34,10 +34,10 @@
 | 12 | Shared | Per-Row Progress Updates + `_byEngineId` Lookup Map (Smooth 300–1,000 Rows) | P1 | 6 | 🟡 Ready to Test |
 | 13 | Shared | Lazy Browser & Adblock Init (Active on First Page, No Warm Tab Loss) | P1 | 6 | 🟡 Ready to Test |
 | 14 | Shared | Bounded Media/Filename Caches + Safe Dead-Code Cleanup | P1 | 6 | 🟡 Ready to Test |
-| 15 | Android | APK Size Reduction (`40.93 MiB` → Experimental `20–28 MiB`, Smoothness First) | P2 | 9 | 🧪 Experiment |
+| 15 | Android | APK Size Reduction (`40.93 MiB` → Experimental `20–28 MiB`, Smoothness First) | P2 | 9 | 🟡 Ready to Test |
 | 16 | Shared | Durable Queue Save Confirmation Before Closing Details Popup (All 5 Paths) | P0 | 2 | 🟡 Ready to Test |
 | 17 | Extension | Future-Proof Extension Compatibility (Protocol v3, Thin Bridge, Desktop Rules) | P0 | 1 | 🟡 Ready to Test |
-| 18 | All | Full Real-World Physical Verification & Regression Audit | Mandatory | 9 | ⬜ Planned |
+| 18 | All | Full Real-World Physical Verification & Regression Audit | Mandatory | 9 | 🔵 In Progress |
 | 19 | Extension | Browser Manifest Compatibility Lock (Firefox MV2, Chrome/Edge/Brave MV3) | P0 | 1 | ✅ Verified |
 | 20 | Docs/Code | Critical Invariant Comments & `planning/ARCHITECTURE_DECISIONS.md` | P0 | 1 | ✅ Verified |
 | 21 | CI/Tests | Automated Regression Protection Tests for All Critical Invariants | P0 | 1 | ✅ Verified |

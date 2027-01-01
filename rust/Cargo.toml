@@ -4,3 +4,13 @@ members = ["pak-core", "pak-ffi", "pak-nmhost"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+
+# COMPATIBILITY (#15): Optimize release binary size (`libpak_ffi.so` / `pak_ffi.dll`)
+# while explicitly keeping `panic = "unwind"` (NEVER `panic = "abort"`) to preserve
+# FFI boundary safety across Android & Windows.
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

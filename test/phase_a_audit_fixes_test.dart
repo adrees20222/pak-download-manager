@@ -402,6 +402,10 @@ void main() {
       );
       await tester.pump();
 
+      // Expand Advanced options so the Expected SHA-256 TextField is mounted (#09)
+      await tester.tap(find.textContaining('Advanced options'));
+      await tester.pumpAndSettle();
+
       final urlField = find.byType(TextField).at(0);
       final nameField = find.byType(TextField).at(1);
       final shaField = find.byType(TextField).at(3);
