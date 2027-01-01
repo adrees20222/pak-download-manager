@@ -20,7 +20,7 @@
 
 | ID | Area | Improvement | Priority | Stage | Status |
 |---:|---|---|---:|---:|---|
-| 01 | Windows | Professional `Program Files` Installer, AppData Migration & Clean Uninstall | P1 | 8 | ⬜ Planned |
+| 01 | Windows | Professional `Program Files` Installer, AppData Migration & Clean Uninstall | P1 | 8 | 🟡 Ready to Test |
 | 02 | Windows | Remove Standalone "Download in Background" 2nd Popup | P0 | 2 | 🟡 Ready to Test |
 | 03 | Shared | Flat Category Folders (`Downloads\PakDM Video`, `PakDM Music`, etc.) | P1 | 7 | 🟡 Ready to Test |
 | 04 | Extension | Browser vs PakDM Double Popup Prevention (Single Confirmed Owner) | P0 | 2 | 🟡 Ready to Test |

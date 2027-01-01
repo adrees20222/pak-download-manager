@@ -17,11 +17,18 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL=https://madreesdigipro.blogspot.com/p/support.html
 AppUpdatesURL={#MyAppURL}
+; INVARIANT (#01): Install to 64-bit Program Files with standard Windows UAC
+; elevation and unchecked License Agreement acceptance on fresh install.
+; App itself runs as the normal desktop user (`runasoriginaluser`) and stores
+; queue/settings/caches in per-user writable directories.
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
-PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequired=admin
+LicenseFile=..\..\LICENSE
+CloseApplications=yes
+RestartApplications=no
+CloseApplicationsFilter=pak_download_manager.exe,pak-nmhost.exe
 OutputDir=..\..\build
 OutputBaseFilename=PakDownloadManager-Setup-v{#MyAppVersion}
 SetupIconFile=..\..\windows\runner\resources\app_icon.ico
@@ -57,10 +64,11 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PakDownloadManager"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
-Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.firefox.json"; Flags: uninsdeletekey
+; System-wide HKLM Native Messaging Host registrations (works for both admin and standard accounts):
+Root: HKLM; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.chromium.json"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Mozilla\NativeMessagingHosts\com.pakdm.host"; ValueType: string; ValueData: "{app}\com.pakdm.host.firefox.json"; Flags: uninsdeletekey
 ; Official 1-click External Extension auto-prompt (Chrome, Brave, Microsoft Edge):
 Root: HKCU; Subkey: "Software\Google\Chrome\Extensions\{#ChromeStoreExtId}"; ValueType: string; ValueName: "update_url"; ValueData: "https://clients2.google.com/service/update2/crx"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\Extensions\{#ChromeStoreExtId}"; ValueType: string; ValueName: "update_url"; ValueData: "https://clients2.google.com/service/update2/crx"; Flags: uninsdeletekey
@@ -70,7 +78,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Edge\Extensions\{#EdgeStoreExtId}"; Valu
 #if FileExists("vc_redist.x64.exe")
 Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing Microsoft Visual C++ 2015-2022 Redistributable (x64)..."; Flags: waituntilterminated; Check: NeedsVCRedist
 #endif
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 function IsVCRedistInstalled: Boolean;
@@ -157,13 +165,47 @@ begin
   SaveStringToFile(ExpandConstant('{app}\com.pakdm.host.chromium.json'), ChromiumJson, False);
 end;
 
+var
+  CleanUninstallRequested: Boolean;
+
+procedure StopPakDmProcesses;
+var
+  ResultCode: Integer;
+begin
+  // SAFETY (#01): Stop ONLY PakDM's own processes before upgrade/uninstall.
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM pak_download_manager.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM pak-nmhost.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure CleanupLegacyAppDataUninstallEntry;
+var
+  LegacySubkey: String;
+  LegacyDir: String;
+begin
+  // Migrate from pre-v1.7.4 per-user AppData installs cleanly so Add/Remove
+  // Programs shows a single unified entry while preserving user data & downloads.
+  LegacySubkey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3B9A12-4D7E-4C1A-9E2B-1A2B3C4D5E6F}_is1';
+  if RegQueryStringValue(HKCU, LegacySubkey, 'InstallLocation', LegacyDir) then
+  begin
+    if CompareText(RemoveBackslashUnlessRoot(LegacyDir), RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0 then
+    begin
+      RegDeleteKeyIncludingSubkeys(HKCU, LegacySubkey);
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ErrorCode: Integer;
 begin
+  if CurStep = ssInstall then
+  begin
+    StopPakDmProcesses;
+  end;
   if CurStep = ssPostInstall then
   begin
     WriteNativeHostManifests;
+    CleanupLegacyAppDataUninstallEntry;
 #if !FileExists("vc_redist.x64.exe")
     if NeedsVCRedist and (not WizardSilent) then
     begin
@@ -183,13 +225,49 @@ begin
   end;
 end;
 
+function InitializeUninstall(): Boolean;
+begin
+  CleanUninstallRequested := False;
+  Result := True;
+  if not UninstallSilent then
+  begin
+    // SAFETY (#01): Standard Uninstall is the safe default (NO). Clean Uninstall
+    // is explicit opt-in (YES) with clear warning; downloaded files are ALWAYS safe.
+    if MsgBox(
+      'Do you also want a Clean Uninstall (remove PakDM settings, pending queue, caches, and temporary files)?' + #13#10#13#10 +
+      '• Click NO for Standard Uninstall (recommended — keeps your settings & history for reinstall).' + #13#10 +
+      '• Click YES for Clean Uninstall (incomplete download progress will be lost).' + #13#10#13#10 +
+      'Note: Your completed downloaded files in Downloads are ALWAYS kept safe in both modes.',
+      mbConfirmation,
+      MB_YESNO or MB_DEFBUTTON2
+    ) = IDYES then
+    begin
+      CleanUninstallRequested := True;
+    end;
+  end;
+  StopPakDmProcesses;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
   begin
+    RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Google\Chrome\NativeMessagingHosts\com.pakdm.host');
+    RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Microsoft\Edge\NativeMessagingHosts\com.pakdm.host');
+    RegDeleteKeyIncludingSubkeys(HKLM, 'Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.pakdm.host');
+    RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Mozilla\NativeMessagingHosts\com.pakdm.host');
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Google\Chrome\NativeMessagingHosts\com.pakdm.host');
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Edge\NativeMessagingHosts\com.pakdm.host');
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.pakdm.host');
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Mozilla\NativeMessagingHosts\com.pakdm.host');
+
+    if CleanUninstallRequested then
+    begin
+      // SAFETY (#01): Only remove PakDM-owned per-user app-data & cache dirs.
+      // NEVER touch user Downloads, Documents, or other users' profiles.
+      DelTree(ExpandConstant('{localappdata}\Pak Download Manager'), True, True, True);
+      DelTree(ExpandConstant('{userappdata}\com.madreesdigipro\pak_download_manager'), True, True, True);
+      DelTree(ExpandConstant('{localappdata}\com.madreesdigipro\pak_download_manager'), True, True, True);
+    end;
   end;
 end;
