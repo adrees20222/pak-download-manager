@@ -7,10 +7,10 @@
 | Priority | IDs | Kis cheez par focus hai |
 |---|---|---|
 | P0 · 13 | KI-01–07, KI-12, KI-15, KI-20, KI-22–23, KI-27 | Access aur recovery, Built-in Browser Windows WebView2, mukammal playlist, sahi quality, partial files aur browser ka ek hi dialog |
-| P1 · 11 | KI-08–11, KI-13–14, KI-16, KI-18, KI-24–26 | Speed, cache, processing, Share, social media capture, session aur publisher |
+| P1 · 15 | KI-08–11, KI-13–14, KI-16, KI-18, KI-24–26, KI-28–31 | Speed, cache, processing, Share, social media capture, first-time Adblock guide, customizable columns, direct file drag/share aur top-first queue order |
 | P2 · 3 | KI-17, KI-19, KI-21 | Windows install, Android compatibility aur release record |
 
-**27 khule items** — KI-01 se KI-21 ki pehchan barqarar hai. KI-22 se KI-27 alag natijon ki jaanch hain. Neeche har maslay ka sirf ek checkbox hai. Purane 16 numbers [pichlay plan](NEXT_RELEASE_PLAN.md) ke hain. Workflow tajweez hai aur **Check** usay band karne ke liye darkaar saboot hai. Koi naya benchmark ya fix is note mein pass qarar nahi diya gaya.
+**31 khule items** — KI-01 se KI-21 ki pehchan barqarar hai. KI-22 se KI-31 alag natijon aur UX improvements ki jaanch hain. Neeche har maslay ka sirf ek checkbox hai. Purane 16 numbers [pichlay plan](NEXT_RELEASE_PLAN.md) ke hain. Workflow tajweez hai aur **Check** usay band karne ke liye darkaar saboot hai. Koi naya benchmark ya fix is note mein pass qarar nahi diya gaya.
 
 ## Kaam ki tarteeb
 
@@ -30,7 +30,7 @@ Priority batati hai ke ghalti ka asar kitna hai. Neeche development ki tarteeb h
 | 4 | KI-20 | Pause, restart, Retry aur Delete par data ki hifazat sabit ho |
 | 5 | KI-15, KI-16 | Browser transfer ka ek owner aur active video ki sahi pehchan ho |
 | 6 | KI-05, KI-08, KI-09, KI-25 | Download limits alag rahen, successful files aur processing ka muqabla ho |
-| 7 | KI-26 | Idle aur busy CPU, RAM, UI aur background tools ka before/after record ho |
+| 7 | KI-26, KI-28, KI-29, KI-30, KI-31 | Idle/busy CPU & RAM, first-time Adblock guide, customizable columns, direct drag/share aur top-first queue order |
 | 8 | KI-18 | Android Share se pichli app par wapsi tak poora flow verify ho |
 | 9 | KI-14, KI-17, KI-19, KI-21 | Installer aur profile safety ka kaam, signing ka faisla aur compatibility checklist tayyar ho. Actual checks testing mein aur public release ka milan sirf publish hone ke baad ho |
 
@@ -220,6 +220,35 @@ Priority batati hai ke ghalti ka asar kitna hai. Neeche development ki tarteeb h
   - **Tools** — yt-dlp, Deno aur FFmpeg ko sirf required operation ke liye istemal karein. Cancel, error aur completion ke baad apne unused workers, handles aur temporary data check karein. Doosri app, active worker ya resumable partial ko na chherein.
   - **Check** — Khali queue, 100 aur 500+ rows, fast scroll, simultaneous transfers, first Browser open aur repeated Share par rebuild count, idle wakeups, CPU, peak aur baad ki RAM compare karein. Scheduler wake-up miss, stale progress ya orphan process ko regression samjhein.
 
+- [ ] **KI-28 · Built-in Browser first-time open par simple Adblock filter guide aur update prompt**
+  - **Abhi** — [AdblockFilterUpdater](../lib/services/adblock_filter_updater.dart) naye install par remote filter lists (EasyList + uBO) khud download nahi karta jab tak user Shield menu mein ja kar manually "Update Adblock Filters" click na kare. Non-technical users ko pata hi nahi chalta ke yeh option maujood hai aur kitna helpful hai.
+  - **Workflow** — Pehli baar Built-in Browser open hone par (jab remote filter cache empty ho) top par ek simple, non-technical **1–2 line banner** dikhe (e.g., *"Want fewer ads & popups? Update the free Adblock filters once for cleaner, faster browsing."*) with **`Update Now`** aur **`Later`** buttons. Background update bina UI freeze ke chale aur complete hone par existing optional *"Reload"* prompt aaye. Existing manual update button, optional ABPindo toggle, 7-day auto-refresh, atomic `.bak` rollback aur offline built-in Shield bilkul waise hi barkarar rahein.
+  - **Check** — Fresh install → pehli baar Browser open → simple 1–2 line guide banner dikhe → `Update Now` bina lag ke rules download/compile kare → `Later` ya offline par built-in Shield safely chalta rahe → successful update ke baad restart par first-time banner dobara na aaye.
+
+- [ ] **KI-29 · Desktop Downloads table mein adjustable aur selectable columns (IDM-style)**
+  - **Abhi** — Desktop Downloads table (`_DesktopDownloadTable` in [main.dart](../lib/main.dart)) mein fixed columns hain (`File Name`, `Size`, `Status / Progress`, `Speed`, `ETA`, `Actions`). User column widths drag karke adjust nahi kar sakta, na hi apni marzi ke columns show/hide ya reorder kar sakta hai.
+  - **Workflow** —
+    1. **Drag-to-Resize:** Header mein har column ke border par mouse drag karke width adjust ho sake (safe min/max bounds ke saath taake text overflow ya layout crash na ho).
+    2. **Columns Picker Dialog (Header right-click ya Columns icon):** Show/Hide checkboxes (`File Name` locked ON, `Size`, `Status / Progress`, `Speed`, `ETA`, `Date Added`, `Category`, `Save Folder`, `Host / Source`, `Connections`, `Actions`), `Move Up / Move Down` reordering, aur `Reset` button.
+    3. User ke chosen columns, order aur widths settings mein persist hon aur app restart par restore hon. Sirf desktop wide table par apply ho (mobile card UI untouched rahe).
+  - **Check** — Resize, show/hide, reorder, Reset, window resize aur app restart verify karein; 500+ rows par resizing/scrolling smooth rahe aur koi RenderFlex overflow na aaye.
+
+- [ ] **KI-30 · Completed download ko direct PakDM se drag-and-drop / share karna**
+  - **Abhi** — File download complete hone ke baad user ko pehle folder open karna parta hai, phir Explorer se file drag karke WhatsApp, Email, Telegram ya Desktop par bhejni parti hai.
+  - **Workflow** —
+    - **Windows Desktop:** Har **Completed** download row par drag handle (ya completed row drag) jo lightweight native Win32 file drag (`CF_HDROP` / `DoDragDrop`, zero heavy third-party bloat) start kare — user seedha PakDM se file drag karke WhatsApp Desktop/Web, Gmail, Outlook, Telegram ya kisi folder par drop kar sake.
+    - **Safety:** Default **Copy** effect (taake original downloaded file ghalti se move/delete na ho), sirf disk par maujood completed files par active ho; missing file par clear message (*"File not found on disk"*) aaye. Active, paused ya failed rows par drag disabled rahe.
+    - **Android:** Completed row par 1-tap **Share** action (native `FileProvider` `ACTION_SEND`) jo seedha WhatsApp/Gmail/Telegram share sheet open kare.
+  - **Check** — Completed MP4/PDF/ZIP ko PakDM se seedha WhatsApp Web, Gmail compose aur Desktop folder par drag-drop test karein; original file safe rahe, missing file par crash na ho, aur installer size impact negligible rahe.
+
+- [ ] **KI-31 · Top-first consistent download add aur execution order**
+  - **Abhi** — Naye downloads list mein top par add hote hain, jabke queue execution/progress direction alag taraf se chalti hai — jis se add direction aur download start order aapas mein mismatch lagte hain.
+  - **Workflow (Option 1 — Top-to-Top):**
+    1. Naya download hamesha **top** par add ho (aur playlist batch add hone par `01, 02, 03...` top par natural sequence mein aaye).
+    2. Queue scheduler aur auto-dispatch bhi hamesha **top se neeche** ki taraf pehli eligible queued entry ko pick kare — taake jo item sab se upar nazar aaye wahi sab se pehle download ho.
+    3. Restart, Retry Failed, aur Scheduler ke baad bhi yahi consistent top-to-bottom order preserve rahe.
+  - **Check** — Single downloads (A, B, C), 20-item playlist (`01..20`), Pause/Resume, Retry Failed aur app restart test karein: visual top order aur actual download start order 100% match hon.
+
 ## P2 — Installation, compatibility aur release record
 
 [Pichlay test record](NEXT_RELEASE_RESULTS.md) ki baqi physical jaanch ko naye build par dobara dekhna hai. Automated result aur physical observation alag likhein.
@@ -239,7 +268,7 @@ Priority batati hai ke ghalti ka asar kitna hai. Neeche development ki tarteeb h
 
 ## Mazeed issues kaise note karein
 
-Agla ID **KI-28** hai. Naye case mein app/extension version, platform, steps, expected aur actual behavior, kitni baar hua aur repeat hua ya sirf ek dafa dekha gaya, likhein. Pehle se maujood maslay par usi ID mein observation add karein. Agar sabab abhi maloom nahi to usay hypothesis rakhein.
+Agla ID **KI-32** hai. Naye case mein app/extension version, platform, steps, expected aur actual behavior, kitni baar hua aur repeat hua ya sirf ek dafa dekha gaya, likhein. Pehle se maujood maslay par usi ID mein observation add karein. Agar sabab abhi maloom nahi to usay hypothesis rakhein.
 
 Public repo mein private URLs, titles, account details, user paths, screenshots, cookies, tokens, raw logs ya signing keys shamil na karein. Redacted categories aur aggregate counts kaafi hain.
 
