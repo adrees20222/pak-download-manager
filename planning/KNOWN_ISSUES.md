@@ -6,11 +6,11 @@
 
 | Priority | IDs | Kis cheez par focus hai |
 |---|---|---|
-| P0 · 12 | KI-01–07, KI-12, KI-15, KI-20, KI-22–23 | Access aur recovery, mukammal playlist, sahi quality, partial files aur browser ka ek hi dialog |
+| P0 · 13 | KI-01–07, KI-12, KI-15, KI-20, KI-22–23, KI-27 | Access aur recovery, Built-in Browser Windows WebView2, mukammal playlist, sahi quality, partial files aur browser ka ek hi dialog |
 | P1 · 11 | KI-08–11, KI-13–14, KI-16, KI-18, KI-24–26 | Speed, cache, processing, Share, social media capture, session aur publisher |
 | P2 · 3 | KI-17, KI-19, KI-21 | Windows install, Android compatibility aur release record |
 
-**26 khule items** — KI-01 se KI-21 ki pehchan barqarar hai. KI-22 se KI-26 alag natijon ki jaanch hain. Neeche har maslay ka sirf ek checkbox hai. Purane 16 numbers [pichlay plan](NEXT_RELEASE_PLAN.md) ke hain. Workflow tajweez hai aur **Check** usay band karne ke liye darkaar saboot hai. Koi naya benchmark ya fix is note mein pass qarar nahi diya gaya.
+**27 khule items** — KI-01 se KI-21 ki pehchan barqarar hai. KI-22 se KI-27 alag natijon ki jaanch hain. Neeche har maslay ka sirf ek checkbox hai. Purane 16 numbers [pichlay plan](NEXT_RELEASE_PLAN.md) ke hain. Workflow tajweez hai aur **Check** usay band karne ke liye darkaar saboot hai. Koi naya benchmark ya fix is note mein pass qarar nahi diya gaya.
 
 ## Kaam ki tarteeb
 
@@ -19,7 +19,7 @@ Priority batati hai ke ghalti ka asar kitna hai. Phase batata hai ke pehle kis c
 | Phase | Kaam | Kis natijay par aage barhein |
 |---|---|---|
 | 0 | Baseline | Same device, build mode, network aur authorized samples par neeche diye gaye paimane record hon |
-| 1 | KI-01, KI-04 → KI-03, KI-02, KI-12, KI-13 | Error samajh aaye, session mehdood rahe, sirf mutasir kaam ruke aur sahi jagah se chale |
+| 1 | KI-27, KI-01, KI-04 → KI-03, KI-02, KI-12, KI-13 | Windows Built-in Browser chale, error samajh aaye, session mehdood rahe, sirf mutasir kaam ruke aur sahi jagah se chale |
 | 2 | KI-07, KI-22, KI-06, KI-11 | Ek hi playlist khule, poori list ka hisaab aur user ki selection sahi rahe |
 | 3 | KI-23, KI-24, KI-10 | Quality, size aur saved file ka milan ho, purana result apply na ho |
 | 4 | KI-20 | Pause, restart, Retry aur Delete par data ki hifazat sabit ho |
@@ -144,6 +144,15 @@ Priority batati hai ke ghalti ka asar kitna hai. Phase batata hai ke pehle kis c
   - **Size** — Chuni hui separate video aur audio ke bytes ek baar jorein. Combined stream mein audio dobara na ginain. Manifest ka size video size na ho. Estimate par `Approx.`, missing par `Unknown` aur incomplete total ke saath kitni entries ka size mila dikhayen. Quality badalte hi purana total hata dein.
   - **Check** — 720p maangi aur sirf 1080p/480p/360p hon to estimate aur saved file 480p ke hon. Sirf 1080p ho to khud se limit na torein. Audio-only, Best, per-item override, unknown size, delayed 720p → 480p change aur restart ke baad actual file ka resolution aur playback verify karein.
 
+- [ ] **KI-27 · Windows Program Files install par Built-in Browser blank rehta hai (WebView2 `userDataFolder` Access Denied)**
+  - **User ka confirmed scenario · P0 (App v1.7.4 / v1.7.5 Windows)** — Installed production PakDM (`Program Files\Pak Download Manager`) mein Built-in Browser open karke koi bhi URL enter ya search karein to page bilkul load/display nahi hota (blank screen). Debug builds mein yeh bug reproduce nahi hota tha.
+  - **Root Cause (Code-verified)** — [AppProfile.webViewUserDataDirectory](../lib/services/app_profile.dart#L138-L145) Windows production profile par `null` return karta hai (sirf `isIsolatedTestProfile` debug/profile builds ko writable path deta hai). [BrowserTabView](../lib/widgets/browser_tab_view.dart#L512-L522) production par `WebViewEnvironment.create(...)` bina `userDataFolder` ke call karta hai. WebView2 default taur par `pak_download_manager.exe.WebView2` executable ke saath (`C:\Program Files\Pak Download Manager\`) banane ki koshish karta hai, jahan normal desktop user (`runasoriginaluser`) ke paas write permission nahi hoti → `E_ACCESSDENIED` → WebView2 initialize fail ho jata hai.
+  - **Workflow** —
+    1. `AppProfile.webViewUserDataDirectory()` Windows par **har profile** ke liye writable per-user directory return kare: production ke liye `<supportDirectory>\webview2` (`%APPDATA%\com.pakdm\pak_download_manager\webview2`), aur debug/profile ke liye unke existing isolated `webview2_debug` / `webview2_profile` folders.
+    2. `BrowserTabView` Windows par hamesha `userDataFolder: dir.path` pass kare; agar purane WebView2 runtime par `enableTrackingPrevention: true` fail ho to same writable `userDataFolder` ke saath safe fallback retry kare.
+    3. Writable per-user `webview2` folder `com.pakdm\pak_download_manager` ke andar hone ki wajah se user logins (YouTube/Facebook/Instagram) upgrades par persist rahenge, Standard Uninstall par safe rahenge, aur Clean Uninstall par cleanly remove ho jayenge.
+  - **Check** — Actual `Program Files` installed release EXE (normal non-admin user) par Built-in Browser khol kar search + HTTPS website + video playback + Shield + app restart ke baad saved login + Clean Uninstall cleanup verify karein. Debug aur profile builds apne isolated `webview2_debug`/`webview2_profile` folders mein hi rahein.
+
 ## P1 — Performance, media processing aur user ki settings
 
 - [ ] **KI-08 · Ek waqt mein ek video ka benchmark**
@@ -223,7 +232,7 @@ Priority batati hai ke ghalti ka asar kitna hai. Phase batata hai ke pehle kis c
 
 ## Mazeed issues kaise note karein
 
-Agla ID **KI-27** hai. Naye case mein app/extension version, platform, steps, expected aur actual behavior, kitni baar hua aur repeat hua ya sirf ek dafa dekha gaya, likhein. Pehle se maujood maslay par usi ID mein observation add karein. Agar sabab abhi maloom nahi to usay hypothesis rakhein.
+Agla ID **KI-28** hai. Naye case mein app/extension version, platform, steps, expected aur actual behavior, kitni baar hua aur repeat hua ya sirf ek dafa dekha gaya, likhein. Pehle se maujood maslay par usi ID mein observation add karein. Agar sabab abhi maloom nahi to usay hypothesis rakhein.
 
 Public repo mein private URLs, titles, account details, user paths, screenshots, cookies, tokens, raw logs ya signing keys shamil na karein. Redacted categories aur aggregate counts kaafi hain.
 
