@@ -4021,6 +4021,11 @@ class DownloadController extends ChangeNotifier {
     if (item.status == DownloadItemStatus.running && item.engineId != null) {
       _ffi.cancelDownload(item.engineId!);
     }
+    if (Platform.isAndroid && item.status != DownloadItemStatus.completed &&
+        item.finalPath?.startsWith('content://') == true &&
+        !_pendingUris.containsValue(item.finalPath)) {
+      unawaited(_finishOutput(item.finalPath!, false));
+    }
     _ffi.deleteTask(item.uiId);
     AddressRefreshCoordinator.shared.onTaskDeletedOrCompleted(item.taskUuid);
     if (item.protectedUrlRef != null) {
@@ -4415,9 +4420,14 @@ class DownloadController extends ChangeNotifier {
       if (const ['cancelled','completed','failed'].contains(ev['type'])) {
         final uri = _pendingUris.remove(id);
         if (uri != null) {
-          final publish = ev['type']=='completed' && item != null;
-          if(!await _finishOutput(uri,publish) && publish) {
-            await _finishOutput(uri,false);
+          final eventGeneration = (ev['generation'] as num?)?.toInt();
+          final current = item != null && (eventGeneration == null ||
+              eventGeneration == 0 || eventGeneration >= item.generation);
+          // Pause/error retains the pending MediaStore row for the same task.
+          // Remove it only when its owner explicitly removed the record.
+          if (item == null) {
+            await _finishOutput(uri, false);
+          } else if (current && ev['type'] == 'completed' && !await _finishOutput(uri,true)) {
             ev['type']='failed';
             ev['error']='Could not publish the verified file to Downloads.';
           }

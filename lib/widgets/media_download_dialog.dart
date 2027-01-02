@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -65,6 +66,7 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
   MediaInspectionResult? _result;
   String? _playlistRedirectUrl;
   int _selectedFormatIdx = 0;
+  final _sizes = <MediaFormatOption,String>{};
   MediaQuality _playlistQuality = MediaQuality.p720;
   final Set<int> _selectedIndices = <int>{};
   bool _useSubfolder = true;
@@ -178,7 +180,10 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
       setState(() {
         _loading = false;
         _result = res;
+        _sizes.clear();
       });
+      unawaited(MediaService.fillMissingSizes(res, () => mounted &&
+          identical(_result, res) && !_submitting, (f, label) => setState(() => _sizes[f] = label)));
     } catch (e) {
       if (!mounted) return;
       final classified = MediaService.classifyYtDlpError(e.toString());
@@ -671,7 +676,7 @@ class _MediaDownloadDialogState extends State<MediaDownloadDialog> {
                           contentPadding: EdgeInsets.zero,
                           value: i,
                           title: Text(f.label),
-                          secondary: Chip(label: Text(f.sizeLabel)),
+                          secondary: Chip(label: Text(_sizes[f] ?? f.sizeLabel)),
                         );
                       }),
                     ),

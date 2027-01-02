@@ -46,11 +46,13 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private var shareListenerReady = false
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         extractSharedText(intent)
-        sharedText?.let { text ->
+        if (shareListenerReady) sharedText?.let { text ->
             methodChannel?.invokeMethod("onSharedText", text)
             sharedText = null
         }
@@ -101,6 +103,7 @@ class MainActivity : FlutterActivity() {
         methodChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "getInitialSharedText" -> {
+                    shareListenerReady = true
                     result.success(sharedText)
                     sharedText = null
                 }
@@ -302,7 +305,10 @@ class MainActivity : FlutterActivity() {
                                 val values = ContentValues()
                                 values.put(MediaStore.Downloads.IS_PENDING, 0)
                                 contentResolver.update(uri, values, null, null) == 1
-                            } else contentResolver.delete(uri, null, null) == 1
+                            } else {
+                                // A delayed cancellation must never delete a published file.
+                                contentResolver.delete(uri, "is_pending = ?", arrayOf("1")) == 1
+                            }
                         }.getOrDefault(false)
                         if (done && key != null) pendingOutputs.remove(key)
                         result.success(done)
@@ -346,6 +352,9 @@ class MainActivity : FlutterActivity() {
                                     result.success(mapOf("fd" to rawFd, "uri" to existingUri.toString()))
                                     return@setMethodCallHandler
                                 }
+                                // Never attach a non-zero checkpoint to a new empty file.
+                                result.success(null)
+                                return@setMethodCallHandler
                             }
                             val values = ContentValues().apply {
                                 put(MediaStore.Downloads.IS_PENDING, 1)

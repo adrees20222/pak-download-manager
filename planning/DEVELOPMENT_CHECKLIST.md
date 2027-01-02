@@ -13,7 +13,7 @@ Development and verification are separate. Debug builds and checks are now autho
 | 5 | Prepared · untested | 15, 16 | Node handoff including seven filename-gate scenarios, media contract, detector and reconnect suites passed locally. Browser UI, store versions and server behavior remain independent checks. |
 | 6 | Prepared · untested | 05, 08, 09, 25 | Independent limits and debug-only job, fragment, adaptive pacing and serial merge controls. Failed audio merge keeps original video. Defaults unchanged pending measurements. |
 | 7 | Prepared · untested | 26, 28–31 | Single idle timer, row progress and persisted order. Filter guide, desktop columns, Windows copy drag and Android read-only file sharing. Verify picker, drag targets and scoped URIs on devices. |
-| 8 | Pending | 18 | <!-- phase8 --> |
+| 8 | Prepared · untested | 18 | Bounded asynchronous sizes in Details, Share handoff before Welcome, preserve paused MediaStore records on Android. Android 12–14 hardware still required for version-specific timing. |
 | 9 | Pending | 14, 17, 19, 21 | <!-- phase9 --> |
 
 Use isolated accounts and authorized fixtures for later comparison. Keep URLs, session data and personal paths out of results. Record old/new commit, build mode, OS, browser, device, repeat count, observed outcome and failures. Separate code inspection from physical results. Keep baseline and candidate on the same settings and hardware.

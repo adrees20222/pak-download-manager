@@ -97,6 +97,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
   String? _expectedSha256;
   PixeldrainFileInfo? _pixeldrainInfo;
   MediaInspectionResult? _inspect;
+  final _sizes = <MediaFormatOption,String>{};
   MediaFormatOption? _selectedFormat;
 
   int get _ipcPort => widget.ipcPortOverrideForTest ?? LocalIpcServer.port;
@@ -339,6 +340,9 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
       }
       setState(() {
         _inspect = res;
+        _sizes.clear();
+        unawaited(MediaService.fillMissingSizes(res, () => mounted &&
+            identical(_inspect, res), (f,label) => setState(() => _sizes[f] = label)));
         if (res.formats.isNotEmpty) {
           _selectedFormat = res.formats.first;
         }
@@ -799,7 +803,7 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                           (f) => DropdownMenuItem(
                             value: f,
                             child: Text(
-                              '${f.label} (${f.sizeLabel})',
+                              '${f.label} (${_sizes[f] ?? f.sizeLabel})',
                               overflow: TextOverflow.ellipsis,
                             ),
                           ),

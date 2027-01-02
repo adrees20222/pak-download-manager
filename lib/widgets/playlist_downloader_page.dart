@@ -461,10 +461,12 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
           if (!active()) return;
           final picked = MediaService.selectForPlan(result.formats,
               _ytDlpFormatFor(s, override: item.formatOverride));
-          final bytes = picked?.sizeBytes ?? 0;
+          if (picked == null) continue;
+          final bytes = await MediaService.missingSize(picked) ?? 0;
+          if (!active()) return;
           if (bytes > 0) {
             setState(() {
-              _probedItemSizes[key] = (bytes: bytes, approx: picked!.isApproximateSize);
+              _probedItemSizes[key] = (bytes: bytes, approx: picked.isApproximateSize);
             });
           }
         } catch (_) {

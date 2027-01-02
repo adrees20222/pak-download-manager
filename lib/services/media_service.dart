@@ -1043,35 +1043,6 @@ class MediaService {
       ?bestM4a,
     ];
 
-    // Probe Content-Length for top formats when metadata omits filesize (e.g. Instagram).
-    final unknownIndices = <int>[
-      for (var i = 0; i < formats.length && i < 4; i++)
-        if (formats[i].sizeBytes == null) i,
-    ];
-    if (unknownIndices.isNotEmpty) {
-      await Future.wait(unknownIndices.map((idx) async {
-        final f = formats[idx];
-        final probed = await _probeContentLength(f.directUrl);
-        int? audioProbed;
-        if (f.audioUrl != null && f.audioUrl!.isNotEmpty) {
-          audioProbed = await _probeContentLength(f.audioUrl!);
-        }
-        if (probed != null && (f.audioUrl == null || audioProbed != null)) {
-          formats[idx] = MediaFormatOption(
-            label: f.label,
-            extension: f.extension,
-            sizeBytes: probed + (audioProbed ?? 0),
-            directUrl: f.directUrl,
-            audioUrl: f.audioUrl,
-            formatSelector: f.formatSelector,
-            cookies: f.cookies,
-            referer: f.referer,
-            userAgent: f.userAgent,
-          );
-        }
-      }));
-    }
-
     if (formats.isEmpty) {
       final fallbackUrl = (json['url'] ?? '').toString();
       if (fallbackUrl.startsWith('http')) {
@@ -1377,8 +1348,7 @@ class MediaService {
         u = 'https://www.tikwm.com$u';
       }
       if (!u.startsWith('http')) return;
-      var size = (sizeHint is num) ? sizeHint.toInt() : null;
-      size ??= await _probeContentLength(u);
+      final size = (sizeHint is num) ? sizeHint.toInt() : null;
       formats.add(MediaFormatOption(
         label: label,
         extension: ext,
@@ -1454,13 +1424,11 @@ class MediaService {
             if (vUrl.startsWith('http')) {
               final w = v['width'];
               final h = v['height'];
-              final size = await _probeContentLength(vUrl);
               formats.add(MediaFormatOption(
                 label: (w != null && h != null)
                     ? 'HD Video (${w}x$h MP4)'
                     : 'Video (MP4)',
                 extension: 'mp4',
-                sizeBytes: size,
                 directUrl: vUrl,
               ));
             }
@@ -1490,11 +1458,9 @@ class MediaService {
               final vUrl = (mItem['url'] ?? '').toString();
               if (vUrl.startsWith('http') &&
                   (mItem['type'] == 'video' || vUrl.contains('.mp4'))) {
-                final size = await _probeContentLength(vUrl);
                 formats.add(MediaFormatOption(
                   label: 'Video (MP4)',
                   extension: 'mp4',
-                  sizeBytes: size,
                   directUrl: vUrl,
                 ));
               }
@@ -1570,14 +1536,12 @@ class MediaService {
                 .group(1)!
                 .replaceAll(r'\/', '/')
                 .replaceAll(r'\u0026', '&');
-            final size = await _probeContentLength(vUrl);
             return MediaInspectionResult(
               title: 'instagram_$code',
               formats: [
                 MediaFormatOption(
                   label: 'HD Reel / Video (MP4)',
                   extension: 'mp4',
-                  sizeBytes: size,
                   directUrl: vUrl,
                 ),
               ],
@@ -1608,14 +1572,12 @@ class MediaService {
                   .group(1)!
                   .replaceAll(r'\/', '/')
                   .replaceAll(r'\u0026', '&');
-              final size = await _probeContentLength(vUrl);
               return MediaInspectionResult(
                 title: 'instagram_$code',
                 formats: [
                   MediaFormatOption(
                     label: 'HD Reel / Video (MP4)',
                     extension: 'mp4',
-                    sizeBytes: size,
                     directUrl: vUrl,
                   ),
                 ],
@@ -1644,14 +1606,12 @@ class MediaService {
             ).firstMatch(_decodeUtf8(ddResp))?.group(1);
             if (ogVid != null && ogVid.startsWith('http')) {
               final cleanVid = ogVid.replaceAll('&amp;', '&');
-              final size = await _probeContentLength(cleanVid);
               return MediaInspectionResult(
                 title: 'instagram_$code',
                 formats: [
                   MediaFormatOption(
                     label: 'HD Reel / Video (MP4)',
                     extension: 'mp4',
-                    sizeBytes: size,
                     directUrl: cleanVid,
                   ),
                 ],
@@ -1715,14 +1675,12 @@ class MediaService {
             }
           }
           if (bestClean != null) {
-            final size = await _probeContentLength(bestClean);
             return MediaInspectionResult(
               title: 'snapchat_video',
               formats: [
                 MediaFormatOption(
                   label: 'Clean Video (MP4)',
                   extension: 'mp4',
-                  sizeBytes: size,
                   directUrl: bestClean,
                 ),
               ],
@@ -1820,15 +1778,11 @@ class MediaService {
         }
         if (rawOpts.isEmpty) continue;
 
-        final sizes = await Future.wait(
-          rawOpts.map((o) => _probeContentLength(o.url)),
-        );
         final formats = <MediaFormatOption>[
           for (var i = 0; i < rawOpts.length; i++)
             MediaFormatOption(
               label: rawOpts[i].label,
               extension: 'mp4',
-              sizeBytes: sizes[i],
               directUrl: rawOpts[i].url,
               userAgent: ua,
             ),
@@ -1975,15 +1929,11 @@ class MediaService {
       }
       if (rawOpts.isEmpty) return (result: null, gated: gated);
 
-      final sizes = await Future.wait(
-        rawOpts.map((o) => _probeContentLength(o.url)),
-      );
       final formats = <MediaFormatOption>[
         for (var i = 0; i < rawOpts.length; i++)
           MediaFormatOption(
             label: rawOpts[i].label,
             extension: 'mp4',
-            sizeBytes: sizes[i],
             directUrl: rawOpts[i].url,
             userAgent: ua,
           ),
@@ -2431,9 +2381,7 @@ class MediaService {
       );
     }
 
-    // INVARIANT (#10): Probe HD & SD content-lengths in parallel (max 2) with
-    // a bounded 4s timeout instead of sequentially (6s + 6s) so social share
-    // dialogs open quickly on mobile.
+    // Publish qualities first. Details fetches missing sizes as they become available.
     final cleanHd =
         (hdUrl != null && hdUrl.startsWith('http')) ? hdUrl.replaceAll('&amp;', '&') : null;
     final cleanSd = (extractedUrl != null &&
@@ -2442,17 +2390,11 @@ class MediaService {
         ? extractedUrl.replaceAll('&amp;', '&')
         : null;
 
-    final sizes = await Future.wait<int?>([
-      if (cleanHd != null) _probeContentLength(cleanHd),
-      if (cleanSd != null) _probeContentLength(cleanSd),
-    ]);
-    var sizeIdx = 0;
     final formats = <MediaFormatOption>[];
     if (cleanHd != null) {
       formats.add(MediaFormatOption(
         label: 'HD Video (MP4)',
         extension: 'mp4',
-        sizeBytes: sizes[sizeIdx++],
         directUrl: cleanHd,
       ));
     }
@@ -2460,7 +2402,6 @@ class MediaService {
       formats.add(MediaFormatOption(
         label: cleanHd != null ? 'SD Video (MP4)' : 'Video (MP4)',
         extension: 'mp4',
-        sizeBytes: sizes[sizeIdx++],
         directUrl: cleanSd,
       ));
     }
@@ -2468,7 +2409,38 @@ class MediaService {
     return MediaInspectionResult(title: ogTitle, formats: formats);
   }
 
+  static Future<int?> missingSize(MediaFormatOption f) async {
+    if (f.sizeBytes != null) return f.sizeBytes;
+    if (f.cookies?.isNotEmpty == true) return null;
+    final bytes = await _probeContentLength(f.directUrl);
+    if (bytes == null || f.audioUrl == null) return bytes;
+    final audio = await _probeContentLength(f.audioUrl!);
+    return audio == null ? null : bytes + audio;
+  }
+
+  // Never mutate the cached list or the user's selection when a HEAD finishes.
+  static Future<void> fillMissingSizes(MediaInspectionResult result,
+      bool Function() active, void Function(MediaFormatOption, String) display) async {
+    final revision = sessionRevision;
+    var index = 0;
+    Future<void> work() async {
+      while (index < result.formats.length && index < 8 && active() && revision == sessionRevision) {
+        final f = result.formats[index++];
+        if (f.sizeBytes != null) continue;
+        final bytes = await missingSize(f);
+        if (!active() || revision != sessionRevision) return;
+        if (bytes != null && bytes > 0) {
+          final label = MediaFormatOption(label: f.label, extension: f.extension,
+            directUrl: f.directUrl, sizeBytes: bytes).sizeLabel;
+          display(f, label);
+        }
+      }
+    }
+    await Future.wait([work(), work()]);
+  }
+
   static Future<int?> _probeContentLength(String url) async {
+    if (RegExp(r'\.(m3u8|mpd)$', caseSensitive:false).hasMatch(Uri.tryParse(url)?.path ?? '')) return null;
     try {
       final resp =
           await http.head(Uri.parse(url)).timeout(const Duration(seconds: 4));

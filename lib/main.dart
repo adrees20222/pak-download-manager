@@ -222,21 +222,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await _initControllerAndWelcome();
     // INVARIANT (#09): Check Android Share intent BEFORE starting non-critical
     // background work (clipboard watcher, OTA check) so shared links open fast.
-    if (Platform.isAndroid) {
-      await _initAndroidShareListener();
-    }
-    await _ipc.start();
+    if (!mounted) return;
+    if (!Platform.isAndroid) await _ipc.start();
     if (Platform.isWindows && !Platform.environment.containsKey('FLUTTER_TEST')) {
       unawaited(NativeHostService.syncManifestsAndRegistry());
     }
-    _initClipboardWatcher();
-    if (AppProfile.allowLiveOtaUpdates) {
+    if (!Platform.isAndroid || !_shareOverlayMode) _initClipboardWatcher();
+    if (AppProfile.allowLiveOtaUpdates && !_shareOverlayMode) {
       _checkUpdatesSilently();
     }
   }
 
   Future<void> _initControllerAndWelcome() async {
     await _controller.init();
+    if (mounted && Platform.isAndroid) await _initAndroidShareListener();
     if (!mounted ||
         widget.startMinimized ||
         _shareOverlayMode ||
@@ -741,7 +740,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _checkClipboardNow() async {
-    if (!_controller.clipboardAutoDetect) return;
+    if (_shareOverlayMode || !_controller.clipboardAutoDetect) return;
     if (_suppressClipboardUntil != null &&
         DateTime.now().isBefore(_suppressClipboardUntil!)) {
       return;
@@ -953,6 +952,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final seq = ++_shareSeq;
     _activeShareUrl = url;
     _shareOverlayMode = true;
+    // A warm app can be idle, including when resumed with an ACTION_SEND.
+    WidgetsBinding.instance.scheduleFrame();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || seq != _shareSeq) return;
       unawaited(_routeUserInput(
