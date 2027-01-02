@@ -539,33 +539,15 @@ class MediaService {
     return cleaned.length > 90 ? cleaned.substring(0, 90).trim() : cleaned;
   }
 
-  /// Converts a browser `Cookie` header string into Netscape cookies.txt format
-  /// for temporary yt-dlp inspection (never persisted after inspection ends).
-  static String buildNetscapeCookieFile(String cookieHeader, Uri targetUri) {
-    final host = targetUri.host.toLowerCase();
-    final parts = host.split('.');
-    final domain = parts.length >= 2
-        ? '.${parts.sublist(parts.length - 2).join('.')}'
-        : host;
-    final buf = StringBuffer('# Netscape HTTP Cookie File\n');
-    for (final rawPair in cookieHeader.split(';')) {
-      final pair = rawPair.trim();
-      final eq = pair.indexOf('=');
-      if (eq <= 0) continue;
-      final name = pair.substring(0, eq).trim();
-      final val = pair.substring(eq + 1).trim();
-      if (name.isEmpty ||
-          name.contains('\n') ||
-          name.contains('\r') ||
-          name.contains('\t') ||
-          val.contains('\n') ||
-          val.contains('\r') ||
-          val.contains('\t')) {
-        continue;
-      }
-      buf.writeln('$domain\tTRUE\t/\tTRUE\t0\t$name\t$val');
-    }
-    return buf.toString();
+  // An HTTP Cookie header carries no host-only, path or expiry information.
+  // Never invent a wider scope or materialize it as a portable cookie jar.
+  static String buildNetscapeCookieFile(String cookieHeader, Uri targetUri) => '';
+
+  static int sessionRevision = 0;
+  static void invalidateSite(String host) {
+    sessionRevision++;
+    _cache.removeWhere((key, _) =>
+        Uri.tryParse(key.substring(key.indexOf(':') + 1))?.host == host);
   }
 
   static const int maxCacheEntries = 64;
@@ -708,10 +690,7 @@ class MediaService {
       throw Exception('yt-dlp not available');
     }
 
-    File? tmpCookieFile;
-    ProcessResult proc;
-    try {
-      final isYt = url.contains('youtube.com') || url.contains('youtu.be');
+    final isYt = url.contains('youtube.com') || url.contains('youtu.be');
       final jsRuntime = isYt ? await detectJsRuntimeArg() : null;
       final baseArgs = <String>[
         '-J',
@@ -721,65 +700,12 @@ class MediaService {
         if (allowPlaylist) ...['--yes-playlist', '--flat-playlist'] else '--no-playlist',
         if (jsRuntime != null) ...['--js-runtimes', jsRuntime],
       ];
-      final targetUri = Uri.tryParse(url);
-      if (cookies != null &&
-          cookies.trim().isNotEmpty &&
-          targetUri != null &&
-          targetUri.host.isNotEmpty) {
-        final content = buildNetscapeCookieFile(cookies, targetUri);
-        if (content.contains('\t')) {
-          final tmpDir = await getTemporaryDirectory();
-          tmpCookieFile = File(
-            '${tmpDir.path}${Platform.pathSeparator}pak_ck_${pid}_${DateTime.now().microsecondsSinceEpoch}.txt',
-          );
-          await tmpCookieFile.writeAsString(content, flush: true);
-          baseArgs.addAll(['--cookies', tmpCookieFile.path]);
-        }
-      }
-
-      proc = await Process.run(
-        ytDlp,
-        [...baseArgs, '--', url],
+      // Account verification is an explicit user action. Don't retry it
+      // through a different client or copy browser sessions into a CLI.
+      final proc = await Process.run(
+        ytDlp, [...baseArgs, '--', url],
         environment: {'PYTHONIOENCODING': 'utf-8'},
       ).timeout(const Duration(seconds: 45));
-
-      if (proc.exitCode != 0 && isYt) {
-        proc = await Process.run(
-          ytDlp,
-          [
-            ...baseArgs,
-            '--extractor-args',
-            'youtube:player_client=android_vr',
-            '--',
-            url,
-          ],
-          environment: {'PYTHONIOENCODING': 'utf-8'},
-        ).timeout(const Duration(seconds: 45));
-      }
-      if (proc.exitCode != 0 &&
-          isYt &&
-          classifyYtDlpError(proc.stderr.toString()).kind ==
-              YtDlpErrorKind.botCheck) {
-        await Future<void>.delayed(const Duration(milliseconds: 1500));
-        proc = await Process.run(
-          ytDlp,
-          [
-            ...baseArgs,
-            '--extractor-args',
-            'youtube:player_client=tv_embedded',
-            '--',
-            url,
-          ],
-          environment: {'PYTHONIOENCODING': 'utf-8'},
-        ).timeout(const Duration(seconds: 45));
-      }
-    } finally {
-      if (tmpCookieFile != null) {
-        try {
-          if (await tmpCookieFile.exists()) await tmpCookieFile.delete();
-        } catch (_) {}
-      }
-    }
 
     if (proc.exitCode != 0) {
       throw Exception(proc.stderr.toString().trim());

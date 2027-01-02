@@ -134,16 +134,20 @@ class AppProfile {
     return base;
   }
 
-  /// Isolated WebView2 user-data directory for Windows debug/profile builds so
-  /// cookies, cache, and sessions never collide with production WebView2 data.
+  /// WebView2's Win32 default is beside the EXE (read-only in Program Files).
+  /// Never fall back to a shared production profile from debug or profile.
   static Future<Directory?> webViewUserDataDirectory() async {
-    if (!Platform.isWindows || !isIsolatedTestProfile) return null;
-    final sup = await supportDirectory();
-    final dir = Directory(
-      '${sup.path}${Platform.pathSeparator}webview2_$profileTag',
-    );
-    await dir.create(recursive: true);
-    return dir;
+    if (!Platform.isWindows) return null;
+    final local = Platform.environment['LOCALAPPDATA'];
+    final override = _supportDirOverrideForTest ?? Platform.environment['PAKDM_DATA_DIR'];
+    final isolated = isIsolatedTestProfile;
+    final root = !isolated && local != null && local.isNotEmpty &&
+            (override == null || override.trim().isEmpty)
+        ? Directory('$local\\com.pakdm\\pak_download_manager')
+        : await supportDirectory();
+    final name = isolated ? 'webview2_$profileTag' : 'webview2';
+    return Directory('${root.path}${Platform.pathSeparator}$name')
+        .create(recursive: true);
   }
 
   /// Returns the directory holding `ipc_token` and native messaging manifests.

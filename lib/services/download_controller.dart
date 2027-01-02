@@ -174,6 +174,11 @@ class DownloadController extends ChangeNotifier {
   final Map<int, bool> _dartCancelFlags = {};
   final _mediaRuns = MediaTaskRuns();
   final _mediaBackoff = MediaBackoff();
+
+  // One user gesture reads only rows already rendered in the chosen tab.
+  // No ambient grant, saved account, cookie export or authenticated retry.
+  Future<MediaInspectionResult?> Function(String)? readOpenPlaylist;
+
   final Map<int, Process> _ytDlpProcs = {};
   final Map<int, BundleCancelToken> _bundleTokens = {};
   final Map<int, int> _bundleRunGen = {};
@@ -376,7 +381,7 @@ class DownloadController extends ChangeNotifier {
     if (!schedulerEnabled) return;
     final now = DateTime.now();
     if (now.hour == scheduleStartHour && now.minute == scheduleStartMinute) {
-      startAll();
+      startAll(scheduled: true);
     } else if (now.hour == scheduleStopHour && now.minute == scheduleStopMinute) {
       stopAll();
     }
@@ -519,6 +524,7 @@ class DownloadController extends ChangeNotifier {
 
   @override
   void notifyListeners() {
+    if (_accessProbes.isNotEmpty) _settleProbes();
     _syncAndroidBackgroundService();
     super.notifyListeners();
   }
@@ -724,7 +730,9 @@ class DownloadController extends ChangeNotifier {
             if (map['isVaulted'] == true) {
               _legacyVaultItems.add(map);
             } else {
-              final loaded = DownloadItem.fromJson(map);
+              final loaded = DownloadItem.fromJson(map)
+                ..awaitingAccess = map['awaitingAccess'] == true
+                ..confirmedUnavailable = map['confirmedUnavailable'] == true;
               if (loaded.migratedTaskUuid) {
                 loaded.migratedTaskUuid = false;
                 needsMigrationSave = true;
@@ -1334,9 +1342,8 @@ class DownloadController extends ChangeNotifier {
 
     if (!startPaused && !queueOnlyMode) {
       for (final item in batchItems) {
-        if (activeCount >= maxParallelDownloads) break;
-        item.status = DownloadItemStatus.running;
-        _dispatchTask(item, explicitFilename: true);
+        if (playlistHeld(item.playlistId ?? '')) item.awaitingAccess = true;
+        if (activeCount < maxParallelDownloads) resumeOrRetry(item, automatic: true);
       }
     }
 
@@ -3679,10 +3686,24 @@ class DownloadController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void resumeOrRetry(DownloadItem item) {
-    if (item.isPausing) {
+  void resumeOrRetry(DownloadItem item, {bool automatic = false}) {
+    if (item.isPausing || item.status == DownloadItemStatus.running ||
+        item.status == DownloadItemStatus.completed ||
+        _removedTaskUuids.contains(item.taskUuid)) return;
+    final playlist = item.playlistId;
+    if (playlist != null && item.awaitingAccess && _accessProbes[playlist] != item) {
+      if (automatic || _accessProbes.containsKey(playlist)) return;
+      _accessProbes[playlist] = item;
+    }
+    if (_mediaBackoff.waiting(item.sourcePageUrl ?? item.url, DateTime.now())) {
+      item.status = DownloadItemStatus.queued;
+      item.activity = 'Waiting for server';
+      notifyListeners();
+      _saveState();
       return;
     }
+    item.confirmedUnavailable = false;
+    item.activity = null;
     item.error = null;
     item.interruptionReason = null;
     if (item.status != DownloadItemStatus.running &&
@@ -3692,6 +3713,7 @@ class DownloadController extends ChangeNotifier {
       _saveState();
       return;
     }
+    _dartCancelFlags.remove(item.uiId);
     item.status = DownloadItemStatus.running;
     _dispatchTask(item, explicitFilename: item.filename.isNotEmpty);
   }
@@ -3852,8 +3874,7 @@ class DownloadController extends ChangeNotifier {
         return;
       }
     } catch (e) {
-      item.status = DownloadItemStatus.failed;
-      item.error = 'Refresh failed: ${UrlSanitizer.redactUrlsInText(e.toString())}';
+      _mediaFailed(item, MediaFailure.parse(e.toString()));
       notifyListeners();
       _saveState();
       return;
@@ -3968,14 +3989,53 @@ class DownloadController extends ChangeNotifier {
     notifyListeners();
   }
 
+  // An access challenge belongs to one playlist. Time alone cannot solve it.
+  // Only a deliberate retry can appoint one probe. A crash clears that grant.
+  final Map<String, DownloadItem> _accessProbes = {};
+  bool playlistHeld(String id) => id.isNotEmpty &&
+      _items.any((i) => i.playlistId == id && i.awaitingAccess);
+
+  void _settleProbes() {
+    _accessProbes.removeWhere((id, task) {
+      if (_removedTaskUuids.contains(task.taskUuid)) return true;
+      if (task.status == DownloadItemStatus.completed) {
+        for (final other in _items.where((i) => i.playlistId == id)) {
+          other.awaitingAccess = false;
+        }
+        return true;
+      }
+      return task.status == DownloadItemStatus.paused ||
+          task.status == DownloadItemStatus.failed;
+    });
+  }
+
+  void _mediaFailed(DownloadItem item, MediaFailure failure, {String? message}) {
+    item.status = failure == MediaFailure.storage
+        ? DownloadItemStatus.paused : DownloadItemStatus.failed;
+    item.speedBps = 0;
+    item.activeConnections = 0;
+    item.activity = null;
+    item.error = message ?? failure.label;
+    item.confirmedUnavailable = failure == MediaFailure.unavailable;
+    final id = item.playlistId;
+    if (id != null && id.isNotEmpty && failure.needsUser) {
+      _accessProbes.remove(id);
+      for (final other in _items.where((i) => i.playlistId == id &&
+          i.status != DownloadItemStatus.completed)) {
+        other.awaitingAccess = true;
+      }
+    }
+  }
+
   void _promoteQueue() {
     var availableSlots = maxParallelDownloads - activeCount;
     if (availableSlots <= 0) return;
     for (final item in _items) {
       if (availableSlots <= 0) break;
       if (item.status == DownloadItemStatus.queued) {
+        if (item.awaitingAccess && _accessProbes[item.playlistId] != item) continue;
         if (_mediaBackoff.waiting(item.sourcePageUrl ?? item.url, DateTime.now())) continue;
-        resumeOrRetry(item);
+        resumeOrRetry(item, automatic: true);
         if (item.status == DownloadItemStatus.running) {
           availableSlots--;
         }
@@ -3983,9 +4043,11 @@ class DownloadController extends ChangeNotifier {
     }
   }
 
-  void startAll() {
+  void startAll({bool scheduled = false}) {
     var availableSlots = maxParallelDownloads - activeCount;
     for (final item in _items) {
+      if (item.awaitingAccess || item.confirmedUnavailable ||
+          (scheduled && item.recoveryState == 'user_paused')) continue;
       if (item.status == DownloadItemStatus.paused ||
           item.status == DownloadItemStatus.queued ||
           item.status == DownloadItemStatus.failed) {
@@ -4025,23 +4087,10 @@ class DownloadController extends ChangeNotifier {
   void retryFailedItems([List<DownloadItem>? selected]) {
     final targets = selected ??
         _items.where((i) => i.status == DownloadItemStatus.failed).toList();
-    var availableSlots = maxParallelDownloads - activeCount;
-    for (final item in targets) {
-      if (item.status != DownloadItemStatus.failed) continue;
-      _killYtDlpProcessTree(item.uiId);
-      if (item.engineId != null) {
-        _ffi.cancelDownload(item.engineId!);
-      }
-      item.error = null;
-      item.interruptionReason = null;
-      if (availableSlots > 0) {
-        resumeOrRetry(item);
-        if (item.status == DownloadItemStatus.running) {
-          availableSlots--;
-        }
-      } else {
-        item.status = DownloadItemStatus.queued;
-      }
+    for (final item in targets.toList()) {
+      if (item.status != DownloadItemStatus.failed || item.confirmedUnavailable) continue;
+      // The explicit button can recheck one item per held playlist.
+      resumeOrRetry(item);
     }
     notifyListeners();
     _saveState();
@@ -4437,6 +4486,7 @@ class DownloadController extends ChangeNotifier {
               isPrivate: ev['is_private'] as bool? ?? false,
             );
           } else if (reasonKind == 'disk_full') {
+            item.status = DownloadItemStatus.paused;
             item.error = 'Disk full — free up storage space and retry.';
           } else if (reasonKind == 'storage_permission_denied') {
             item.error =
@@ -4609,6 +4659,7 @@ class DownloadController extends ChangeNotifier {
 
   Future<void> _startYtDlpDownload(
       DownloadItem item, String pageUrl, String formatSelector) {
+    item.activity = 'Preparing download';
     final generation = item.generation;
     return _mediaRuns.serialize(item.taskUuid, () async {
       if (generation != item.generation || _removedTaskUuids.contains(item.taskUuid)) return;
@@ -4629,7 +4680,6 @@ class DownloadController extends ChangeNotifier {
     int attempt = 0,
     MediaFailure? firstFailure,
   }) async {
-    File? tmpCookieFile;
     Directory? mediaStage;
     final startGen = item.generation;
     bool isAborted() =>
@@ -4675,25 +4725,7 @@ class DownloadController extends ChangeNotifier {
       final jsRuntime =
           isYouTube ? await MediaService.detectJsRuntimeArg() : null;
 
-      final targetUri = Uri.tryParse(pageUrl);
-      if (isYouTube &&
-          item.cookies != null &&
-          item.cookies!.trim().isNotEmpty &&
-          targetUri != null &&
-          targetUri.host.isNotEmpty) {
-        final content =
-            MediaService.buildNetscapeCookieFile(item.cookies!, targetUri);
-        if (content.contains('\t')) {
-          final tmpDir = await getTemporaryDirectory();
-          tmpCookieFile = File(
-            '${tmpDir.path}${Platform.pathSeparator}pak_dl_ck_${pid}_${DateTime.now().microsecondsSinceEpoch}.txt',
-          );
-          await tmpCookieFile.writeAsString(content, flush: true);
-        }
-      }
-
-      // Only the session supplied with this task is eligible. Never search
-      // another browser profile after a login challenge or copy failure.
+      // SAFETY: never put raw cookies in arguments or widen their scope.
       final args = <String>[
         '--ignore-config',
         '--no-playlist',
@@ -4706,11 +4738,6 @@ class DownloadController extends ChangeNotifier {
           '${globalSpeedLimitKbps}K',
         ],
         if (jsRuntime != null) ...['--js-runtimes', jsRuntime],
-        if (isYouTube && jsRuntime == null && tmpCookieFile == null) ...[
-          '--extractor-args',
-          'youtube:player_client=android_vr',
-        ],
-        if (tmpCookieFile != null) ...['--cookies', tmpCookieFile.path],
         if (isYouTube && item.playlistId != null) ...[
           '--retries', '1', '--fragment-retries', '1',
         ],
@@ -4727,12 +4754,6 @@ class DownloadController extends ChangeNotifier {
             item.referer!.isNotEmpty) ...[
           '--referer',
           item.referer!,
-        ],
-        if (!isYouTube &&
-            item.cookies != null &&
-            item.cookies!.isNotEmpty) ...[
-          '--add-header',
-          'Cookie:${item.cookies!}',
         ],
         if (item.convertToMp3) ...[
           '-x',
@@ -4793,8 +4814,13 @@ class DownloadController extends ChangeNotifier {
           .transform(const LineSplitter())
           .listen((line) {
         if (isAborted()) return;
+        if (line.startsWith('[Merger]') || line.startsWith('[ExtractAudio]')) {
+          item.activity = 'Processing audio and video';
+          _notifyProgressCoalesced();
+        }
         final pm = progressRe.firstMatch(line);
         if (pm != null) {
+          item.activity = null;
           final pct = double.tryParse(pm.group(1)!) ?? 0;
           final tot = toBytes(
             double.tryParse(pm.group(2)!) ?? 0,
@@ -4823,6 +4849,8 @@ class DownloadController extends ChangeNotifier {
       if (code == 0 && await File(stagedOutput).exists() &&
           await File(stagedOutput).length() > 0) {
         if (isAborted()) return;
+        item.activity = 'Finalizing';
+        notifyListeners();
         _mediaBackoff.success(pageUrl);
         final finalTarget = await _moveFileToDestination(File(stagedOutput),
             Directory(item.saveDir), preferredName);
@@ -4843,6 +4871,9 @@ class DownloadController extends ChangeNotifier {
         if (failure.retry(attempt) && !_mediaBackoff.waiting(pageUrl, DateTime.now())) {
           // Re-extract from the original page. Keep the exact selector on
           // every retry, including its height ceiling and audio constraints.
+          item.activity = failure == MediaFailure.expired
+              ? 'Refreshing expired link' : 'Waiting for internet · retry ${attempt+1}/2';
+          notifyListeners();
           for (var tick = 0; tick < 10 * (1 << attempt); tick++) {
             await Future<void>.delayed(const Duration(milliseconds: 100));
             if (isAborted()) return;
@@ -4852,22 +4883,16 @@ class DownloadController extends ChangeNotifier {
                 attempt: attempt + 1, firstFailure: firstFailure ?? failure);
           }
         }
-        item.status = DownloadItemStatus.failed;
-        item.speedBps = 0;
-        item.activeConnections = 0;
-        item.error = failure == MediaFailure.other
+        _mediaFailed(item, failure, message: failure == MediaFailure.other
             ? '${failure.describe(firstFailure)} (exit $code)'
-            : failure.describe(firstFailure);
+            : failure.describe(firstFailure));
         notifyListeners();
         _saveState();
       }
     } catch (e) {
       _ytDlpProcs.remove(item.uiId);
       if (isAborted()) return;
-      item.status = DownloadItemStatus.failed;
-      item.speedBps = 0;
-      item.activeConnections = 0;
-      item.error = e.toString();
+      _mediaFailed(item, MediaFailure.parse(e.toString()));
       notifyListeners();
       _saveState();
     } finally {
@@ -4876,11 +4901,6 @@ class DownloadController extends ChangeNotifier {
       if (mediaStage != null && (item.status == DownloadItemStatus.completed ||
           _removedTaskUuids.contains(item.taskUuid))) {
         try { await mediaStage.delete(recursive: true); } catch (_) {}
-      }
-      if (tmpCookieFile != null) {
-        try {
-          if (await tmpCookieFile.exists()) await tmpCookieFile.delete();
-        } catch (_) {}
       }
     }
   }

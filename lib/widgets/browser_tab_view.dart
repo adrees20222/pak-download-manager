@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -40,6 +41,12 @@ class _BrowserTabState {
   final RecoveryPageSlots recoverySlots = RecoveryPageSlots();
   final AdblockTabDiagnostics diagnostics = AdblockTabDiagnostics();
   bool loading = false;
+  String? pendingTarget;
+  String? loadProblem;
+  Timer? startupTimer;
+  int viewRevision = 0;
+  String? firstTarget;
+
   double progress = 0;
   Future<void> scriptWork = Future.value();
 
@@ -458,6 +465,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.controller.readOpenPlaylist = _readOpenPlaylist;
     _bookmarksService.init();
     unawaited(_shieldService.init().then((_) async {
       if (!mounted) return;
@@ -495,42 +503,98 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     if (!kIsWeb &&
         Platform.isWindows &&
         !Platform.environment.containsKey('FLUTTER_TEST')) {
-      if (AppProfile.isIsolatedTestProfile && _isolatedWebViewEnv == null) {
-        _webViewEnvReady = false;
-        AppProfile.webViewUserDataDirectory().then((dir) async {
-          if (dir != null) {
-            try {
-              _isolatedWebViewEnv = await WebViewEnvironment.create(
-                settings: WebViewEnvironmentSettings(
-                  userDataFolder: dir.path,
-                  enableTrackingPrevention: true,
-                ),
-              );
-            } catch (_) {}
-          }
-          if (mounted) setState(() => _webViewEnvReady = true);
-        });
-      } else if (_isolatedWebViewEnv == null) {
-        _webViewEnvReady = false;
-        WebViewEnvironment.create(
-          settings: WebViewEnvironmentSettings(
-            enableTrackingPrevention: true,
-          ),
-        ).then((env) {
-          _isolatedWebViewEnv ??= env;
-        }).catchError((_) {}).whenComplete(() {
-          if (mounted) setState(() => _webViewEnvReady = true);
-        });
-      }
-      WebViewEnvironment.getAvailableVersion().then((ver) {
-        if (mounted && (ver == null || ver.trim().isEmpty)) {
-          setState(() => _webView2Missing = true);
-        }
-      }).catchError((_) {});
+      _webViewEnvReady = _isolatedWebViewEnv != null;
+      if (!_webViewEnvReady) unawaited(_prepareWindowsBrowser());
     }
   }
 
-  static Future<void> _initAndroidServiceWorkerGuard() async {
+  String? _startupProblem;
+  static Future<WebViewEnvironment>? _creatingEnvironment;
+
+  static Future<WebViewEnvironment> _newEnvironment() async {
+    final dir = await AppProfile.webViewUserDataDirectory();
+    if (dir == null) throw const FileSystemException();
+    return WebViewEnvironment.create(
+      settings: WebViewEnvironmentSettings(
+        userDataFolder: dir.path,
+        enableTrackingPrevention: true,
+      ),
+    );
+  }
+
+  Future<void> _prepareWindowsBrowser() async {
+    if (!mounted) return;
+    _startupProblem = null;
+    _webView2Missing = false;
+    _webViewEnvReady = false;
+    try {
+      final version = await WebViewEnvironment.getAvailableVersion()
+          .timeout(const Duration(seconds: 6));
+      if (!mounted) return;
+      if (version == null || version.trim().isEmpty) {
+        _webView2Missing = true;
+        return;
+      }
+      final pending = _creatingEnvironment ??= _newEnvironment();
+      try {
+        final environment = await pending.timeout(const Duration(seconds: 15));
+        if (mounted) _isolatedWebViewEnv = environment;
+      } finally {
+        if (identical(pending, _creatingEnvironment)) _creatingEnvironment = null;
+      }
+      _webViewEnvReady = _isolatedWebViewEnv != null;
+    } on FileSystemException {
+      _startupProblem = 'Cannot open the browser data folder. Check storage and permissions.';
+    } on TimeoutException {
+      _startupProblem = 'Browser startup timed out.';
+    } catch (_) {
+      _startupProblem = 'Could not start WebView2. Check the runtime and browser data folder.';
+    } finally {
+      if (mounted) setState(() {});
+    }
+  }
+
+  Widget _browserProblem(_BrowserTabState tab, String problem) {
+    return Center(child: SingleChildScrollView(child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(problem, textAlign: TextAlign.center),
+        TextButton.icon(icon: const Icon(Icons.refresh), label: const Text('Retry'),
+          onPressed: () {
+            tab.startupTimer?.cancel();
+            setState(() {
+              tab.loadProblem = null;
+              tab.webCtrl = null;
+              tab.firstTarget = null;
+              tab.pendingTarget = null;
+              tab.viewRevision++;
+            });
+            if (_startupProblem != null) {
+              unawaited(_prepareWindowsBrowser());
+              setState(() {});
+            }
+          }),
+      ],
+    )));
+  }
+
+  Future<void> _loadTarget(_BrowserTabState tab, String target) async {
+    final ctrl = tab.webCtrl;
+    if (ctrl == null) {
+      tab.pendingTarget = target;
+      return;
+    }
+    try {
+      await ctrl.loadUrl(urlRequest: URLRequest(url: WebUri(target)));
+    } catch (_) {
+      if (mounted && _tabs.contains(tab) && identical(tab.webCtrl, ctrl) &&
+          tab.url == target) {
+        setState(() => tab.loadProblem = 'Navigation failed. Check your connection.');
+      }
+    }
+  }
+
+  static Future<void> _initAndroidServiceWorkerGuard  static Future<void> _initAndroidServiceWorkerGuard() async {
     try {
       final basic = await WebViewFeature.isFeatureSupported(
         WebViewFeature.SERVICE_WORKER_BASIC_USAGE,
@@ -588,6 +652,12 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
 
   @override
   void dispose() {
+    for (final tab in _tabs) {
+      tab.startupTimer?.cancel();
+    }
+    if (widget.controller.readOpenPlaylist == _readOpenPlaylist) {
+      widget.controller.readOpenPlaylist = null;
+    }
     _refreshCoordinator.removeListener(_onRefreshCoordinatorChanged);
     _counterFlushTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
@@ -624,6 +694,10 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
   void _closeTab(int index) {
     final previous = _activeTab;
     final victim = _tabs[index];
+    victim.startupTimer?.cancel();
+    victim.webCtrl = null;
+    victim.firstTarget = victim.pendingTarget = victim.loadProblem = null;
+    victim.viewRevision++;
     _refreshCoordinator.onTabClosed(victim.id);
     victim.webCtrl?.stopLoading().catchError((_) {});
     victim.webCtrl = null;
@@ -773,7 +847,12 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
           : 'https://www.google.com/search?q=${Uri.encodeComponent(target)}';
     }
     final tab = _activeTab;
-    final wasHome = tab.url.isEmpty;
+    final wasHome = tab.url.isEmpty || tab.loadProblem != null;
+    if (wasHome) {
+      tab.loadProblem = tab.firstTarget = tab.pendingTarget = null;
+      tab.webCtrl = null;
+      tab.viewRevision++;
+    }
     setState(() {
       tab.url = target;
       tab.title = target;
@@ -781,11 +860,15 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
       _urlCtrl.text = target;
     });
     if (!wasHome) {
-      tab.webCtrl?.loadUrl(urlRequest: URLRequest(url: WebUri(target)));
+      unawaited(_loadTarget(tab, target));
     }
   }
 
   void _goHome() {
+    _activeTab.startupTimer?.cancel();
+    _activeTab.webCtrl = null;
+    _activeTab.firstTarget = _activeTab.pendingTarget = _activeTab.loadProblem = null;
+    _activeTab.viewRevision++;
     setState(() {
       _activeTab.url = '';
       _activeTab.title = 'Browser Home';
@@ -1019,9 +1102,85 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     });
   }
 
+  Future<MediaInspectionResult?> _readOpenPlaylist(String url) async {
+    final tab = _activeTab;
+    final ctrl = tab.webCtrl;
+    final id = MediaService.classifyYouTubeUrl(url).playlistId;
+    if (id == null || id.isEmpty || tab.isPrivate || ctrl == null) return null;
+    final before = await ctrl.getUrl();
+    if (before == null || before.scheme != 'https' ||
+        !const {'www.youtube.com','m.youtube.com','youtube.com'}.contains(before.host) ||
+        before.path != '/playlist' || before.queryParameters['list'] != id) return null;
+    final revision = MediaService.sessionRevision;
+    final raw = await ctrl.evaluateJavascript(source: r'''
+      (() => JSON.stringify(Array.from(document.querySelectorAll(
+        'ytd-playlist-video-renderer,ytm-playlist-video-renderer'
+      )).slice(0,2000).map(row => {
+        const a = row.querySelector('a[href*="watch?"]');
+        if (!a) return null;
+        const u = new URL(a.href,location.href);
+        return [u.searchParams.get('v'),(a.title || a.textContent || '').trim().slice(0,300),
+          u.searchParams.get('index')];
+      })))()
+    ''');
+    if (!mounted || _activeTab != tab || raw is! String || raw.length > 1200000 ||
+        before.toString() != (await ctrl.getUrl()).toString() ||
+        revision != MediaService.sessionRevision) return null;
+    final entries = <PlaylistEntry>[];
+    for (final row in jsonDecode(raw) as List) {
+      if (row is! List || row.length != 3) continue;
+      final vid = row.first?.toString() ?? '';
+      if (!RegExp(r'^[\w-]{11}$').hasMatch(vid)) continue;
+      entries.add(PlaylistEntry(index: int.tryParse('${row[2]}') ?? entries.length+1,
+          title: row[1].toString(), videoId: vid,
+          url: 'https://www.youtube.com/watch?v=$vid'));
+    }
+    if (entries.isEmpty) return null;
+    return MediaInspectionResult(title: tab.title, playlistId: id,
+        isPlaylist: true, playlistEntries: entries);
+  }
+
+  Future<void> _forgetSite(_BrowserTabState tab) async {
+    final ctrl = tab.webCtrl;
+    final uri = Uri.tryParse(tab.url);
+    if (ctrl == null || uri == null || uri.scheme != 'https') return;
+    final allowed = await showDialog<bool>(context: context, builder: (ctx) =>
+      AlertDialog(title: Text('Clear site data for ${uri.host}?'),
+        content: const Text('Clear local storage and accessible site cookies. '
+          'You may need to sign in again. Shared domain cookies are kept.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx,false),child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx,true),child: const Text('Clear')),
+        ]));
+    if (!mounted || allowed != true || (await ctrl.getUrl())?.origin != uri.origin) return;
+    MediaService.invalidateSite(uri.host);
+    var complete = true;
+    try {
+      final cm = CookieManager.instance(webViewEnvironment: _isolatedWebViewEnv);
+      final address = WebUri(uri.toString());
+      for (final c in await cm.getCookies(url: address)) {
+        if (c.domain != uri.host || c.path == null) {
+          complete = false;
+          continue;
+        }
+        if (!await cm.deleteCookie(url: address, name: c.name,
+            domain: c.domain, path: c.path!)) complete = false;
+      }
+      final cleared = await ctrl.evaluateJavascript(source:
+        '(() => { if (location.origin !== ${jsonEncode(uri.origin)}) return false; '
+        'localStorage.clear(); sessionStorage.clear(); return true; })()');
+      if (cleared != true) complete = false;
+      if ((await ctrl.getUrl())?.origin == uri.origin) await ctrl.reload();
+    } catch (_) {
+      complete = false;
+    }
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:
+      Text(complete ? 'Site storage cleared.' : 'Some data remains. Use the site’s Sign out option.')));
+  }
+
   Future<String?> _readCookiesForUrl(String url) async {
     try {
-      final cm = CookieManager.instance();
+      final cm = CookieManager.instance(webViewEnvironment: _isolatedWebViewEnv);
       final list = await cm.getCookies(url: WebUri(url));
       if (list.isEmpty) return null;
       return list.map((c) => '${c.name}=${c.value}').join('; ');
@@ -1576,7 +1735,9 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                         color: active ? const Color(0xFF0E7C5B) : null,
                       ),
                       onSelected: (choice) async {
-                        if (choice == 'mode_aggressive') {
+                        if (choice == 'forget_site') {
+                          await _forgetSite(tab);
+                        } else if (choice == 'mode_aggressive') {
                           await _shieldService
                               .setGlobalMode(BrowserShieldMode.aggressive);
                           await _applyShieldChange();
@@ -1664,6 +1825,9 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                             ],
                           ),
                         ),
+                        if (tab.url.startsWith('https://'))
+                          const PopupMenuItem(value: 'forget_site',
+                            child: Text('Clear this site’s data…')),
                         const PopupMenuItem(
                           value: 'adblock_diagnostics',
                           child: Row(
@@ -2113,15 +2277,27 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
               if (t.url.isEmpty) {
                 return _buildBrowserHome();
               }
+              final issue = _startupProblem ?? t.loadProblem;
+              if (issue != null) return _browserProblem(t, issue);
               if (!_webViewEnvReady) {
                 return const Center(child: CircularProgressIndicator());
               }
+              final revision = t.viewRevision;
+              if (t.firstTarget == null) {
+                t.firstTarget = t.url;
+                t.startupTimer = Timer(const Duration(seconds: 20), () {
+                  if (mounted && _tabs.contains(t) && revision == t.viewRevision &&
+                      t.webCtrl == null && t.url.isNotEmpty) {
+                    setState(() => t.loadProblem = 'Browser tab could not start.');
+                  }
+                });
+              }
               return Stack(
-                key: ValueKey('tab_${t.id}'),
+                key: ValueKey('tab_${t.id}_$revision'),
                 children: [
                   InAppWebView(
                     webViewEnvironment: _isolatedWebViewEnv,
-                    initialUrlRequest: URLRequest(url: WebUri(t.url)),
+                    initialUrlRequest: URLRequest(url: WebUri(t.firstTarget!)),
                     initialUserScripts: !t.isOfflineBundle
                         ? UnmodifiableListView<UserScript>([
                             UserScript(
@@ -2159,7 +2335,15 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                       javaScriptCanOpenWindowsAutomatically: false,
                     ),
                     onWebViewCreated: (ctrl) {
+                      if (!mounted || !_tabs.contains(t) || revision != t.viewRevision ||
+                          t.loadProblem != null) return;
+                      t.startupTimer?.cancel();
                       t.webCtrl = ctrl;
+                      final next = t.pendingTarget;
+                      t.pendingTarget = null;
+                      if (next != null && next != t.firstTarget) {
+                        unawaited(_loadTarget(t, next));
+                      }
                       ctrl.addJavaScriptHandler(
                         handlerName: 'pakdmMagnet',
                         callback: (args) {
@@ -2294,7 +2478,18 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                         },
                       );
                     },
+                    onReceivedError: (ctrl, request, error) {
+                      if (!mounted || !_tabs.contains(t) || revision != t.viewRevision ||
+                          request.isForMainFrame != true ||
+                          error.description.toLowerCase().contains('abort') ||
+                          error.description.toLowerCase().contains('cancel')) return;
+                      setState(() {
+                        t.loading = false;
+                        t.loadProblem = 'Page failed to load. Check the address or connection.';
+                      });
+                    },
                     onLoadStart: (ctrl, url) async {
+                      if (!mounted || !_tabs.contains(t) || t.viewRevision != revision) return;
                       setState(() {
                         t.loading = true;
                         t.detected.clear();
@@ -2358,7 +2553,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
                       }
                     },
                     onLoadStop: (ctrl, url) async {
-                      if (!mounted || !_tabs.contains(t)) return;
+                      if (!mounted || revision != t.viewRevision || !_tabs.contains(t)) return;
                       setState(() => t.loading = false);
                       if (url != null && !t.isOfflineBundle) {
                         final pageUrl = url.toString();

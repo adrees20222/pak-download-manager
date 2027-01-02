@@ -6,7 +6,7 @@ Development and verification are separate. All runtime checks, builds, benchmark
 | Phase | Source work | KI | Scope and follow-up |
 |---|---|---|---|
 | 0 | Prepared · untested | Baseline | Baseline frozen. Compare single, 55 and 501 entries, partial resume, PDF and ZIP. Measure first usable frame, success count, memory, CPU, installed and transfer sizes later. |
-| 1 | Pending | 27, 01, 04, 03, 02, 12, 13 | <!-- phase1 --> |
+| 1 | Prepared · untested | 27, 01, 04, 03, 02, 12, 13 | Windows profile and startup errors, scoped one-time visible playlist import, site cleanup, retry reasons and verification holds. No raw cookie export to media workers. Restricted transfers still depend on supported access. Installed Windows checks pending. |
 | 2 | Pending | 07, 22, 06, 11 | <!-- phase2 --> |
 | 3 | Pending | 23, 24, 10 | <!-- phase3 --> |
 | 4 | Pending | 20 | <!-- phase4 --> |

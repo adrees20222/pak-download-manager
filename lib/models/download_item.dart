@@ -300,6 +300,17 @@ class DownloadItem {
   ResourceIdentitySnapshot? originalIdentity;
   /// Optional lifecycle recovery marker (`needs_refresh`, `refreshing`, `lost_secret`, `needs_review`).
   String? recoveryState;
+  // Render-only work detail. Never persist process output or credentials.
+  String? activity;
+  bool awaitingAccess = false;
+  bool confirmedUnavailable = false;
+  String? get displayActivity {
+    if (awaitingAccess && status == DownloadItemStatus.queued) {
+      return 'Waiting for verification · verify and retry one item';
+    }
+    return status == DownloadItemStatus.running || status == DownloadItemStatus.queued
+        ? activity : null;
+  }
   /// Opaque OS-protected vault key (`sec:<taskUuid>`) when [url] carries
   /// signed/secret tokens that must not be stored in plaintext JSON/SQLite.
   String? protectedUrlRef;
@@ -471,6 +482,8 @@ class DownloadItem {
       'mediaProvider': ?mediaProvider,
       'userAgent': userAgent,
       'referer': persistedReferer,
+      if (awaitingAccess) 'awaitingAccess': true,
+      if (confirmedUnavailable) 'confirmedUnavailable': true,
       'status': status.name,
       'error': persistedError,
       'finalPath': finalPath,

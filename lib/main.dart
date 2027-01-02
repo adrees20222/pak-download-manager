@@ -2904,7 +2904,7 @@ class _DownloadCardState extends State<_DownloadCard> {
                 children: [
                   Expanded(
                     child: Text(
-                      (item.taskKind == TaskKind.bundle
+                      item.displayActivity ?? (item.taskKind == TaskKind.bundle
                           ? '${item.bundleAssetsDone} / ${item.bundleAssetsTotal} resources  •  $doneText${item.status == DownloadItemStatus.running ? '  •  ${DownloadItem.formatBytes(item.speedBps)}/s' : ''}'
                           : (item.status == DownloadItemStatus.running
                               ? '$doneText / $totalText  •  ${DownloadItem.formatBytes(item.speedBps)}/s  •  ETA ${item.etaText}  •  ${item.activeConnections} conns'
@@ -3309,7 +3309,7 @@ class _DesktopDownloadTable extends StatelessWidget {
                                             fontSize: 13),
                                       ),
                                       Text(
-                                        item.error ?? item.safeDisplayUrl,
+                                        item.displayActivity ?? item.error ?? item.safeDisplayUrl,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(

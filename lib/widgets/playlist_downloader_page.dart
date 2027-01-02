@@ -133,7 +133,9 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     });
   }
 
+  bool _sessionFromTab = false;
   Future<void> _persistSession() async {
+    if (_sessionFromTab) return;
     final s = _session;
     if (s == null) return;
     final file = await _sessionFile();
@@ -178,7 +180,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
         (it.videoId == vid || it.url.contains(vid)));
   }
 
-  Future<void> _inspect({bool singleVideoOnly = false}) async {
+  Future<void> _inspect({bool singleVideoOnly = false, bool openTab = false}) async {
     var rawUrl = _urlCtrl.text.trim();
     if (rawUrl.isEmpty) return;
     if (singleVideoOnly) {
@@ -195,12 +197,22 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     });
 
     try {
-      final res = await MediaService.inspectUrl(
+      final readTab = widget.controller.readOpenPlaylist;
+      final res = openTab
+          ? (readTab == null ? null : await readTab(rawUrl).timeout(const Duration(seconds: 8)))
+          : await MediaService.inspectUrl(
         rawUrl,
         forcePlaylist: !singleVideoOnly && rawUrl.contains('list='),
       ).timeout(const Duration(seconds: 35));
       if (!mounted) return;
 
+      if (res == null) {
+        setState(() {
+          _loading = false;
+          _error = 'Open this playlist in the active built-in Browser tab first.';
+        });
+        return;
+      }
       final uri = Uri.tryParse(rawUrl);
       final listId = uri?.queryParameters['list'] ?? '';
       final items = <PlaylistSessionItem>[];
@@ -280,7 +292,12 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
         _fromCtrl.text = '1';
         _toCtrl.text = items.length.toString();
       });
-      await _persistSession();
+      _sessionFromTab = openTab;
+      if (openTab) {
+        setState(() => _batchBanner = 'Visible rows only. Browser login stays in the browser.');
+      } else {
+        await _persistSession();
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -382,7 +399,8 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     const maxConcurrent = 3;
     var idx = 0;
     Future<void> worker() async {
-      while (idx < selected.length && mounted && gen == _probeGeneration) {
+      while (idx < selected.length && mounted && gen == _probeGeneration &&
+          !widget.controller.playlistHeld(s.playlistId)) {
         final item = selected[idx++];
         final key = _probeKey(s, item);
         final cached = _probedItemSizes[key];
@@ -641,6 +659,10 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
               'Download only content you own or have permission to save.',
               style: Theme.of(context).textTheme.bodySmall,
             ),
+            if (widget.controller.readOpenPlaylist != null && !_loading &&
+                _urlCtrl.text.contains('list='))
+              TextButton(onPressed: () => _inspect(openTab: true),
+                child: const Text('Use visible rows from my open Browser playlist once')),
             if (_loading) ...[
               const SizedBox(height: 10),
               const LinearProgressIndicator(),

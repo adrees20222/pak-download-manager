@@ -5,9 +5,9 @@ import 'dart:io';
 enum MediaFailure {
   session('Cannot read the selected session. Check your browser profile.'),
   unavailable('This video is unavailable. Check the source before retrying.'),
-  verification(
-    'Sign-in or verification is required. Open the video and verify access.',
-  ),
+  signIn('Sign in on the site and confirm access before retrying.'),
+  verification('Verification required. Open the video and verify access.'),
+  storage('Storage full. Free space before resuming.'),
   limit('Too many requests. This host is temporarily paused.'),
   expired('The media link expired. Refresh the source link.'),
   forbidden('Access denied (403). Check access to this video.'),
@@ -27,12 +27,15 @@ enum MediaFailure {
         text.contains('video has been removed') ||
         text.contains('deleted video'))
       return unavailable;
-    if (text.contains('sign in') ||
-        text.contains('not a bot') ||
-        text.contains('verification required'))
+    if (text.contains('no space left') || text.contains('disk full') ||
+        text.contains('errno 28') || text.contains('winerror 112')) return storage;
+    if (text.contains('429') || text.contains('too many requests')) return limit;
+    if (text.contains('not a bot') || text.contains('captcha') ||
+        text.contains('verification required') || text.contains('verify your')) {
       return verification;
-    if (text.contains('429') || text.contains('too many requests'))
-      return limit;
+    }
+    if (text.contains('sign in') || text.contains('login required') ||
+        text.contains('log in') || text.contains('sign-in required')) return signIn;
     if (text.contains('requested format is not available')) return quality;
     if (text.contains('expired') || text.contains('url has expired'))
       return expired;
@@ -44,6 +47,7 @@ enum MediaFailure {
     return other;
   }
 
+  bool get needsUser => this == session || this == signIn || this == verification;
   bool retry(int attempt) =>
       (this == network && attempt < 2) || (this == expired && attempt == 0);
   String describe(MediaFailure? first) => first == null || first == this
@@ -76,8 +80,6 @@ class MediaBackoff {
       MediaFailure.network,
       MediaFailure.limit,
       MediaFailure.forbidden,
-      MediaFailure.verification,
-      MediaFailure.session,
     ].contains(failure))
       return;
     final count = (_failures[host] ?? 0) + 1;

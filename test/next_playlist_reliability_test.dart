@@ -11,6 +11,14 @@ import 'package:pak_download_manager/services/pak_engine_ffi.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('KI-01 classification keeps storage, access and network distinct', () {
+    expect(MediaFailure.parse('sign in to confirm you are not a bot'), MediaFailure.verification);
+    expect(MediaFailure.parse('login required'), MediaFailure.signIn);
+    expect(MediaFailure.parse('No space left on device'), MediaFailure.storage);
+    expect(MediaFailure.parse('403 Forbidden').needsUser, isFalse);
+    expect(MediaFailure.parse('cookie database locked').needsUser, isTrue);
+  });
+
   test('retry budget and explicit access failures', () {
     expect(
       MediaFailure.parse('ERROR: Could not copy Chrome cookie database'),
