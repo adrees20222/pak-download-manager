@@ -75,7 +75,6 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
   bool _probingSizes = false;
   bool _hasSavedSession = false;
   int _probeGeneration = 0;
-  int _estimatedSelectedBytes = 0;
   final Map<String, ({int bytes, bool approx})> _probedItemSizes = {};
   String? _batchBanner;
 
@@ -162,7 +161,6 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
       _batchBanner = null;
       _probingSizes = false;
       _hasSavedSession = false;
-      _estimatedSelectedBytes = 0;
       _probedItemSizes.clear();
       _toCtrl.clear();
     });
@@ -207,7 +205,6 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     _probeGeneration++;
     setState(() {
       _probingSizes = false;
-      _estimatedSelectedBytes = 0;
       _sessionFromTab = openTab;
       _session = previous;
       _expectedCount = null;
@@ -418,75 +415,65 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
   }
 
   String _probeKey(PlaylistSession s, PlaylistSessionItem item) =>
-      '${item.url}|${s.isAudioMode ? s.audioFormat : s.videoQuality}';
+      '${MediaService.sessionRevision}|${item.url}|${_ytDlpFormatFor(s, override: item.formatOverride)}';
 
-  MediaFormatOption? _pickFormatForSession(
-    PlaylistSession s,
-    List<MediaFormatOption> formats,
-  ) {
-    if (formats.isEmpty) return null;
-    if (s.isAudioMode) {
-      return formats.firstWhere(
-        (f) => f.extension == 'm4a' || f.label.toLowerCase().contains('audio'),
-        orElse: () => formats.last,
-      );
+  void _changeProfile(PlaylistSession next) {
+    _probeGeneration++;
+    _probingSizes = false;
+    _session = next;
+  }
+
+  String _estimateLabel(PlaylistSession session) {
+    var total = 0, known = 0, selected = 0;
+    for (final item in session.items) {
+      if (!item.selected || item.availability.isBlocked) continue;
+      selected++;
+      final size = _probedItemSizes[_probeKey(session, item)];
+      if (size == null) continue;
+      known++;
+      total += size.bytes;
     }
-    final q = s.videoQuality;
-    if (q == 'best') return formats.first;
-    return formats.firstWhere(
-      (f) => f.label.contains('${q}p'),
-      orElse: () => formats.first,
-    );
+    if (known == 0) return _probingSizes ? 'Checking sizes…' : 'Estimate Size';
+    return 'Approx. ${DownloadItem.formatBytes(total)} ($known/$selected)';
   }
 
   Future<void> _probeSelectedSizes() async {
     final s = _session;
-    if (s == null || _probingSizes) return;
-    final selected = s.items
-        .where((it) => it.selected && !it.availability.isBlocked)
-        .toList();
-    if (selected.isEmpty) return;
-
+    if (s == null || _probingSizes || _enqueuing) return;
+    final visible = _filteredItems(s).map((i) => i.index).toSet();
+    final selected = s.items.where((it) => it.selected && !it.availability.isBlocked).toList()
+      ..sort((a, b) => visible.contains(a.index) == visible.contains(b.index)
+          ? a.index.compareTo(b.index) : visible.contains(a.index) ? -1 : 1);
     final gen = ++_probeGeneration;
-    setState(() {
-      _probingSizes = true;
-      _estimatedSelectedBytes = 0;
-    });
-
-    const maxConcurrent = 3;
+    final revision = MediaService.sessionRevision;
+    setState(() => _probingSizes = true);
     var idx = 0;
+    bool active() => mounted && gen == _probeGeneration &&
+        revision == MediaService.sessionRevision && !widget.controller.playlistHeld(s.playlistId);
     Future<void> worker() async {
-      while (idx < selected.length && mounted && gen == _probeGeneration &&
-          !widget.controller.playlistHeld(s.playlistId)) {
+      while (idx < selected.length && active()) {
         final item = selected[idx++];
         final key = _probeKey(s, item);
-        final cached = _probedItemSizes[key];
-        if (cached != null) {
-          if (mounted && gen == _probeGeneration) {
-            setState(() => _estimatedSelectedBytes += cached.bytes);
-          }
-          continue;
-        }
+        if (_probedItemSizes.containsKey(key)) continue;
+        if (_session?.items.any((v) => v.index == item.index && v.selected) != true) continue;
         try {
-          final res = await MediaService.inspectUrl(item.url);
-          if (!mounted || gen != _probeGeneration) return;
-          final picked = _pickFormatForSession(s, res.formats);
+          final result = await MediaService.inspectUrl(item.url);
+          if (!active()) return;
+          final picked = MediaService.selectForPlan(result.formats,
+              _ytDlpFormatFor(s, override: item.formatOverride));
           final bytes = picked?.sizeBytes ?? 0;
-          final approx = picked?.isApproximateSize ?? false;
           if (bytes > 0) {
-            _probedItemSizes[key] = (bytes: bytes, approx: approx);
-            if (mounted && gen == _probeGeneration) {
-              setState(() => _estimatedSelectedBytes += bytes);
-            }
+            setState(() {
+              _probedItemSizes[key] = (bytes: bytes, approx: picked!.isApproximateSize);
+            });
           }
-        } catch (_) {}
+        } catch (_) {
+          // A failed estimate is unknown and must not prevent queueing.
+        }
       }
     }
-
-    await Future.wait(List.generate(maxConcurrent, (_) => worker()));
-    if (mounted && gen == _probeGeneration) {
-      setState(() => _probingSizes = false);
-    }
+    await Future.wait(List.generate(s.concurrency == 1 ? 1 : 2, (_) => worker()));
+    if (mounted && gen == _probeGeneration) setState(() => _probingSizes = false);
   }
 
   Future<void> _downloadSelected({bool schedulePaused = false}) async {
@@ -514,7 +501,6 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
       _batchBanner = null;
     });
 
-    final ext = s.isAudioMode ? s.audioFormat : s.videoContainer;
     final safeFolder = s.useSubfolder
         ? s.title.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_').trim()
         : '';
@@ -523,6 +509,9 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
         : null;
 
     final entries = candidates.map((it) {
+      final mode = it.formatOverride ?? (s.isAudioMode ? s.audioFormat : s.videoQuality);
+      final audio = mode == 'm4a' || mode == 'mp3';
+      final ext = audio ? mode : s.videoContainer;
       final numStr = it.index.toString().padLeft(2, '0');
       final cleanTitle =
           it.title.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_').trim();
@@ -536,10 +525,10 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
         'videoId': it.identity.sourceVideoId,
         'playlistId': s.playlistId,
         'playlistTitle': s.title,
-        'audioOnly': s.isAudioMode,
+        'audioOnly': audio,
         'embedSubtitles': s.embedSubtitles,
         'embedAudioTags': s.embedAudioTags,
-        'convertToMp3': s.isAudioMode && s.audioFormat == 'mp3',
+        'convertToMp3': mode == 'mp3',
       };
     }).toList();
 
@@ -815,7 +804,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                     selected: {s.isAudioMode},
                     onSelectionChanged: (sel) {
                       setState(() {
-                        _session = s.copyWith(isAudioMode: sel.first);
+                        _changeProfile(s.copyWith(isAudioMode: sel.first));
                       });
                       _persistSession();
                     },
@@ -887,7 +876,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                             onChanged: (v) {
                               if (v != null) {
                                 setState(
-                                    () => _session = s.copyWith(videoQuality: v));
+                                    () => _changeProfile(s.copyWith(videoQuality: v)));
                                 _persistSession();
                               }
                             },
@@ -906,7 +895,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                             onChanged: (v) {
                               if (v != null) {
                                 setState(
-                                    () => _session = s.copyWith(audioFormat: v));
+                                    () => _changeProfile(s.copyWith(audioFormat: v)));
                                 _persistSession();
                               }
                             },
@@ -942,7 +931,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                           onChanged: (v) {
                             if (v != null) {
                               setState(
-                                  () => _session = s.copyWith(concurrency: v));
+                                  () => _changeProfile(s.copyWith(concurrency: v)));
                               _persistSession();
                             }
                           },
@@ -1147,11 +1136,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                           )
                         : const Icon(Icons.data_usage_rounded, size: 15),
                     label: Text(
-                      _probingSizes
-                          ? 'Checking sizes...'
-                          : _estimatedSelectedBytes > 0
-                              ? 'Est. ${DownloadItem.formatBytes(_estimatedSelectedBytes)}'
-                              : 'Estimate Size',
+                      _estimateLabel(s),
                       style: const TextStyle(fontSize: 12.5),
                     ),
                   ),

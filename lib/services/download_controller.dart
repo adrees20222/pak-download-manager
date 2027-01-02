@@ -2597,17 +2597,8 @@ class DownloadController extends ChangeNotifier {
           try {
             final res = await MediaService.inspectUrl(entry.url);
             if (res.formats.isNotEmpty) {
-              if (audioOnly) {
-                chosen = res.formats.firstWhere(
-                  (f) =>
-                      f.label.toLowerCase().contains('audio') ||
-                      f.extension == 'm4a' ||
-                      f.extension == 'mp3',
-                  orElse: () => res.formats.last,
-                );
-              } else {
-                chosen = MediaService.atOrBelowHeight(res.formats, maxHeight);
-              }
+              chosen = MediaService.selectForPlan(
+                  res.formats, 'best[height<=$maxHeight]', audio: audioOnly);
             }
           } catch (_) {}
 
@@ -3743,43 +3734,7 @@ class DownloadController extends ChangeNotifier {
           return f;
         }
       }
-      // Playlist / selector-based tasks on Android: map yt-dlp selector to
-      // exact or nearest available resolution/audio format.
-      if (item.convertToMp3 ||
-          (!reqYtFmt.contains('bestvideo') &&
-              !reqYtFmt.contains('height<=') &&
-              reqYtFmt.contains('bestaudio'))) {
-        return formats.firstWhere(
-          (f) =>
-              f.extension == 'm4a' ||
-              f.extension == 'mp3' ||
-              f.label.toLowerCase().contains('audio only'),
-          orElse: () => formats.last,
-        );
-      }
-      final hm = RegExp(r'height<=(\d+)').firstMatch(reqYtFmt);
-      if (hm != null) {
-        final targetH = int.tryParse(hm.group(1)!) ?? 720;
-        final videoFormats = <(int h, MediaFormatOption f)>[];
-        for (final f in formats) {
-          final lm = RegExp(r'(\d{3,4})p').firstMatch(f.label);
-          if (lm != null) {
-            final h = int.tryParse(lm.group(1)!);
-            if (h != null) videoFormats.add((h, f));
-          }
-        }
-        if (videoFormats.isNotEmpty) {
-          // Never silently exceed the selected height, including on Android.
-          final le = videoFormats.where((e) => e.$1 <= targetH).toList()
-            ..sort((a, b) => b.$1.compareTo(a.$1));
-          if (le.isNotEmpty) return le.first.$2;
-        }
-        return null;
-      }
-      if (reqYtFmt.contains('bv') || reqYtFmt.contains('best')) {
-        return formats.first;
-      }
-      return null;
+      return MediaService.selectForPlan(formats, reqYtFmt, audio: item.convertToMp3);
     }
     final reqQuality = item.mediaQualityLabel?.trim().toLowerCase();
     if (reqQuality != null && reqQuality.isNotEmpty) {
@@ -3824,7 +3779,8 @@ class DownloadController extends ChangeNotifier {
       return;
     }
     try {
-      final info = await MediaService.inspectUrl(item.sourcePageUrl!);
+      final info = await MediaService.inspectUrl(item.sourcePageUrl!,
+          forceRefresh: item.url.contains('googlevideo.com') || item.recoveryState == 'needs_refresh');
       final chosen = selectMatchingMediaFormat(item, info.formats);
       if (chosen == null) {
         item.status = DownloadItemStatus.paused;

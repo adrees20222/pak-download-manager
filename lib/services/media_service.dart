@@ -552,10 +552,32 @@ class MediaService {
   static String buildNetscapeCookieFile(String cookieHeader, Uri targetUri) => '';
 
   static int sessionRevision = 0;
+  static final _pending = <String, Future<MediaInspectionResult>>{};
+
   static void invalidateSite(String host) {
+    // A site can use a different CDN, invalidate dependent guest results too.
     sessionRevision++;
-    _cache.removeWhere((key, _) =>
-        Uri.tryParse(key.substring(key.indexOf(':') + 1))?.host == host);
+    _pending.clear();
+    _cache.clear();
+  }
+
+  static bool _fresh(MediaInspectionResult result) {
+    if (result.isPlaylist || result.formats.isEmpty) return false;
+    final limit = DateTime.now().millisecondsSinceEpoch ~/ 1000 + 90;
+    for (final f in result.formats) {
+      if (f.cookies?.isNotEmpty == true) return false;
+      for (final url in [f.directUrl, ?f.audioUrl]) {
+        final uri = Uri.tryParse(url);
+        if (uri == null || !{'http','https'}.contains(uri.scheme)) return false;
+        final q = uri.queryParameters;
+        final expiry = q['expire'] ?? q['expires'] ?? q['Expires'] ??
+            RegExp(r'/expire/(\d+)').firstMatch(uri.path)?.group(1);
+        if (expiry != null && (int.tryParse(expiry) ?? 0) <= limit) return false;
+        if (expiry == null && q.keys.any((k) =>
+            RegExp('sig|token|auth|policy', caseSensitive: false).hasMatch(k))) return false;
+      }
+    }
+    return true;
   }
 
   static const int maxCacheEntries = 64;
@@ -582,6 +604,7 @@ class MediaService {
     String rawUrl, {
     String? cookies,
     bool forcePlaylist = false,
+    bool forceRefresh = false,
   }) async {
     final url = rawUrl.trim();
     final ytClass = classifyYouTubeUrl(url);
@@ -596,91 +619,102 @@ class MediaService {
 
     final cacheKey = '${shouldExtractPlaylist ? 'pl:' : 'vid:'}$effectiveUrl';
     final hasCookies = cookies != null && cookies.trim().isNotEmpty;
-    if (!hasCookies) {
-      final cached = _cache[cacheKey];
-      if (cached != null &&
-          DateTime.now().difference(cached.at) < const Duration(minutes: 15)) {
-        return cached.result;
-      }
-    }
+    final revision = sessionRevision;
+    Future<MediaInspectionResult> resolve() async {
+      final host = Uri.tryParse(effectiveUrl)?.host.toLowerCase() ?? '';
 
-    final host = Uri.tryParse(effectiveUrl)?.host.toLowerCase() ?? '';
-
-    MediaInspectionResult res;
-    Object? instagramErr;
-    Object? ytDlpErr;
-    if (Platform.isWindows && isYouTube && !shouldExtractPlaylist) {
-      try {
-        res = await _inspectWithYtDlp(
-          effectiveUrl,
-          cookies: cookies,
-          allowPlaylist: false,
-        );
-        if (!hasCookies) _putCache(cacheKey, res);
-        return res;
-      } catch (e) {
-        ytDlpErr = e;
-        // Fall through to pure-Dart Innertube if yt-dlp fails.
-      }
-    }
-    if (isYouTube && !shouldExtractPlaylist) {
-      try {
-        res = await _inspectYouTube(effectiveUrl, allowPlaylist: false);
-        if (!hasCookies) _putCache(cacheKey, res);
-        return res;
-      } catch (e) {
-        if (ytDlpErr != null) {
-          throw ytDlpErr;
+      MediaInspectionResult res;
+      Object? instagramErr;
+      Object? ytDlpErr;
+      if (Platform.isWindows && isYouTube && !shouldExtractPlaylist) {
+        try {
+          res = await _inspectWithYtDlp(
+            effectiveUrl,
+            cookies: cookies,
+            allowPlaylist: false,
+          );
+          return res;
+        } catch (e) {
+          ytDlpErr = e;
+          // Fall through to pure-Dart Innertube if yt-dlp fails.
         }
-        // Fall through to yt-dlp on desktop if pure-Dart Innertube fails.
       }
-    } else if (host.contains('instagram.com')) {
-      try {
-        res = await _inspectInstagram(effectiveUrl, cookies: cookies);
-        if (!hasCookies) _putCache(cacheKey, res);
-        return res;
-      } catch (e) {
-        instagramErr = e;
-        // Fall through to yt-dlp on desktop (with browser cookies if present).
+      if (isYouTube && !shouldExtractPlaylist) {
+        try {
+          res = await _inspectYouTube(effectiveUrl, allowPlaylist: false);
+          return res;
+        } catch (e) {
+          if (ytDlpErr != null) {
+            throw ytDlpErr;
+          }
+          // Fall through to yt-dlp on desktop if pure-Dart Innertube fails.
+        }
+      } else if (host.contains('instagram.com')) {
+        try {
+          res = await _inspectInstagram(effectiveUrl, cookies: cookies);
+          return res;
+        } catch (e) {
+          instagramErr = e;
+          // Fall through to yt-dlp on desktop (with browser cookies if present).
+        }
       }
-    }
 
-    if (Platform.isWindows) {
-      try {
-        res = await _inspectWithYtDlp(
+      if (Platform.isWindows) {
+        try {
+          res = await _inspectWithYtDlp(
+            effectiveUrl,
+            cookies: cookies,
+            allowPlaylist: shouldExtractPlaylist,
+          );
+          return res;
+        } catch (_) {
+          // Fall through to pure-Dart extractors if yt-dlp fails.
+        }
+      }
+
+      if (host.contains('instagram.com') && instagramErr != null) {
+        throw instagramErr;
+      }
+
+      if (isYouTube) {
+        res = await _inspectYouTube(
           effectiveUrl,
-          cookies: cookies,
           allowPlaylist: shouldExtractPlaylist,
         );
-        if (!hasCookies) _putCache(cacheKey, res);
-        return res;
-      } catch (_) {
-        // Fall through to pure-Dart extractors if yt-dlp fails.
+      } else if (host.contains('tiktok.com')) {
+        res = await _inspectTikTok(effectiveUrl);
+      } else if (host.contains('x.com') || host.contains('twitter.com')) {
+        res = await _inspectTwitter(effectiveUrl);
+      } else if (host.contains('instagram.com')) {
+        res = await _inspectInstagram(effectiveUrl, cookies: cookies);
+      } else if (host.contains('snapchat.com')) {
+        res = await _inspectSnapchat(effectiveUrl);
+      } else {
+        res = await _inspectGenericSocial(effectiveUrl);
       }
+      return res;
     }
 
-    if (host.contains('instagram.com') && instagramErr != null) {
-      throw instagramErr;
+    if (hasCookies || shouldExtractPlaylist) return resolve();
+    final cached = _cache[cacheKey];
+    if (!forceRefresh && cached != null &&
+        DateTime.now().difference(cached.at) < _cacheTtl && _fresh(cached.result)) {
+      return cached.result;
     }
-
-    if (isYouTube) {
-      res = await _inspectYouTube(
-        effectiveUrl,
-        allowPlaylist: shouldExtractPlaylist,
-      );
-    } else if (host.contains('tiktok.com')) {
-      res = await _inspectTikTok(effectiveUrl);
-    } else if (host.contains('x.com') || host.contains('twitter.com')) {
-      res = await _inspectTwitter(effectiveUrl);
-    } else if (host.contains('instagram.com')) {
-      res = await _inspectInstagram(effectiveUrl, cookies: cookies);
-    } else if (host.contains('snapchat.com')) {
-      res = await _inspectSnapchat(effectiveUrl);
-    } else {
-      res = await _inspectGenericSocial(effectiveUrl);
+    _cache.remove(cacheKey);
+    final pending = _pending[cacheKey];
+    if (!forceRefresh && pending != null) return pending;
+    if (_pending.length >= maxCacheEntries && pending == null) return resolve();
+    final request = resolve();
+    _pending[cacheKey] = request;
+    try {
+      final value = await request;
+      if (revision == sessionRevision && identical(_pending[cacheKey], request) &&
+          _fresh(value)) _putCache(cacheKey, value);
+      return value;
+    } finally {
+      if (identical(_pending[cacheKey], request)) _pending.remove(cacheKey);
     }
-    if (!hasCookies) _putCache(cacheKey, res);
-    return res;
   }
 
   /// Each yield contains only new positions. Do not confuse fetch pages with
@@ -911,11 +945,9 @@ class MediaService {
       final vcodec = (f['vcodec'] ?? 'none').toString();
       final acodec = (f['acodec'] ?? 'none').toString();
       final ext = (f['ext'] ?? 'mp4').toString().toLowerCase();
-      var approx = false;
-      var size = (f['filesize'] as num?)?.toInt() ??
-          (f['filesize_approx'] as num?)?.toInt();
-      if (size == null && f['filesize_approx'] != null) approx = true;
-      size ??= parseClen(fUrl);
+      var size = (f['filesize'] as num?)?.toInt() ?? parseClen(fUrl);
+      var approx = size == null && f['filesize_approx'] != null;
+      size ??= (f['filesize_approx'] as num?)?.toInt();
       if (size == null && durationSec != null && durationSec > 0) {
         final tbrKbps = (f['tbr'] as num?)?.toDouble() ??
             (f['vbr'] as num?)?.toDouble() ??
@@ -956,8 +988,8 @@ class MediaService {
             isApproximateSize: approx,
             directUrl: fUrl,
             formatSelector: fid != null
-                ? '$fid/bv*[height<=$h]+ba/b[height<=$h]/b'
-                : 'bv*[height<=$h]+ba/b[height<=$h]/b',
+                ? '$fid/bv*[height<=$h]+ba/b[height<=$h]'
+                : 'bv*[height<=$h]+ba/b[height<=$h]',
           );
         }
       } else if (vcodec != 'none' && acodec == 'none') {
@@ -969,15 +1001,12 @@ class MediaService {
             label:
                 '${h}p ${vcTag.isNotEmpty ? "$vcTag " : ""}HD (${ext.toUpperCase()})',
             extension: ext,
-            sizeBytes: size != null && bestAudioSize != null
-                ? size + bestAudioSize
-                : size,
-            isApproximateSize: approx || (bestM4a?.isApproximateSize ?? false),
+            sizeBytes: size,
+            isApproximateSize: approx,
             directUrl: fUrl,
-            audioUrl: bestM4a?.directUrl,
             formatSelector: fid != null
-                ? '$fid+ba/bv*[height<=$h]+ba/b[height<=$h]/b'
-                : 'bv*[height<=$h]+ba/b[height<=$h]/b',
+                ? '$fid+ba/bv*[height<=$h]+ba/b[height<=$h]'
+                : 'bv*[height<=$h]+ba/b[height<=$h]',
           );
         }
       }
@@ -990,7 +1019,7 @@ class MediaService {
         if (v.audioUrl == null) {
           final combinedSize = (v.sizeBytes != null && bestAudioSize != null)
               ? v.sizeBytes! + bestAudioSize
-              : v.sizeBytes;
+              : null;
           videoByHeight[h] = MediaFormatOption(
             label: v.label,
             extension: v.extension,
@@ -1024,7 +1053,7 @@ class MediaService {
         if (f.audioUrl != null && f.audioUrl!.isNotEmpty) {
           audioProbed = await _probeContentLength(f.audioUrl!);
         }
-        if (probed != null) {
+        if (probed != null && (f.audioUrl == null || audioProbed != null)) {
           formats[idx] = MediaFormatOption(
             label: f.label,
             extension: f.extension,
@@ -1210,7 +1239,7 @@ class MediaService {
             extension: s.container.name,
             sizeBytes: s.size.totalBytes,
             directUrl: s.url.toString(),
-            formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
+            formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]',
           );
         }
       }
@@ -1239,7 +1268,7 @@ class MediaService {
                   : s.size.totalBytes,
               directUrl: s.url.toString(),
               audioUrl: bestAudio?.url.toString(),
-              formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
+              formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]',
             );
           }
         }
@@ -1284,6 +1313,24 @@ class MediaService {
       return res.formats.last;
     }
     return atOrBelowHeight(res.formats, maxHeight);
+  }
+
+  static MediaFormatOption? selectForPlan(
+    Iterable<MediaFormatOption> formats, String selector, {bool audio = false}
+  ) {
+    bool audioOnly(MediaFormatOption f) =>
+        {'mp3', 'm4a', 'opus', 'aac'}.contains(f.extension.toLowerCase()) ||
+        f.label.toLowerCase().contains('audio only');
+    if (audio || selector.startsWith('bestaudio')) {
+      return formats.where(audioOnly).firstOrNull;
+    }
+    final video = formats.where((f) => !audioOnly(f)).toList();
+    final cap = RegExp(r'height<=(\d+)').firstMatch(selector);
+    if (cap != null) return atOrBelowHeight(video, int.parse(cap.group(1)!));
+    if (selector.contains('bv') || selector.contains('best')) {
+      return atOrBelowHeight(video, 100000) ?? video.firstOrNull;
+    }
+    return null;
   }
 
   static MediaFormatOption? atOrBelowHeight(List<MediaFormatOption> formats, int ceiling) {
@@ -2097,7 +2144,7 @@ class MediaService {
           extension: 'mp4',
           sizeBytes: size,
           directUrl: u,
-          formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
+          formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]',
           userAgent: visionUa,
         );
         codecRankByHeight[h] = 3;
@@ -2130,7 +2177,7 @@ class MediaService {
               : size,
           directUrl: u,
           audioUrl: bestAudio?.directUrl,
-          formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
+          formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]',
           userAgent: visionUa,
         );
         codecRankByHeight[h] = rank;
@@ -2282,7 +2329,7 @@ class MediaService {
           sizeBytes: estBytes,
           directUrl: streamUrl,
           audioUrl: matchedAudio,
-          formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]/b',
+          formatSelector: 'bv*[height<=$h]+ba/b[height<=$h]',
           userAgent: ua,
         );
         scoreByHeight[h] = score;
@@ -2422,6 +2469,12 @@ class MediaService {
     try {
       final resp =
           await http.head(Uri.parse(url)).timeout(const Duration(seconds: 4));
+      final type = resp.headers['content-type']?.toLowerCase() ?? '';
+      if (resp.statusCode != 200 || type.contains('mpegurl') ||
+          type.contains('dash+xml') || type.contains('text/') ||
+          RegExp(r'\.(m3u8|mpd)$', caseSensitive: false).hasMatch(Uri.parse(url).path)) {
+        return null;
+      }
       final len = resp.headers['content-length'];
       return len != null ? int.tryParse(len) : null;
     } catch (_) {
