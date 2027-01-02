@@ -2,6 +2,9 @@
 
 #include <optional>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
@@ -10,6 +13,37 @@
 #include "resource.h"
 
 namespace {
+// Use the shell file object (CF_HDROP) and advertise COPY only.
+// The shell owns the drag loop and releases it on Escape or mouse-up.
+HRESULT DragCompletedFile(HWND window, const std::string& path) {
+  const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                      path.c_str(), -1, nullptr, 0);
+  if (count <= 1 || path.find('\0') != std::string::npos) return E_INVALIDARG;
+  std::wstring wide(static_cast<size_t>(count), L'\0');
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, wide.data(), count);
+  const DWORD attributes = GetFileAttributesW(wide.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES ||
+      (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+    return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+  }
+  HRESULT hr = OleInitialize(nullptr);
+  if (FAILED(hr)) return hr;
+  {
+    Microsoft::WRL::ComPtr<IShellItem> file;
+    Microsoft::WRL::ComPtr<IDataObject> data;
+    hr = SHCreateItemFromParsingName(wide.c_str(), nullptr, IID_PPV_ARGS(&file));
+    if (SUCCEEDED(hr)) {
+      hr = file->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data));
+    }
+    if (SUCCEEDED(hr)) {
+      DWORD effect = DROPEFFECT_NONE;
+      hr = SHDoDragDrop(window, data.Get(), nullptr, DROPEFFECT_COPY, &effect);
+    }
+  }
+  OleUninitialize();
+  return hr;
+}
+
 constexpr UINT kTrayIconMsg = WM_APP + 101;
 constexpr UINT kTrayId = 1;
 constexpr UINT kMenuOpen = 1001;
@@ -52,7 +86,14 @@ bool FlutterWindow::OnCreate() {
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
         HWND hwnd = GetHandle();
-        if (call.method_name() == "isHidden") {
+        if (call.method_name() == "dragCompletedFile") {
+          const auto* value = std::get_if<std::string>(call.arguments());
+          if (!value || FAILED(DragCompletedFile(hwnd, *value))) {
+            result->Error("FILE_DRAG", "File unavailable for copying");
+          } else {
+            result->Success(flutter::EncodableValue(true));
+          }
+        } else if (call.method_name() == "isHidden") {
           result->Success(flutter::EncodableValue(!IsWindowVisible(hwnd)));
         } else if (call.method_name() == "showAndFocus" ||
                    call.method_name() == "showFullWindow") {

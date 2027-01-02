@@ -445,6 +445,30 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     );
     return confirmed == true;
   }
+  bool _showFilterGuide = false;
+  bool _guideFailed = false;
+
+  Future<void> _offerFilters() async {
+    final updater = AdblockFilterUpdater.shared;
+    await updater.maybeAutoRefresh();
+    final cache = await AdblockFilterUpdater.remoteRulesFile();
+    final needed = !await cache.exists() || await cache.length() == 0;
+    if (mounted && needed && !updater.updating) {
+      setState(() => _showFilterGuide = true);
+    }
+  }
+
+  Future<void> _activateFilters() async {
+    final updater = AdblockFilterUpdater.shared;
+    setState(() => _guideFailed = false);
+    try { await updater.updateFilters(); } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _showFilterGuide = !updater.pendingReloadPrompt && !updater.hasActivatedOnce;
+      _guideFailed = _showFilterGuide;
+    });
+  }
+
   final BookmarksService _bookmarksService = BookmarksService.shared;
   final AddressRefreshCoordinator _refreshCoordinator =
       AddressRefreshCoordinator.shared;
@@ -469,7 +493,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     _bookmarksService.init();
     unawaited(_shieldService.init().then((_) async {
       if (!mounted) return;
-      await AdblockFilterUpdater.shared.maybeAutoRefresh();
+      try { await _offerFilters(); } catch (_) { /* keep offline Shield */ }
     }));
     _refreshCoordinator.addListener(_onRefreshCoordinatorChanged);
     final startUrl = (widget.initialUrl ?? '').trim();
@@ -2227,6 +2251,26 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
         ListenableBuilder(
           listenable: AdblockFilterUpdater.shared,
           builder: (context, _) {
+            final updater = AdblockFilterUpdater.shared;
+            if (_showFilterGuide && !updater.pendingReloadPrompt && !_activeTab.isOfflineBundle) {
+              return Material(
+                color: Theme.of(context).colorScheme.secondaryContainer,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  child: Row(children: [
+                    Expanded(child: Text(updater.updating ? updater.progressText :
+                      _guideFailed ? 'Update failed. Built-in filters are still on.' :
+                      'Update free filters for fewer ads and pop-ups.',
+                      style: Theme.of(context).textTheme.bodySmall)),
+                    if (updater.updating)
+                      const SizedBox.square(dimension: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                    else TextButton(onPressed: _activateFilters, child: const Text('Update Now')),
+                    TextButton(onPressed: () => setState(() => _showFilterGuide = false),
+                        child: const Text('Later')),
+                  ]),
+                ),
+              );
+            }
             if (!AdblockFilterUpdater.shared.pendingReloadPrompt ||
                 !_mayReload(_activeTab) ||
                 _activeTab.url.isEmpty ||

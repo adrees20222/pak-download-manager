@@ -104,6 +104,38 @@ class MainActivity : FlutterActivity() {
                     result.success(sharedText)
                     sharedText = null
                 }
+                "shareCompletedFile", "viewCompletedFile" -> {
+                    try {
+                        val value = requireNotNull(call.arguments as? String)
+                        val uri = if (value.startsWith("content://")) {
+                            Uri.parse(value).also {
+                                require(it.authority == MediaStore.AUTHORITY)
+                                requireNotNull(contentResolver.openFileDescriptor(it, "r")).close()
+                            }
+                        } else {
+                            val file = java.io.File(value).canonicalFile
+                            require(file.isFile && file.canRead())
+                            androidx.core.content.FileProvider.getUriForFile(
+                                this, "$packageName.completedfiles", file)
+                        }
+                        val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+                        val share = call.method == "shareCompletedFile"
+                        val outgoing = if (share) {
+                            Intent(Intent.ACTION_SEND).apply {
+                                type = mime
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                clipData = android.content.ClipData.newUri(contentResolver, "Download", uri)
+                            }
+                        } else {
+                            Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                        }
+                        outgoing.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        startActivity(if (share) Intent.createChooser(outgoing, "Share download") else outgoing)
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.error("FILE_UNAVAILABLE", "Unable to open this file", null)
+                    }
+                }
                 "getDeviceAbi" -> {
                     result.success(Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
                 }

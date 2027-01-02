@@ -134,7 +134,7 @@ class DownloadController extends ChangeNotifier {
   /// error, and completion changes always invoke [notifyListeners] immediately.
   void _notifyProgressCoalesced() {
     final now = DateTime.now();
-    if (now.difference(_lastProgressNotifyAt).inMilliseconds >= 160) {
+    if (now.difference(_lastProgressNotifyAt).inMilliseconds >= (_items.length > 100 ? 480 : 160)) {
       _lastProgressNotifyAt = now;
       notifyListeners();
     }
@@ -187,6 +187,29 @@ class DownloadController extends ChangeNotifier {
   final Set<int> _muxingIds = {};
   bool _androidBgActive = false;
   Timer? _pollTimer;
+  bool _pollEnabled = false;
+  bool _idlePoll = false;
+  bool _polling = false;
+
+  bool get _busy => _pendingUris.isNotEmpty || _muxingIds.isNotEmpty ||
+      _items.any((i) => i.status == DownloadItemStatus.running ||
+          (i.status == DownloadItemStatus.queued && !queueOnlyMode && !i.awaitingAccess));
+
+  void _schedulePoll() {
+    if (!_pollEnabled || _polling) return;
+    _pollTimer?.cancel();
+    _idlePoll = !_busy;
+    _pollTimer = Timer(Duration(milliseconds: _idlePoll ? 2000 : 250), () async {
+      _polling = true;
+      try {
+        await _drainEngineEvents();
+        if (_pollEnabled && !queueOnlyMode) _promoteQueue();
+      } finally {
+        _polling = false;
+        _schedulePoll();
+      }
+    });
+  }
   Timer? _schedulerTimer;
   int _nextUiId = 1;
 
@@ -316,37 +339,15 @@ class DownloadController extends ChangeNotifier {
       final liveUuids = _items
           .where((i) =>
               i.status == DownloadItemStatus.running ||
+              i.status == DownloadItemStatus.failed ||
               i.status == DownloadItemStatus.paused ||
               i.status == DownloadItemStatus.queued)
           .map((i) => i.taskUuid)
           .toSet();
       unawaited(DownloadLaunchPolicy.cleanupOrphanMediaStages(liveUuids));
     }
-    _pollTimer?.cancel();
-    var idleTick = 0;
-    _pollTimer = Timer.periodic(
-      const Duration(milliseconds: 250),
-      (_) {
-        // INVARIANT (#11): When truly idle (no running/queued tasks, no pending
-        // Android publish URIs, no active muxing), drop FFI polling from 4 Hz to
-        // 0.5 Hz (every 2s safety fallback) to save battery & CPU while waking
-        // instantly on the next 250ms tick whenever work starts or queues.
-        final isBusy = activeCount > 0 ||
-            queuedCount > 0 ||
-            _pendingUris.isNotEmpty ||
-            _muxingIds.isNotEmpty;
-        if (!isBusy) {
-          idleTick = (idleTick + 1) & 7;
-          if (idleTick != 0) return;
-        } else {
-          idleTick = 0;
-        }
-        _drainEngineEvents();
-        if (!queueOnlyMode) {
-          _promoteQueue();
-        }
-      },
-    );
+    _pollEnabled = true;
+    _schedulePoll();
     _schedulerTimer?.cancel();
     _schedulerTimer = Timer.periodic(
       const Duration(seconds: 30),
@@ -525,6 +526,7 @@ class DownloadController extends ChangeNotifier {
 
   @override
   void notifyListeners() {
+    if (_idlePoll && _busy) _schedulePoll();
     if (_accessProbes.isNotEmpty) _settleProbes();
     _syncAndroidBackgroundService();
     super.notifyListeners();
@@ -969,7 +971,7 @@ class DownloadController extends ChangeNotifier {
   Map<String,dynamic> _snapshot(DownloadItem? pending,String? key, {List<DownloadItem>? pendingBatch}) {
     final extraItems = <Map<String, dynamic>>[
       if (pendingBatch != null)
-        for (final e in pendingBatch.reversed) e.toJson(),
+        for (final e in pendingBatch) e.toJson(),
       if (pending != null) pending.toJson(),
     ];
     final firstBatchId =
@@ -1058,9 +1060,12 @@ class DownloadController extends ChangeNotifier {
       final ok = await _writeStateAtomically(payload, targetRev);
       if (ok) {
         if (pendingBatch != null && pendingBatch.isNotEmpty) {
-          for (final item in pendingBatch.reversed) {
-            _prepend(item);
+          // Insert the entire group once. Disk order, UI and dispatch agree.
+          for (final item in pendingBatch) {
+            _byUiId[item.uiId] = item;
+            _byTaskUuid[item.taskUuid] = item;
           }
+          _items.insertAll(0, pendingBatch);
           if (key != null) {
             _acceptedTasks[key] = pendingBatch.first.uiId;
             if (_acceptedTasks.length > 512) {
@@ -3347,6 +3352,7 @@ class DownloadController extends ChangeNotifier {
         Future<void> writeAt(int offset, List<int> data) {
           writeChain = writeChain.then((_) async {
             if (raf == null) return;
+            if (!owns()) return;
             await outRaf.setPosition(offset);
             await outRaf.writeFrom(data);
           });
@@ -4047,6 +4053,7 @@ class DownloadController extends ChangeNotifier {
     }
     _speedHistory.remove(item.taskUuid);
     _removedTaskUuids.add(item.taskUuid);
+    if (item.engineId != null) _byEngineId.remove(item.engineId);
     _rowNotifiers.remove(item.taskUuid)?.dispose();
     _byUiId.remove(item.uiId);
     _byTaskUuid.remove(item.taskUuid);
@@ -4161,8 +4168,8 @@ class DownloadController extends ChangeNotifier {
   /// Retries selected failed downloads (or all failed if [selected] is null),
   /// cancelling any stale worker first and never opening a 2nd popup.
   void retryFailedItems([List<DownloadItem>? selected]) {
-    final targets = selected ??
-        _items.where((i) => i.status == DownloadItemStatus.failed).toList();
+    final ids = selected?.map((i) => i.taskUuid).toSet();
+    final targets = _items.where((i) => ids == null || ids.contains(i.taskUuid));
     for (final item in targets.toList()) {
       if (item.status != DownloadItemStatus.failed || item.confirmedUnavailable) continue;
       // The explicit button can recheck one item per held playlist.
@@ -4476,8 +4483,10 @@ class DownloadController extends ChangeNotifier {
           item.activeConnections = 0;
           _speedHistory.remove(item.taskUuid);
           item.recoveryState = null;
-          item.finalPath = ev['final_path']?.toString();
-          if (item.finalPath != null) {
+          if (item.finalPath?.startsWith('content://') != true) {
+            item.finalPath = ev['final_path']?.toString() ?? item.finalPath;
+          }
+          if (item.finalPath != null && !item.finalPath!.startsWith('content://')) {
             final sep = Platform.pathSeparator;
             final name = item.finalPath!.split(sep).last;
             if (name.isNotEmpty) {
@@ -4978,6 +4987,7 @@ class DownloadController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _pollEnabled = false;
     _pollTimer?.cancel();
     _schedulerTimer?.cancel();
     for (final n in _rowNotifiers.values) {

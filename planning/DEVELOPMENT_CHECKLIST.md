@@ -12,7 +12,7 @@ Development and verification are separate. Debug builds and checks are now autho
 | 4 | Prepared · untested | 20 | Preserve private HLS and HTTP checkpoints. Guard ranges, source changes, restart confirmation and cross-volume publication. Included the four new requests in phase 7. Corrected browser initialization declaration found by analyzer. |
 | 5 | Prepared · untested | 15, 16 | Node handoff including seven filename-gate scenarios, media contract, detector and reconnect suites passed locally. Browser UI, store versions and server behavior remain independent checks. |
 | 6 | Prepared · untested | 05, 08, 09, 25 | Independent limits and debug-only job, fragment, adaptive pacing and serial merge controls. Failed audio merge keeps original video. Defaults unchanged pending measurements. |
-| 7 | Pending | 26, 28–31 | <!-- phase7 --> |
+| 7 | Prepared · untested | 26, 28–31 | Single idle timer, row progress and persisted order. Filter guide, desktop columns, Windows copy drag and Android read-only file sharing. Verify picker, drag targets and scoped URIs on devices. |
 | 8 | Pending | 18 | <!-- phase8 --> |
 | 9 | Pending | 14, 17, 19, 21 | <!-- phase9 --> |
 

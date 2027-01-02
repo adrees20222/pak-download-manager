@@ -1,6 +1,7 @@
 import 'services/capture_lease.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
 import 'dart:async';
+import 'widgets/download_columns.dart';
 import 'services/capture_reservation.dart';
 import 'dart:convert';
 import 'dart:io';
@@ -1282,6 +1283,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _openItem(DownloadItem item) async {
     final path =
         item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
+    if (Platform.isAndroid && path.startsWith('content://')) {
+      await _sendCompleted(context, item, view: true);
+      return;
+    }
     if (await File(path).exists()) {
       if (item.taskKind == TaskKind.bundle) {
         setState(() {
@@ -2561,6 +2566,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             )
                           : isWide
                               ? _DesktopDownloadTable(
+                                  controller: _controller,
                                   items: items,
                                               highlightedUiId: _highlightedUiId,
                                   onPause: _controller.pauseOrCancel,
@@ -3008,6 +3014,9 @@ class _DownloadCardState extends State<_DownloadCard> {
                       icon: const Icon(Icons.pause_rounded),
                     )
                   else if (item.status == DownloadItemStatus.completed) ...[
+                    if (Platform.isAndroid && item.taskKind != TaskKind.bundle)
+                      IconButton(tooltip: 'Share file', icon: const Icon(Icons.share_outlined),
+                        onPressed: () => _sendCompleted(context, item)),
                     if (item.taskKind == TaskKind.bundle &&
                         item.bundleAssetsFailed > 0 &&
                         widget.onRetryFailed != null)
@@ -3215,6 +3224,23 @@ class _StatusBadge extends StatelessWidget {
   }
 }
 
+Future<void> _sendCompleted(BuildContext context, DownloadItem item, {bool view = false}) async {
+  if (item.status != DownloadItemStatus.completed || item.taskKind == TaskKind.bundle) return;
+  final path = item.finalPath ?? '${item.saveDir}${Platform.pathSeparator}${item.filename}';
+  try {
+    if (Platform.isWindows) {
+      if (!await File(path).exists()) throw const FileSystemException();
+      await const MethodChannel('com.pakdm/window').invokeMethod('dragCompletedFile',path);
+    } else if (Platform.isAndroid) {
+      await const MethodChannel('com.pakdm/share')
+          .invokeMethod(view ? 'viewCompletedFile' : 'shareCompletedFile',path);
+    }
+  } catch (_) {
+    if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('File not found on disk or unavailable for sharing.')));
+  }
+}
+
 class _DesktopDownloadTable extends StatelessWidget {
   final List<DownloadItem> items;
   final int? highlightedUiId;
@@ -3228,7 +3254,9 @@ class _DesktopDownloadTable extends StatelessWidget {
   final ValueChanged<DownloadItem>? onRefreshAddress;
   final ValueChanged<DownloadItem>? onOpenInBrowser;
 
+  final DownloadController controller;
   const _DesktopDownloadTable({
+    required this.controller,
     required this.items,
     this.highlightedUiId,
     this.enableAddressRefresh = true,
@@ -3261,89 +3289,7 @@ class _DesktopDownloadTable extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final w = constraints.maxWidth;
-        final showSize = w >= 660;
-        final showSpeed = w >= 780;
-        final showEta = w >= 900;
-
-        return Column(
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
-                border: Border(
-                  bottom: BorderSide(color: Theme.of(context).dividerColor),
-                ),
-              ),
-              child: Row(
-                children: [
-                  const Expanded(
-                    flex: 4,
-                    child: Text(
-                      'File Name',
-                      style:
-                          TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
-                    ),
-                  ),
-                  if (showSize)
-                    const SizedBox(
-                      width: 110,
-                      child: Text(
-                        'Size',
-                        style: TextStyle(
-                            fontWeight: FontWeight.w600, fontSize: 12),
-                      ),
-                    ),
-                  const SizedBox(
-                    width: 170,
-                    child: Text(
-                      'Status / Progress',
-                      style:
-                          TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
-                    ),
-                  ),
-                  if (showSpeed)
-                    const SizedBox(
-                      width: 96,
-                      child: Text(
-                        'Speed',
-                        style: TextStyle(
-                            fontWeight: FontWeight.w600, fontSize: 12),
-                      ),
-                    ),
-                  if (showEta)
-                    const SizedBox(
-                      width: 72,
-                      child: Text(
-                        'ETA',
-                        style: TextStyle(
-                            fontWeight: FontWeight.w600, fontSize: 12),
-                      ),
-                    ),
-                  const SizedBox(
-                    width: 168,
-                    child: Text(
-                      'Actions',
-                      textAlign: TextAlign.right,
-                      style:
-                          TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: ListView.separated(
-                padding: const EdgeInsets.only(bottom: 72),
-                itemCount: items.length,
-                separatorBuilder: (_, _) => Divider(
-                  height: 1,
-                  color: Theme.of(context).dividerColor.withValues(alpha: 0.45),
-                ),
-                itemBuilder: (_, idx) {
+    return DownloadColumns(count: items.length, buildRow: (context,idx,cells) {
                   final item = items[idx];
                   final isRunning = item.status == DownloadItemStatus.running;
                   final isDone = item.status == DownloadItemStatus.completed;
@@ -3355,9 +3301,13 @@ class _DesktopDownloadTable extends StatelessWidget {
                   final totalStr = item.totalBytes != null
                       ? DownloadItem.formatBytes(item.totalBytes!)
                       : 'Unknown';
-                  final pct = ((item.progress ?? 0) * 100).toStringAsFixed(0);
                   final isHighlighted = item.uiId == highlightedUiId;
-                  return InkWell(
+                  return ValueListenableBuilder<int>(
+                    key:ValueKey(item.taskUuid),
+                    valueListenable:controller.rowNotifierFor(item.taskUuid),
+                    builder:(context,_,_) {
+                    final pct = ((item.progress ?? 0) * 100).toStringAsFixed(0);
+                    return InkWell(
                     key: ValueKey(item.taskUuid),
                     onDoubleTap: isDone ? () => onOpen(item) : null,
                     child: Container(
@@ -3365,14 +3315,20 @@ class _DesktopDownloadTable extends StatelessWidget {
                           ? cs.primaryContainer.withValues(alpha: 0.45)
                           : null,
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 16, vertical: 8),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            flex: 4,
-                            child: Row(
+                          horizontal: 0, vertical: 8),
+                      child: cells((c) {
+                        Widget text(String text) => Tooltip(message:text,child:Text(text,maxLines:1,
+                            overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:12)));
+                        return switch (c) {
+DownloadColumn.file => Row(
                               children: [
-                                Icon(
+                                if (isDone && Platform.isWindows && item.taskKind != TaskKind.bundle)
+                                  Tooltip(message:'Drag a copy',child:MouseRegion(cursor:SystemMouseCursors.grab,
+                                    child:GestureDetector(behavior:HitTestBehavior.opaque,
+                                      onPanStart:(_)=>_sendCompleted(context,item),
+                                      child:const Padding(padding:EdgeInsets.all(4),child:Icon(Icons.drag_indicator,size:20)),
+                                    )))
+                                else Icon(
                                   isDone
                                       ? Icons.task_alt_rounded
                                       : Icons.insert_drive_file_outlined,
@@ -3409,11 +3365,7 @@ class _DesktopDownloadTable extends StatelessWidget {
                                 ),
                               ],
                             ),
-                          ),
-                          if (showSize)
-                            SizedBox(
-                              width: 110,
-                              child: Text(
+DownloadColumn.size => Text(
                                 item.taskKind == TaskKind.bundle
                                     ? '${item.bundleAssetsDone}/${item.bundleAssetsTotal} (${DownloadItem.formatBytes(item.downloadedBytes)})'
                                     : '${DownloadItem.formatBytes(item.downloadedBytes)} / $totalStr',
@@ -3421,10 +3373,7 @@ class _DesktopDownloadTable extends StatelessWidget {
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(fontSize: 12),
                               ),
-                            ),
-                          SizedBox(
-                            width: 170,
-                            child: Column(
+DownloadColumn.status => Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Row(
@@ -3448,28 +3397,17 @@ class _DesktopDownloadTable extends StatelessWidget {
                                 ),
                               ],
                             ),
-                          ),
-                          if (showSpeed)
-                            SizedBox(
-                              width: 96,
-                              child: Text(
+DownloadColumn.speed => Text(
                                 isRunning && item.speedBps > 0
                                     ? '${DownloadItem.formatBytes(item.speedBps)}/s'
                                     : '--',
                                 style: const TextStyle(fontSize: 12),
                               ),
-                            ),
-                          if (showEta)
-                            SizedBox(
-                              width: 72,
-                              child: Text(
+DownloadColumn.eta => Text(
                                 _formatEta(item),
                                 style: const TextStyle(fontSize: 12),
                               ),
-                            ),
-                          SizedBox(
-                            width: 168,
-                            child: Row(
+DownloadColumn.actions => FittedBox(fit:BoxFit.scaleDown,alignment:Alignment.centerRight,child:Row(
                               mainAxisAlignment: MainAxisAlignment.end,
                               children: [
                                 if (isRunning) ...[
@@ -3550,18 +3488,17 @@ class _DesktopDownloadTable extends StatelessWidget {
                                   icon: const Icon(Icons.delete_outline),
                                 ),
                               ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ],
-        );
-      },
+                            )),
+            DownloadColumn.category => text(item.category.label),
+            DownloadColumn.date => text(item.createdAt.toLocal().toString().split('.').first),
+            DownloadColumn.folder => text(item.saveDir),
+            DownloadColumn.host => text(Uri.tryParse(item.sourcePageUrl ?? item.url)?.host ?? ''),
+            DownloadColumn.connections => text('${item.activeConnections} / ${item.maxConnections}'),
+          };
+        }),
+      ),
     );
+    });
+    });
   }
 }
