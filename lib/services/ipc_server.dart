@@ -37,6 +37,7 @@ class LocalIpcServer {
   final Map<String, dynamic>? Function(int)? getProgress;
   final List<Map<String, dynamic>> Function()? getTasks;
   final void Function(Map<String, dynamic> action)? onWindowAction;
+  final Future<bool> Function(Map<String, dynamic>)? onPlaylistAction;
 
   LocalIpcServer({
     required this.onCapture,
@@ -46,6 +47,7 @@ class LocalIpcServer {
     this.getTasks,
     this.getProgress,
     this.onWindowAction,
+    this.onPlaylistAction,
   });
 
   int get boundPort => _boundPort;
@@ -288,6 +290,12 @@ class LocalIpcServer {
         }
         final decoded = jsonDecode(body);
         if (decoded is Map<String, dynamic>) {
+          if (decoded['action'] == 'open_playlist' && onPlaylistAction != null) {
+            final accepted = await onPlaylistAction!(decoded);
+            await _sendJson(req.response, accepted ? HttpStatus.ok : HttpStatus.conflict,
+                {'ok': accepted, 'playlistAccepted': accepted});
+            return;
+          }
           onWindowAction?.call(decoded);
           await _sendJson(req.response, HttpStatus.ok, {'ok': true});
           return;

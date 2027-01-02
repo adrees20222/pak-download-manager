@@ -360,16 +360,31 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     }
   }
 
+  String? _lastPlaylistTarget;
+  String? _playlistRequestId;
   Future<void> _openInPlaylistDownloader() async {
     final target = (_playlistRedirectUrl ?? _urlCtrl.text).trim();
-    if (target.isEmpty) return;
-    final captureId = widget.payload['captureId']?.toString();
-    await _sendRemoteAction({
+    if (target.isEmpty || _submitting || _expired) return;
+    if (_lastPlaylistTarget != target) {
+      _lastPlaylistTarget = target;
+      _playlistRequestId = '$pid-${DateTime.now().microsecondsSinceEpoch}';
+    }
+    setState(() { _submitting = true; _error = null; });
+    final ok = await _sendRemoteAction({
       'action': 'open_playlist',
       'url': target,
-      if (captureId != null && captureId.isNotEmpty) 'captureId': captureId,
+      'requestId': _playlistRequestId,
+      'captureId': widget.payload['captureId'],
     });
-    await _closePopupWindow();
+    if (!mounted) return;
+    if (ok) {
+      await _closePopupWindow();
+    } else {
+      setState(() {
+        _submitting = false;
+        _error = 'Playlist window did not confirm. Retry to keep this link.';
+      });
+    }
   }
 
   Future<void> _openInBuiltInBrowser() async {
@@ -391,26 +406,29 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
     }
   }
 
-  Future<void> _sendRemoteAction(Map<String, dynamic> body) async {
-    if (widget.ipcTransportForTest != null) {
-      try {
-        await widget.ipcTransportForTest!('POST', '/action', body);
-      } catch (_) {}
-      return;
-    }
+  Future<bool> _sendRemoteAction(Map<String, dynamic> body) async {
+    bool accepted(int code, Map data) => code == 200 && data['ok'] == true &&
+        (body['action'] != 'open_playlist' || data['playlistAccepted'] == true);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
     try {
+      final test = widget.ipcTransportForTest;
+      if (test != null) {
+        final result = await test('POST', '/action', body).timeout(const Duration(seconds: 4));
+        return accepted(result.statusCode, result.body);
+      }
       final token = await _resolveIpcToken();
-      final client = HttpClient();
-      final req = await client.postUrl(
-        Uri.parse('http://127.0.0.1:$_ipcPort/action'),
-      );
+      final req = await client.postUrl(Uri.parse('http://127.0.0.1:$_ipcPort/action'));
       req.headers.contentType = ContentType.json;
       if (token.isNotEmpty) req.headers.set('x-pak-token', token);
       req.write(jsonEncode(body));
-      final resp = await req.close().timeout(const Duration(seconds: 2));
-      await resp.drain<void>();
+      final resp = await req.close().timeout(const Duration(seconds: 4));
+      final data = jsonDecode(await utf8.decoder.bind(resp).join().timeout(const Duration(seconds: 2)));
+      return data is Map && accepted(resp.statusCode, data);
+    } catch (_) {
+      return false;
+    } finally {
       client.close(force: true);
-    } catch (_) {}
+    }
   }
 
   Future<void> _dismissPopup() async {
@@ -709,8 +727,9 @@ class _PopupCapturePageState extends State<_PopupCapturePage> {
                       style: TextStyle(color: cs.onPrimaryContainer, fontSize: 12),
                     ),
                     const SizedBox(height: 10),
+                    if (_error != null) Text(_error!),
                     FilledButton.icon(
-                      onPressed: _openInPlaylistDownloader,
+                      onPressed: _submitting ? null : _openInPlaylistDownloader,
                       icon: const Icon(Icons.playlist_play_rounded, size: 18),
                       label: const Text('Open in Playlist Downloader'),
                     ),

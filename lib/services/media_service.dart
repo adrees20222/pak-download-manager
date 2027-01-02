@@ -7,6 +7,10 @@ import 'dart:isolate';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
+// The public getVideos iterator deduplicates IDs, destroying A-B-A positions.
+// Keep this adapter isolated and recheck nextPage on dependency upgrades.
+// ignore: implementation_imports
+import 'package:youtube_explode_dart/src/reverse_engineering/pages/playlist_page.dart' as pages;
 
 enum MediaQuality {
   best('Best Available (Auto)', 'bv*+ba/b'),
@@ -141,6 +145,8 @@ class MediaInspectionResult {
   final String? channelName;
   final String? playlistId;
   final bool isPlaylist;
+  final int? expectedCount;
+  final bool incomplete;
   final List<MediaFormatOption> formats;
   final List<PlaylistEntry> playlistEntries;
 
@@ -149,6 +155,8 @@ class MediaInspectionResult {
     this.channelName,
     this.playlistId,
     this.isPlaylist = false,
+    this.expectedCount,
+    this.incomplete = false,
     this.formats = const [],
     this.playlistEntries = const [],
   });
@@ -675,10 +683,108 @@ class MediaService {
     return res;
   }
 
+  /// Each yield contains only new positions. Do not confuse fetch pages with
+  /// the independently durable 50-item queue writes.
+  static Stream<MediaInspectionResult> playlistPages(String url,
+      {required bool Function() cancelled}) async* {
+    final id = Uri.tryParse(url)?.queryParameters['list'] ?? '';
+    if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(id)) {
+      throw const FormatException('Invalid playlist');
+    }
+    if (Platform.isWindows) {
+      var offset = 1;
+      while (!cancelled()) {
+        MediaInspectionResult page;
+        try {
+          page = await _inspectWithYtDlp(url, allowPlaylist: true,
+              first: offset, last: offset + 49);
+        } catch (e) {
+          if (offset > 1) rethrow;
+          break; // Preserve the existing Dart fallback when tools are absent.
+        }
+        if (cancelled()) return;
+        final entries = page.playlistEntries;
+        if (entries.isEmpty) {
+          if (offset == 1) break;
+          return;
+        }
+        if (entries.first.index < offset) throw StateError('Repeated page');
+        yield page;
+        if (entries.length < 50 ||
+            (page.expectedCount != null && entries.last.index >= page.expectedCount!)) return;
+        offset += 50;
+      }
+    }
+    if (cancelled()) return;
+    final client = YoutubeHttpClient();
+    var loaded = 0;
+    try {
+      var page = await pages.PlaylistPage.get(client, id)
+          .timeout(const Duration(seconds: 20));
+      final title = page.title ?? 'YouTube Playlist';
+      final expected = page.videoCount;
+      final author = page.author;
+      final seenTokens = <String>{};
+      while (!cancelled()) {
+        final chunk = <PlaylistEntry>[];
+        for (final video in page.videos) {
+          final raw = video.root;
+          final vid = raw['videoId']?.toString() ?? '';
+          final name = video.title.trim();
+          final lower = name.toLowerCase().replaceAll(RegExp(r'[\[\]]'), '');
+          final duration = video.duration?.inSeconds ??
+              int.tryParse(raw['lengthSeconds']?.toString() ?? '');
+          final state = lower == 'private video' ? PlaylistItemAvailability.privateVideo
+              : lower == 'deleted video' ? PlaylistItemAvailability.deleted
+              : lower == 'unavailable video' || raw['isPlayable'] == false
+                  ? PlaylistItemAvailability.unavailable
+                  : vid.isEmpty || (name.isEmpty && duration == null)
+                      ? PlaylistItemAvailability.unknown : PlaylistItemAvailability.available;
+          loaded++;
+          chunk.add(PlaylistEntry(
+            index: loaded, videoId: vid, durationSeconds: duration, availability: state,
+            title: name.isEmpty ? 'Video #$loaded' : name,
+            url: vid.isEmpty ? '' : 'https://www.youtube.com/watch?v=$vid',
+          ));
+          if (chunk.length == 50) {
+            yield MediaInspectionResult(title: title, channelName: author, playlistId: id,
+                isPlaylist: true, expectedCount: expected, playlistEntries: List.of(chunk));
+            chunk.clear();
+            if (cancelled()) return;
+          }
+        }
+        if (chunk.isNotEmpty) {
+          yield MediaInspectionResult(title: title, channelName: author, playlistId: id,
+              isPlaylist: true, expectedCount: expected, playlistEntries: chunk);
+        }
+        if (cancelled()) return;
+        final token = page.initialData.continuationToken;
+        if (token == null || token.isEmpty) break;
+        if (!seenTokens.add(token)) throw StateError('Repeated continuation');
+        final next = await page.nextPage(client).timeout(const Duration(seconds: 20));
+        if (next == null || next.videos.isEmpty) throw StateError('Missing page');
+        page = next;
+      }
+      if (loaded > 0 || cancelled()) return;
+    } catch (_) {
+      if (loaded > 0) rethrow;
+    } finally {
+      client.close();
+    }
+    if (cancelled()) return;
+    final fallback = await _inspectYouTube(url, allowPlaylist: true)
+        .timeout(const Duration(seconds: 35));
+    yield MediaInspectionResult(title: fallback.title, channelName: fallback.channelName,
+        playlistId: id, isPlaylist: true, incomplete: true,
+        playlistEntries: fallback.playlistEntries);
+  }
+
   static Future<MediaInspectionResult> _inspectWithYtDlp(
     String url, {
     String? cookies,
     bool allowPlaylist = false,
+    int? first,
+    int? last,
   }) async {
     var tools = await detectTools();
     if (!tools.hasYtDlp && Platform.isWindows) {
@@ -698,6 +804,7 @@ class MediaService {
         '--no-warnings',
         '--ignore-errors',
         if (allowPlaylist) ...['--yes-playlist', '--flat-playlist'] else '--no-playlist',
+        if (first != null && last != null) ...['--playlist-items', '$first:$last'],
         if (jsRuntime != null) ...['--js-runtimes', jsRuntime],
       ];
       // Account verification is an explicit user action. Don't retry it
@@ -719,12 +826,13 @@ class MediaService {
     final title = (json['title'] ?? 'video').toString();
     if (json['_type'] == 'playlist' && json['entries'] is List) {
       final entries = <PlaylistEntry>[];
-      var idx = 1;
-      for (final e in (json['entries'] as List).take(500)) {
+      var idx = first ?? 1;
+      for (final e in (json['entries'] as List)) {
+        final position = idx++;
         if (e is Map<String, dynamic>) {
           final rawTitle = e['title']?.toString().trim();
           final hasRealTitle = rawTitle != null && rawTitle.isNotEmpty;
-          final eTitle = hasRealTitle ? rawTitle : 'Unavailable Video #$idx';
+          final eTitle = hasRealTitle ? rawTitle : 'Video #$position';
           final rawId = (e['id'] ?? '').toString();
           final eUrl = (e['webpage_url'] ??
                   e['url'] ??
@@ -751,7 +859,7 @@ class MediaService {
           } else if (availRaw == 'premium_only') {
             avail = PlaylistItemAvailability.unavailable;
           } else if (!eUrl.startsWith('http') || (!hasRealTitle && dur == null)) {
-            avail = PlaylistItemAvailability.unavailable;
+            avail = PlaylistItemAvailability.unknown;
           }
           final exact = (e['filesize_approx'] as num?)?.toInt() ??
               (e['filesize'] as num?)?.toInt();
@@ -761,7 +869,7 @@ class MediaService {
             if (last is Map) thumb = last['url']?.toString();
           }
           entries.add(PlaylistEntry(
-            index: idx++,
+            index: (e['playlist_index'] as num?)?.toInt() ?? position,
             videoId: rawId,
             title: eTitle,
             url: eUrl.startsWith('http') ? eUrl : '',
@@ -777,6 +885,7 @@ class MediaService {
           title: title,
           channelName: (json['uploader'] ?? json['channel'])?.toString(),
           playlistId: json['id']?.toString(),
+          expectedCount: (json['playlist_count'] as num?)?.toInt(),
           isPlaylist: true,
           playlistEntries: entries,
         );
@@ -995,7 +1104,6 @@ class MediaService {
             await yt.playlists.get(url).timeout(const Duration(seconds: 12));
         final videos = await yt.playlists
             .getVideos(url)
-            .take(250)
             .toList()
             .timeout(const Duration(seconds: 20));
         var idx = 1;
@@ -1007,10 +1115,11 @@ class MediaService {
               : lowerT == '[deleted video]' || lowerT == 'deleted video'
                   ? PlaylistItemAvailability.deleted
                   : (lowerT == '[unavailable video]' ||
-                          lowerT == 'unavailable video' ||
-                          (rawT.isEmpty && v.duration == null))
+                          lowerT == 'unavailable video')
                       ? PlaylistItemAvailability.unavailable
-                      : PlaylistItemAvailability.available;
+                      : rawT.isEmpty && v.duration == null
+                          ? PlaylistItemAvailability.unknown
+                          : PlaylistItemAvailability.available;
           return PlaylistEntry(
             index: idx++,
             videoId: v.id.value,
@@ -2425,8 +2534,9 @@ class MediaService {
         required String title,
         int? lenSec,
         bool? isPlayable,
+        int? position,
       }) {
-        if (vid.isEmpty || !seen.add(vid)) return;
+        if (vid.isEmpty || (position != null && !seen.add('$position:$vid'))) return;
         final lowerT = title.trim().toLowerCase();
         final avail = lowerT == '[private video]' || lowerT == 'private video'
             ? PlaylistItemAvailability.privateVideo
@@ -2449,7 +2559,6 @@ class MediaService {
       }
 
       void walk(dynamic node) {
-        if (entries.length >= 250) return;
         if (node is Map) {
           if (playlistTitle == null &&
               node['playlistMetadataRenderer'] is Map) {
@@ -2492,6 +2601,7 @@ class MediaService {
               vid: vid,
               title: title,
               lenSec: lenSec,
+              position: int.tryParse(renderer['index']?['simpleText']?.toString() ?? ''),
               isPlayable: renderer['isPlayable'] as bool?,
             );
           }

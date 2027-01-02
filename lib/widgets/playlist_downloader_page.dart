@@ -62,6 +62,11 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
   final _templateCtrl = TextEditingController(text: '{index} - {title}');
 
   bool _loading = false;
+  int _fetchGeneration = 0;
+  int? _expectedCount;
+  bool _partial = false;
+  bool _rangeApplied = false;
+
   String? _error;
   PlaylistSession? _session;
   String _search = '';
@@ -99,6 +104,8 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
 
   @override
   void dispose() {
+    _fetchGeneration++;
+    _probeGeneration++;
     _urlCtrl.dispose();
     _searchCtrl.dispose();
     _fromCtrl.dispose();
@@ -143,6 +150,10 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
   }
 
   Future<void> _clearSession() async {
+    _fetchGeneration++;
+    _loading = false;
+    _partial = false;
+    _expectedCount = null;
     _probeGeneration++;
     _urlCtrl.clear();
     setState(() {
@@ -190,13 +201,44 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
       }
     }
 
+    final generation = ++_fetchGeneration;
+    bool cancelled() => !mounted || generation != _fetchGeneration;
+    final previous = _partial && _session?.playlistUrl == rawUrl ? _session : null;
+    _probeGeneration++;
     setState(() {
+      _probingSizes = false;
+      _estimatedSelectedBytes = 0;
+      _sessionFromTab = openTab;
+      _session = previous;
+      _expectedCount = null;
+      _partial = false;
+      if (previous == null) _rangeApplied = false;
       _loading = true;
       _error = null;
       _batchBanner = null;
     });
 
     try {
+      final playlist = !singleVideoOnly && !openTab &&
+          MediaService.classifyYouTubeUrl(rawUrl).playlistId?.isNotEmpty == true;
+      if (playlist) {
+        var received = 0;
+        await for (final page in MediaService.playlistPages(rawUrl, cancelled: cancelled)) {
+          if (cancelled()) return;
+          _expectedCount ??= page.expectedCount;
+          _partial |= page.incomplete;
+          received += page.playlistEntries.length;
+          _applyInspection(rawUrl, page);
+        }
+        if (cancelled()) return;
+        if (received == 0) throw StateError('Empty playlist');
+        setState(() {
+          _loading = false;
+          _partial |= _expectedCount != null && received < _expectedCount!;
+        });
+        await _persistSession();
+        return;
+      }
       final readTab = widget.controller.readOpenPlaylist;
       final res = openTab
           ? (readTab == null ? null : await readTab(rawUrl).timeout(const Duration(seconds: 8)))
@@ -204,7 +246,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
         rawUrl,
         forcePlaylist: !singleVideoOnly && rawUrl.contains('list='),
       ).timeout(const Duration(seconds: 35));
-      if (!mounted) return;
+      if (cancelled()) return;
 
       if (res == null) {
         setState(() {
@@ -213,6 +255,24 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
         });
         return;
       }
+      _applyInspection(rawUrl, res);
+      setState(() {
+        _loading = false;
+        if (openTab) _batchBanner = 'Visible rows only. Login stays in the browser.';
+      });
+      await _persistSession();
+    } catch (e) {
+      if (cancelled()) return;
+      setState(() {
+        _loading = false;
+        _partial = _session != null;
+        _error = _partial ? 'Partial list. Retry fetch to keep your choices.'
+            : MediaService.classifyYtDlpError(e.toString()).userMessage;
+      });
+    }
+  }
+
+  void _applyInspection(String rawUrl, MediaInspectionResult res) {
       final uri = Uri.tryParse(rawUrl);
       final listId = uri?.queryParameters['list'] ?? '';
       final items = <PlaylistSessionItem>[];
@@ -220,6 +280,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
       if (res.isPlaylist) {
         for (var i = 0; i < res.playlistEntries.length; i++) {
           final e = res.playlistEntries[i];
+          final pos = e.index > 0 ? e.index : i + 1;
           // Preserve distinct availability states instead of collapsing
           // loginRequired / ageRestricted / unknown into `available`.
           final avail = switch (e.availability) {
@@ -241,7 +302,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
           };
           items.add(
             PlaylistSessionItem(
-              index: i + 1,
+              index: pos,
               title: e.title,
               url: e.url,
               durationSeconds: e.durationSeconds,
@@ -250,12 +311,12 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                 sourcePlatform: 'youtube',
                 playlistId: listId,
                 sourceVideoId: e.videoId,
-                playlistItemId: '${i + 1}',
+                playlistItemId: '$pos',
                 formatProfile: 'mp4_best',
               ),
-              availability: avail,
+              availability: e.url.isEmpty ? PlaylistAvailabilityState.metadataFailed : avail,
               availabilityDetail: e.availability.label,
-              selected: !avail.isBlocked,
+              selected: !avail.isBlocked && e.url.isNotEmpty && !_rangeApplied,
             ),
           );
         }
@@ -278,33 +339,28 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
         );
       }
 
-      final nextSession = PlaylistSession(
-        sessionId: generateTaskUuid(),
-        playlistUrl: rawUrl,
-        playlistId: listId,
-        title: res.title,
-        channelName: res.channelName,
-        items: items,
-      );
-      setState(() {
-        _loading = false;
-        _session = nextSession;
-        _fromCtrl.text = '1';
-        _toCtrl.text = items.length.toString();
-      });
-      _sessionFromTab = openTab;
-      if (openTab) {
-        setState(() => _batchBanner = 'Visible rows only. Browser login stays in the browser.');
-      } else {
-        await _persistSession();
+      final current = _session;
+      final positions = {for (final item in current?.items ?? const <PlaylistSessionItem>[])
+        item.index: item};
+      for (final row in items) {
+        final previous = positions[row.index];
+        if (previous != null && previous.identity.sourceVideoId != row.identity.sourceVideoId) {
+          throw StateError('Playlist changed during fetch');
+        }
+        positions[row.index] = previous == null ? row : row.copyWith(
+            selected: previous.selected && !row.availability.isBlocked);
       }
-    } catch (e) {
-      if (!mounted) return;
+      final end = positions.length.toString();
+      final followEnd = current == null || _toCtrl.text == current.items.length.toString();
+      final all = positions.values.toList();
       setState(() {
-        _loading = false;
-        _error = 'Inspection failed: $e';
+        _session = current?.copyWith(items: all) ?? PlaylistSession(
+          sessionId: generateTaskUuid(), playlistUrl: rawUrl,
+          playlistId: listId, title: res.title, channelName: res.channelName, items: all,
+        );
+        if (current == null) _fromCtrl.text = '1';
+        if (followEnd && !_rangeApplied) _toCtrl.text = end;
       });
-    }
   }
 
   List<PlaylistSessionItem> _filteredItems(PlaylistSession s) {
@@ -321,6 +377,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     final to = int.tryParse(_toCtrl.text.trim()) ?? s.items.length;
     final lo = from < to ? from : to;
     final hi = from < to ? to : from;
+    _rangeApplied = true;
     final visibleIds = _filteredItems(s).map((e) => e.index).toSet();
 
     final updated = s.items.map((it) {
@@ -449,6 +506,10 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
     }
 
     setState(() {
+      _fetchGeneration++;
+      _loading = false;
+      _probeGeneration++;
+      _probingSizes = false;
       _enqueuing = true;
       _batchBanner = null;
     });
@@ -628,7 +689,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                 Expanded(
                   child: TextField(
                     controller: _urlCtrl,
-                    enabled: !_loading,
+                    enabled: !_loading && !_enqueuing,
                     onChanged: (_) => setState(() {}),
                     decoration: InputDecoration(
                       labelText: 'Paste YouTube Playlist or Channel URL',
@@ -639,7 +700,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                           ? IconButton(
                               tooltip: 'Clear playlist',
                               icon: const Icon(Icons.clear_rounded),
-                              onPressed: _loading ? null : _clearSession,
+                              onPressed: _enqueuing ? null : _clearSession,
                             )
                           : null,
                     ),
@@ -648,7 +709,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                 ),
                 const SizedBox(width: 8),
                 FilledButton.icon(
-                  onPressed: _loading ? null : () => _inspect(),
+                  onPressed: _loading || _enqueuing ? null : () => _inspect(),
                   icon: const Icon(Icons.playlist_play_rounded),
                   label: const Text('Fetch Playlist'),
                 ),
@@ -663,7 +724,16 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                 _urlCtrl.text.contains('list='))
               TextButton(onPressed: () => _inspect(openTab: true),
                 child: const Text('Use visible rows from my open Browser playlist once')),
+            if (s != null)
+              Text('${s.items.length}${_expectedCount == null ? '' : ' / $_expectedCount'} loaded'
+                  ' · $selectedCount selected · ${s.items.where((i) => i.availability.isBlocked).length} skipped'
+                  '${_partial ? ' · Partial list' : ''}'),
             if (_loading) ...[
+              TextButton(onPressed: () => setState(() {
+                _fetchGeneration++;
+                _loading = false;
+                _partial = s != null;
+              }), child: const Text('Stop fetching')),
               const SizedBox(height: 10),
               const LinearProgressIndicator(),
             ],
@@ -717,7 +787,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                     ),
                   if (failedMetaCount > 0)
                     OutlinedButton.icon(
-                      onPressed: _loading ? null : () => _inspect(),
+                      onPressed: _loading || _enqueuing ? null : () => _inspect(),
                       icon: const Icon(Icons.refresh, size: 18),
                       label: Text('Retry metadata ($failedMetaCount)'),
                     ),
@@ -973,7 +1043,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                       final updated = s.items
                           .map((it) => it.copyWith(
                                 selected: it.selected &&
-                                    !it.availability.isBlocked,
+                                    !it.availability.isConfirmedBlocked,
                               ))
                           .toList();
                       setState(() => _session = s.copyWith(items: updated));
@@ -1027,7 +1097,7 @@ class _PlaylistDownloaderPageState extends State<PlaylistDownloaderPage> {
                 overflow: TextOverflow.ellipsis,
               ),
               subtitle: Text(
-                blocked
+                blocked || item.availability == PlaylistAvailabilityState.unknown
                     ? item.availability.badgeLabel
                     : done
                         ? 'Already downloaded · ${_formatDuration(item.durationSeconds)}$sizeText'

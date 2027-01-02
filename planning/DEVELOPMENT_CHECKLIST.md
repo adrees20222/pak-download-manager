@@ -7,7 +7,7 @@ Development and verification are separate. All runtime checks, builds, benchmark
 |---|---|---|---|
 | 0 | Prepared · untested | Baseline | Baseline frozen. Compare single, 55 and 501 entries, partial resume, PDF and ZIP. Measure first usable frame, success count, memory, CPU, installed and transfer sizes later. |
 | 1 | Prepared · untested | 27, 01, 04, 03, 02, 12, 13 | Windows profile and startup errors, scoped one-time visible playlist import, site cleanup, retry reasons and verification holds. No raw cookie export to media workers. Restricted transfers still depend on supported access. Installed Windows checks pending. |
-| 2 | Pending | 07, 22, 06, 11 | <!-- phase2 --> |
+| 2 | Prepared · untested | 07, 22, 06, 11 | Playlist window acknowledgement and deduplication, progressive rows, selection tracking, explicit partial results. Check repeat positions and library continuation support on physical devices. |
 | 3 | Pending | 23, 24, 10 | <!-- phase3 --> |
 | 4 | Pending | 20 | <!-- phase4 --> |
 | 5 | Pending | 15, 16 | <!-- phase5 --> |

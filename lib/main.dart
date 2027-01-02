@@ -208,6 +208,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               })
           .toList(),
       onWindowAction: _handleRemoteWindowAction,
+      onPlaylistAction: _acceptPlaylistAction,
     );
     unawaited(_bootIsolatedAndInit());
   }
@@ -575,6 +576,44 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ),
       );
     });
+  }
+
+  final _playlistActions = <String, Future<bool>>{};
+
+  Future<bool> _acceptPlaylistAction(Map<String, dynamic> payload) {
+    final id = payload['requestId']?.toString() ?? '';
+    final url = payload['url']?.toString().trim() ?? '';
+    if (!mounted || url.isEmpty || id.length > 128) return Future.value(false);
+    if (id.isEmpty) {
+      _handleRemoteWindowAction(payload);
+      return Future.value(true);
+    }
+    final prior = _playlistActions[id];
+    if (prior != null) return prior;
+    if (_playlistActions.length >= 64) _playlistActions.remove(_playlistActions.keys.first);
+    final result = () async {
+      try {
+        if (Platform.isWindows) {
+          await _windowChannel.invokeMethod('showFullWindow').timeout(const Duration(seconds: 2));
+        }
+        if (!mounted) return false;
+        _openPlaylistDownloaderWithUrl(url);
+        await WidgetsBinding.instance.endOfFrame;
+        if (!mounted || _mobileTabIndex != 3 || _pendingPlaylistUrl != url) return false;
+        final cid = payload['captureId']?.toString();
+        if (cid != null && _pendingCaptures[cid]?['status'] == 'PENDING_CAPTURE') {
+          _markPendingCapture(cid, 'DISMISSED');
+        }
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }();
+    _playlistActions[id] = result;
+    result.then((ok) {
+      if (!ok && identical(_playlistActions[id], result)) _playlistActions.remove(id);
+    });
+    return result;
   }
 
   void _handleRemoteWindowAction(Map<String, dynamic> payload) {
