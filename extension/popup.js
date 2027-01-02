@@ -47,7 +47,7 @@ function loadDetectedStreams() {
     const tab = tabs?.[0];
     if (!tab?.id) return;
     chrome.runtime.sendMessage(
-      { action: "getSniffedMedia", tabId: tab.id },
+      { action: "getSniffedMedia", tabId: tab.id, pageUrl:tab.url || "" },
       (res) => {
         const items = res?.items || [];
         if (items.length === 0) {

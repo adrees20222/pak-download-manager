@@ -1,6 +1,7 @@
 import 'services/capture_lease.dart';
 import 'package:pak_download_manager/services/app_profile.dart';
 import 'dart:async';
+import 'services/capture_reservation.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -317,6 +318,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       CaptureLease.saveFailed(entry, DateTime.now().millisecondsSinceEpoch);
       return;
     }
+    if (status == 'COMMITTED' || status == 'DISMISSED') {
+      unawaited(CaptureReservation.discard(entry['requestId']?.toString() ?? ''));
+    }
     entry['status'] = status;
     if (taskId != null) entry['taskId'] = taskId;
     if (errorCode != null) entry['errorCode'] = errorCode;
@@ -377,11 +381,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
         return okResp('APP_RUNNING', message: 'PakDM window focused');
 
+      case 'prepareCapture':
+        final key = rpc['requestId']?.toString() ?? '';
+        try {
+          if (await CaptureReservation.prepare(key, payload)) {
+            return okResp('RESERVED', captureId: key);
+          }
+        } catch (_) {}
+        return errResp('NOT_RESERVED', 'Browser retains this transfer.');
+
+      case 'claimCapture':
+        final key = rpc['requestId']?.toString() ?? '';
+        try {
+          final record = await CaptureReservation.read(key);
+          if (record == null) return okResp('EXPIRED');
+          final result = await _handleProtocolV3Rpc({...rpc,
+            'action': 'enqueueDownload', 'payload': record});
+          if (result['status'] == 'TASK_ACCEPTED') await CaptureReservation.discard(key);
+          return result;
+        } catch (_) {
+          return errResp('CLAIM_FAILED', 'Could not reopen saved request.');
+        }
+
       case 'cancelCapture':
       case 'getCaptureStatus':
         _prunePendingCaptures();
         final cid = (payload['captureId'] ?? '').toString().trim();
         final requestKey = payload['requestKey']?.toString() ?? cid;
+        if (action == 'cancelCapture') await CaptureReservation.discard(requestKey);
         final committed = _controller.acceptedTask(requestKey);
         if (committed != null) return okResp('COMMITTED', captureId:cid, taskId:'$committed');
         final rec = _pendingCaptures[cid] ?? _pendingCaptures.values

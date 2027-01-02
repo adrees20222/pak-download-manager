@@ -10,7 +10,7 @@ Development and verification are separate. Debug builds and checks are now autho
 | 2 | Prepared · untested | 07, 22, 06, 11 | Playlist window acknowledgement and deduplication, progressive rows, selection tracking, explicit partial results. Check repeat positions and library continuation support on physical devices. |
 | 3 | Prepared · untested | 23, 24, 10 | Shared video ceiling and audio selection, guest request coalescing and expiry, per-item estimate keys and totals. Verify output height, missing audio, expiry and cancellation later. |
 | 4 | Prepared · untested | 20 | Preserve private HLS and HTTP checkpoints. Guard ranges, source changes, restart confirmation and cross-volume publication. Included the four new requests in phase 7. Corrected browser initialization declaration found by analyzer. |
-| 5 | Pending | 15, 16 | <!-- phase5 --> |
+| 5 | Prepared · untested | 15, 16 | Node handoff including seven filename-gate scenarios, media contract, detector and reconnect suites passed locally. Browser UI, store versions and server behavior remain independent checks. |
 | 6 | Pending | 05, 08, 09, 25 | <!-- phase6 --> |
 | 7 | Pending | 26, 28–31 | <!-- phase7 --> |
 | 8 | Pending | 18 | <!-- phase8 --> |

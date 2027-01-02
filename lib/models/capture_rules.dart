@@ -360,6 +360,7 @@ class CaptureRules {
         'protocolVersion': 3,
         'emptyCaptureExtsOff': true,
         'singleOwnerCapture': true,
+        'filenameReservation': true,
         'normalizedMediaSchema': true,
         'durableQueueAck': true,
       },

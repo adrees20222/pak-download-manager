@@ -15,6 +15,12 @@
   let pill = null;
   let menu = null;
   let activeVideo = null;
+  let activeSrc = '';
+  window.addEventListener('click', event => {
+    if (!event.altKey || !event.isTrusted) return;
+    const link = event.target?.closest?.('a[href]');
+    if (link && /^https?:/.test(link.href)) safeSend({action:'bypassNext',url:link.href});
+  }, true);
   let savedPos = null;
   let isDragging = false;
   let wasDragged = false;
@@ -97,6 +103,8 @@
     try {
       const u = new URL(String(rawHref || ""), location.href);
       if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      const site = h => h.toLowerCase().replace(/^(www|m|mobile|web)\./, "");
+      if (site(u.hostname) !== site(location.hostname) || u.username || u.password) return "";
       for (const k of Array.from(u.searchParams.keys())) {
         if (TRACKING_PARAMS.has(k.toLowerCase()) || k.startsWith("__cft__")) {
           u.searchParams.delete(k);
@@ -360,18 +368,8 @@
         return;
       }
 
-      const vSrc = activeVideo?.currentSrc || activeVideo?.src || "";
-      if (vSrc && vSrc.startsWith("http")) {
-        safeSend({
-          action: "downloadDirect",
-          url: vSrc,
-          pageTitle: document.title || "",
-          tabUrl: location.href,
-          source: "floating_button"
-        });
-        return;
-      }
-
+      activeVideo = findPrimaryVideo();
+      if (!activeVideo) return;
       if (isBareSocialFeedUrl(location.href)) {
         const postUrl = resolveEnclosingPostPermalink(activeVideo);
         if (postUrl) {
@@ -388,7 +386,23 @@
         return;
       }
 
+      const vSrc = activeVideo?.currentSrc || activeVideo?.src || "";
+      if (vSrc && vSrc.startsWith("http") &&
+          !/(\.m4s|\.ts)(\?|$)|[?&](bytestart|byteend|range)=/i.test(vSrc)) {
+        safeSend({
+          action: "downloadDirect",
+          url: vSrc,
+          pageTitle: document.title || "",
+          tabUrl: location.href,
+          source: "floating_button"
+        });
+        return;
+      }
+
+      const clicked = activeVideo, href = location.href;
       safeSend({ action: "getSniffedMedia", pageUrl: location.href }, (res) => {
+        if (clicked !== activeVideo || href !== location.href ||
+            (clicked.currentSrc || clicked.src || '') !== vSrc) return;
         const items = res?.items || [];
         if (items.length > 1) {
           openStreamMenu(items);
@@ -442,7 +456,15 @@
       return;
     }
 
-    activeVideo = findPrimaryVideo();
+    const current = findPrimaryVideo();
+    const src = current?.currentSrc || current?.src || '';
+    if (activeVideo && (current !== activeVideo || (activeSrc && src !== activeSrc))) {
+      closeMenu();
+      sniffedCount = 0;
+      safeSend({action:'clearTabMedia', frameOnly:true});
+    }
+    activeSrc = src;
+    activeVideo = current;
     if (!activeVideo) {
       if (pill) pill.style.display = "none";
       closeMenu();

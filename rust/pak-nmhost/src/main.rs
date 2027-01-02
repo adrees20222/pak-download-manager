@@ -39,6 +39,8 @@ const ALLOWED_ACTIONS: &[&str] = &[
     "status",
     "startApp",
     "enqueueDownload",
+    "prepareCapture",
+    "claimCapture",
     "getCaptureStatus",
     "cancelCapture",
     "openMain",
@@ -244,7 +246,7 @@ fn validate_request(raw: &[u8]) -> Result<RpcRequest, RpcResponse> {
         return Err(RpcResponse::error("INVALID_REQUEST", "requestId too long."));
     }
 
-    if req.action == "enqueueDownload" {
+    if matches!(req.action.as_str(), "enqueueDownload" | "prepareCapture") {
         let obj = req
             .payload
             .as_object()

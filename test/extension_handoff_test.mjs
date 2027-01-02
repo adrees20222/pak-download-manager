@@ -12,7 +12,7 @@ const bgSource = fs.readFileSync(
   "utf8"
 );
 
-function createEnv({ nativeHandler, initialStorage = {}, downloads = {} }) {
+function createEnv({ filenameGate = false, nativeHandler, initialStorage = {}, downloads = {} }) {
   const storageData = JSON.parse(JSON.stringify(initialStorage));
   const listeners = {
     onCreated: [],
@@ -75,6 +75,7 @@ function createEnv({ nativeHandler, initialStorage = {}, downloads = {} }) {
       onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) },
     },
     downloads: {
+      ...(filenameGate ? {onDeterminingFilename: { addListener: fn => listeners.filename = fn }} : {}),
       onCreated: { addListener: (fn) => listeners.onCreated.push(fn) },
       search: async ({ id }) => (downloads[id] ? [downloads[id]] : []),
       pause: async (id) => {
@@ -87,7 +88,7 @@ function createEnv({ nativeHandler, initialStorage = {}, downloads = {} }) {
       },
       cancel: async (id) => {
         calls.cancelled.push(id);
-        if (downloads[id]) downloads[id].state = "interrupted";
+        if (downloads[id]) Object.assign(downloads[id], {state:"interrupted",error:"USER_CANCELED"});
       },
       erase: async ({ id }) => {
         calls.erased.push(id);
@@ -502,6 +503,34 @@ async function runTests() {
     console.log('[PASS] Failed recovery write returns ownership before handoff');
   }
 
+  for (const mode of ['zip', 'pdf', 'legacy', 'signed', 'cancelRefused', 'unknown', 'bypass']) {
+    const url = 'https://example.org/user.' + (mode === 'pdf' ? 'pdf' : 'zip') +
+      (mode === 'signed' ? '?token=private' : '');
+    const item = {url, id: 999, state:'in_progress', paused:false, fileSize:8192000};
+    const calls = [];
+    const env = createEnv({filenameGate:true, downloads:{999:item}, nativeHandler:(_h,req)=>{
+      calls.push(req.action);
+      const ok = {ok:true,protocolVersion:3};
+      if (req.action === 'getConfig') return {...ok, config:{captureExts:['pdf','zip'],
+          capabilities:{filenameReservation: mode !== 'legacy'}}};
+      if (req.action === 'prepareCapture') return {...ok,status:'RESERVED',captureId:req.requestId};
+      return {...ok,status:'TASK_ACCEPTED',taskId:'1'};
+    }});
+    assert.equal(env.listeners.onCreated.length,0);
+    if (mode === 'cancelRefused') env.ctx.chrome.downloads.cancel = async()=>{ throw Error(); };
+    if (mode !== 'unknown') vm.runInContext('observedDownloads.set('+JSON.stringify(url)+',{at:Date.now(),get:true})',env.ctx);
+    if (mode === 'bypass') vm.runInContext('bypassUntil.set('+JSON.stringify(url)+',Date.now()+4000)',env.ctx);
+    let suggestions = 0;
+    await new Promise(resolve => {
+      assert.equal(env.listeners.filename(item,()=>{ suggestions++;resolve(); }),true);
+    });
+    assert.equal(suggestions,1);
+    const owns = ['zip','pdf'].includes(mode);
+    assert.equal(calls.filter(action=> action==='claimCapture').length,owns ? 1 : 0, mode);
+    assert.equal(item.state,owns ? 'interrupted' : 'in_progress',mode);
+    assert.equal(env.calls.erased.length,0);
+  }
+  console.log("[PASS] Chromium filename gate, seven ownership scenarios");
   console.log("ALL EXTENSION HANDOFF & RESTART RECOVERY TESTS PASSED!");
 }
 

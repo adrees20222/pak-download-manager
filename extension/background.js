@@ -265,18 +265,29 @@ function isRejectedMedia(tabId, url, frameId = 0) {
   return set.has(mediaDedupKey(url, frameId)) || set.has(mediaDedupKey(url, 0));
 }
 
-function getFilteredTabMedia(tabId, { pageUrl = "" } = {}) {
+function socialFeed(raw) {
+  try {
+    const u = new URL(raw);
+    const h = u.hostname.replace(/^(www|mobile|m|web)\./, '');
+    return ['facebook.com','instagram.com','twitter.com','x.com','reddit.com','tiktok.com'].includes(h)
+      && /^\/(home|home\.php|watch|feed|reels|for-you)?\/?$/.test(u.pathname)
+      && !u.searchParams.has('v');
+  } catch (_) { return false; }
+}
+
+function getFilteredTabMedia(tabId, { pageUrl = "", frameId } = {}) {
+  if (socialFeed(pageUrl)) return [];
   const map = typeof tabId === "number" ? tabMedia.get(tabId) : null;
   if (!map || map.size === 0) return [];
-  let list = Array.from(map.values()).reverse();
+  let list = Array.from(map.values()).reverse()
+    .filter(x => !socialFeed(x.pageUrl) && !socialFeed(x.referer) &&
+        (frameId === undefined || x.frameId === frameId));
   if (pageUrl) {
     const cleanPage = String(pageUrl).split("#")[0];
     const matching = list.filter(
       (it) => !it.pageUrl || String(it.pageUrl).split("#")[0] === cleanPage
     );
-    if (matching.length > 0 || list.every((it) => Boolean(it.pageUrl))) {
-      list = matching;
-    }
+    list = matching;
   }
   // INVARIANT (#05): Return ONE unified capped list for badge, floating button,
   // dropdown menu, and toolbar popup so counts and items always match exactly.
@@ -573,6 +584,7 @@ if (chrome.webRequest) {
           url: details.url,
           info,
           title: existing?.title || "",
+          pageUrl: existing?.pageUrl || (reqMeta.referer && !reqMeta.referer.endsWith('/') ? reqMeta.referer : ''),
           referer: reqMeta.referer || "",
           ua: reqMeta.ua || navigator.userAgent,
           frameId: fId,
@@ -751,6 +763,10 @@ async function reconcilePendingCaptures() {
       continue;
     }
 
+    if (meta.state === 'OWNED' || meta.state === 'RESERVED') {
+      await checkOwned(captureId, meta, age);
+      continue;
+    }
     const cur = await safeGetDownloadItem(dlId);
     if (cur === undefined) continue; // Failed search is not a missing download.
     if (!cur || cur.state === "complete" || cur.state === "interrupted") {
@@ -864,6 +880,101 @@ chrome.storage.onChanged.addListener((changes) => {
 });
 
 const activeCaptureIds = new Set();
+const observedDownloads = new Map();
+const bypassUntil = new Map();
+const hasFilenameGate = Boolean(chrome.downloads?.onDeterminingFilename);
+const deadlineForFilename = 4000;
+
+// A filename hint alone cannot distinguish a direct GET from a form submission.
+function canReserve(item, url) {
+  const observed = observedDownloads.get(url);
+  const parsed = new URL(url);
+  return observed?.get && Date.now() - observed.at < 30000 &&
+    (bypassUntil.get(url) || 0) < Date.now() && !item.incognito &&
+    (!item.finalUrl || item.finalUrl === item.url) &&
+    !parsed.search && !parsed.hash && !parsed.username && !parsed.password &&
+    !/\/(?:once|token|private|signed|redeem|one[-_]?time)\//i.test(parsed.pathname) &&
+    !item.byExtensionId && !item.paused && item.state === 'in_progress' &&
+    (!item.danger || item.danger === 'safe') && !observed.attachmentOnly;
+}
+
+async function claimOwned(key, meta) {
+  const result = await sendNativeRpc('claimCapture', {}, 3500, key);
+  if (['TASK_ACCEPTED','COMMITTED','EXPIRED','DISMISSED'].includes(result?.status)) {
+    await removePendingCapture(key);
+  } else if (result?.status === 'PENDING_CAPTURE' && result.captureId) {
+    await savePendingCapture(key, meta.downloadId, {...meta, popupId:result.captureId});
+  }
+}
+
+async function checkOwned(key, meta, age) {
+  if (activeCaptureIds.has(meta.downloadId)) return;
+  if (age >= PENDING_TTL_MS) {
+    await sendNativeRpc('cancelCapture', {captureId:meta.popupId || key, requestKey:key}, 1500);
+    await removePendingCapture(key);
+    return;
+  }
+  if (meta.state === 'RESERVED') {
+    const file = await safeGetDownloadItem(meta.downloadId);
+    if (file === undefined) return;
+    // An interrupted transfer alone is not evidence of our own cancellation.
+    if (file?.state !== 'interrupted' || file.error !== 'USER_CANCELED' ||
+        !meta.cancelling) {
+      await sendNativeRpc('cancelCapture', {captureId:key}, 1500);
+      await removePendingCapture(key);
+      return;
+    }
+    meta.state = 'OWNED';
+    await savePendingCapture(key, meta.downloadId, meta);
+  }
+  const res = await sendNativeRpc('getCaptureStatus',
+    {captureId:meta.popupId || key, requestKey:key}, 2000);
+  if (!res?.ok) return;
+  if (res.status === 'UNKNOWN_CAPTURE' || res.status === 'ERROR') {
+    await claimOwned(key, meta);
+  } else if (['COMMITTED','EXPIRED','DISMISSED'].includes(res.status)) {
+    await removePendingCapture(key);
+  }
+}
+
+async function reserveBrowserFile(item, url, ext, deadline) {
+  if (!canReserve(item, url) || activeCaptureIds.has(item.id)) return;
+  activeCaptureIds.add(item.id);
+  const key = generateRequestId();
+  const meta = {requestId:key, downloadId:item.id, createdAt:Date.now(), state:'RESERVED'};
+  try {
+    const ready = await sendNativeRpc('prepareCapture', {
+      url, method:'GET', kind:ext === 'torrent' ? 'torrent' : 'download',
+      fileSize:item.fileSize > 0 ? item.fileSize : null
+    }, 1700, key);
+    if (!ready?.ok || ready.status !== 'RESERVED' || ready.captureId !== key) return;
+    const before = await safeGetDownloadItem(item.id);
+    if (!before || !canReserve(before,url)) return;
+    meta.cancelling = true;
+    await savePendingCapture(key,item.id,meta);
+    if (Date.now() > deadline - 1000) {
+      await removePendingCapture(key);
+      return;
+    }
+    try { await chrome.downloads.cancel(item.id); } catch (_) {
+      await removePendingCapture(key);
+      return;
+    }
+    const after = await safeGetDownloadItem(item.id);
+    if (after === undefined) return; // watchdog will reconcile without guessing
+    if (after?.state !== 'interrupted' || after.error !== 'USER_CANCELED') {
+      await removePendingCapture(key);
+      return;
+    }
+    meta.state = 'OWNED';
+    await savePendingCapture(key, item.id, meta);
+    // Only the confirmed owner can create a dialog. Do not hold suggest()
+    // hostage while the user makes a decision. Preserve browser history.
+    claimOwned(key,meta).catch(() => {});
+  } finally {
+    activeCaptureIds.delete(item.id);
+  }
+}
 const cdFilenameCache = new Map();
 const CD_CACHE_TTL_MS = 60 * 1000;
 
@@ -912,6 +1023,14 @@ if (chrome.webRequest?.onHeadersReceived) {
   chrome.webRequest.onHeadersReceived.addListener(
     (details) => {
       if (!details?.url || !Array.isArray(details.responseHeaders)) return;
+      const normal = details.method === 'GET' && details.statusCode === 200;
+      observedDownloads.set(details.url, {
+        at:Date.now(), get:normal,
+        attachmentOnly: details.responseHeaders.some(h =>
+          /^www-authenticate$/i.test(h.name || '') ||
+          (/^cache-control$/i.test(h.name || '') && /no-store/i.test(h.value || '')))
+      });
+      if (observedDownloads.size > 256) observedDownloads.delete(observedDownloads.keys().next().value);
       for (const h of details.responseHeaders) {
         if ((h.name || "").toLowerCase() === "content-disposition") {
           const parsed = parseCdHeader(h.value || "");
@@ -931,22 +1050,20 @@ if (chrome.webRequest?.onHeadersReceived) {
   );
 }
 
-// COMPATIBILITY (#04): Observe Chrome/Edge filename determination without ever
-// blocking Chrome's 15s internal timeout. Call suggest() synchronously once so
-// the resolved filename is cached for extension classification while global
-// Save As settings remain completely untouched.
-if (chrome.downloads?.onDeterminingFilename) {
+// Chromium has one short filename gate. Caller must return true and
+// release exactly once, even on RPC errors or service worker delays.
+if (hasFilenameGate) {
   chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    try {
-      const targetUrl = item?.finalUrl || item?.url || "";
-      const suggested = item?.filename ? item.filename.split(/[/\\]/).pop() || "" : "";
-      if (targetUrl && suggested) {
-        cdFilenameCache.set(targetUrl, { name: suggested, at: Date.now() });
-      }
-    } catch (_) {}
-    try {
-      suggest();
-    } catch (_) {}
+    let done = false;
+    const release = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { suggest(); } catch (_) {}
+    };
+    const timer = setTimeout(release, deadlineForFilename);
+    handleCreated(item, Date.now() + deadlineForFilename).then(release,release);
+    return true;
   });
 }
 
@@ -971,8 +1088,11 @@ function isExtensionCaptured(ext) {
   return false;
 }
 
-if (chrome.downloads?.onCreated) {
-  chrome.downloads.onCreated.addListener(async (item) => {
+// Firefox MV2 has no filename gate. Never run both listeners on Chromium.
+if (chrome.downloads?.onCreated && !hasFilenameGate) {
+  chrome.downloads.onCreated.addListener(item => handleCreated(item, null));
+}
+async function handleCreated(item, deadline) {
     if (!autoCaptureEnabled) return;
     if (item.state === "complete") return; // Never duplicate an already-finished download.
     if (item.byExtensionId && item.byExtensionId !== chrome.runtime?.id) {
@@ -1014,6 +1134,18 @@ if (chrome.downloads?.onCreated) {
       return;
     }
 
+    if ((bypassUntil.get(targetUrl) || 0) > Date.now()) return;
+    if (deadline) {
+      if (!desktopCapabilities.filenameReservation) {
+        await syncDesktopConfig();
+        if (!desktopCapabilities.filenameReservation || Date.now() >= deadline ||
+            !autoCaptureEnabled || !isExtensionCaptured(ext) || isExcludedUrl(targetUrl) ||
+            isPausedSite(targetUrl) || (!knownSize && !captureUnknownSize) ||
+            (knownSize && item.fileSize < minSizeKb * 1024) ||
+            (ext === 'torrent' && !captureTorrents)) return;
+      }
+      return reserveBrowserFile(item,targetUrl,ext,deadline);
+    }
     // Pause IMMEDIATELY before any async cookie/RPC await to minimize native Save As race.
     if (item.paused) return;
     activeCaptureIds.add(item.id);
@@ -1087,7 +1219,6 @@ if (chrome.downloads?.onCreated) {
     } finally {
       activeCaptureIds.delete(item.id);
     }
-  });
 }
 
 // --- Context Menus ---
@@ -1140,6 +1271,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
 
+  if (msg.action === 'bypassNext' && sender.tab && typeof msg.url === 'string') {
+    bypassUntil.set(msg.url, Date.now()+5000);
+    if (bypassUntil.size > 32) bypassUntil.delete(bypassUntil.keys().next().value);
+    sendResponse({ok:true});
+    return false;
+  }
   if (msg.action === "getStatus") {
     sendNativeRpc("status", {}).then((resp) => {
       if (resp?.ok && resp.status === "APP_RUNNING") {
@@ -1175,8 +1312,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === "clearTabMedia") {
     const tid = typeof msg.tabId === "number" ? msg.tabId : sender.tab?.id;
     if (typeof tid === "number" && tid >= 0) {
-      tabMedia.delete(tid);
-      rejectedMediaByTab.delete(tid);
+      if (msg.frameOnly && sender.tab?.id === tid) {
+        const frame = sender.frameId || 0;
+        const map = tabMedia.get(tid);
+        for (const [key,it] of map || []) if (it.frameId === frame) map.delete(key);
+      } else {
+        tabMedia.delete(tid);
+        rejectedMediaByTab.delete(tid);
+      }
       updateTabBadge(tid);
     }
     sendResponse({ ok: true });
@@ -1187,6 +1330,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const tid = typeof msg.tabId === "number" ? msg.tabId : sender.tab?.id;
     const items = getFilteredTabMedia(tid, {
       pageUrl: msg.pageUrl || sender.tab?.url || "",
+      frameId: sender.tab ? sender.frameId : undefined,
     });
     sendResponse({ ok: true, items });
     return false;
