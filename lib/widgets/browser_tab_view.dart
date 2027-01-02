@@ -594,7 +594,7 @@ class _BrowserTabViewState extends State<BrowserTabView> with WidgetsBindingObse
     }
   }
 
-  static Future<void> _initAndroidServiceWorkerGuard  static Future<void> _initAndroidServiceWorkerGuard() async {
+  static Future<void> _initAndroidServiceWorkerGuard() async {
     try {
       final basic = await WebViewFeature.isFeatureSupported(
         WebViewFeature.SERVICE_WORKER_BASIC_USAGE,

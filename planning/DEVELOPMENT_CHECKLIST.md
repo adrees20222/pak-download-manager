@@ -1,7 +1,7 @@
 # PakDM · Stability work on `debug`
 
-Reference [27 issues and acceptance criteria](KNOWN_ISSUES.md) · App 1.7.5+49 · Companion 1.7.6 · baseline `9a2e8fe`.
-Development and verification are separate. All runtime checks, builds, benchmarks and test execution await a separate request. No signing, publishing or changes to main. Do not mark acceptance boxes complete from source edits alone.
+Reference [31 issues and acceptance criteria](KNOWN_ISSUES.md) · App 1.7.5+49 · Companion 1.7.6 · baseline `9a2e8fe`.
+Development and verification are separate. Debug builds and checks are now authorized. Record the tested scope in the results below. No signing, publishing or changes to main. Do not mark acceptance boxes complete from source edits alone.
 
 | Phase | Source work | KI | Scope and follow-up |
 |---|---|---|---|
@@ -9,10 +9,10 @@ Development and verification are separate. All runtime checks, builds, benchmark
 | 1 | Prepared · untested | 27, 01, 04, 03, 02, 12, 13 | Windows profile and startup errors, scoped one-time visible playlist import, site cleanup, retry reasons and verification holds. No raw cookie export to media workers. Restricted transfers still depend on supported access. Installed Windows checks pending. |
 | 2 | Prepared · untested | 07, 22, 06, 11 | Playlist window acknowledgement and deduplication, progressive rows, selection tracking, explicit partial results. Check repeat positions and library continuation support on physical devices. |
 | 3 | Prepared · untested | 23, 24, 10 | Shared video ceiling and audio selection, guest request coalescing and expiry, per-item estimate keys and totals. Verify output height, missing audio, expiry and cancellation later. |
-| 4 | Pending | 20 | <!-- phase4 --> |
+| 4 | Prepared · untested | 20 | Preserve private HLS and HTTP checkpoints. Guard ranges, source changes, restart confirmation and cross-volume publication. Included the four new requests in phase 7. Corrected browser initialization declaration found by analyzer. |
 | 5 | Pending | 15, 16 | <!-- phase5 --> |
 | 6 | Pending | 05, 08, 09, 25 | <!-- phase6 --> |
-| 7 | Pending | 26 | <!-- phase7 --> |
+| 7 | Pending | 26, 28–31 | <!-- phase7 --> |
 | 8 | Pending | 18 | <!-- phase8 --> |
 | 9 | Pending | 14, 17, 19, 21 | <!-- phase9 --> |
 

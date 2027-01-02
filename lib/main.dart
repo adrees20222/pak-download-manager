@@ -1504,6 +1504,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _resumeRow(DownloadItem item) async {
+    if (item.recoveryState != 'media_restart_confirm') {
+      _controller.resumeOrRetry(item);
+      return;
+    }
+    final restart = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Restart this download?'),
+        content: const Text('The saved part cannot be safely continued. Restart discards this partial download only.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Keep paused')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Restart')),
+        ],
+      ),
+    );
+    if (restart == true && mounted) await _controller.restartConfirmed(item);
+  }
+
   Future<void> _promptRemoveItem(DownloadItem item) async {
     if (!_controller.confirmDelete && item.downloadedBytes == 0) {
       _controller.removeItem(item);
@@ -2542,7 +2561,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                             _openPlaylistDownloaderWithUrl,
                                       );
                                     } else {
-                                      _controller.resumeOrRetry(item);
+                                      unawaited(_resumeRow(item));
                                     }
                                   },
                                   onOpen: _openItem,
@@ -2600,7 +2619,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                           _openPlaylistDownloaderWithUrl,
                                     );
                                   } else {
-                                    _controller.resumeOrRetry(item);
+                                    unawaited(_resumeRow(item));
                                   }
                                 },
                                 onOpen: () => _openItem(items[idx]),

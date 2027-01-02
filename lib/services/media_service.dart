@@ -792,6 +792,9 @@ class MediaService {
               isPlaylist: true, expectedCount: expected, playlistEntries: chunk);
         }
         if (cancelled()) return;
+        // The pinned playlist API returns null for both failure and exhaustion.
+        // Read the continuation first so a missing page is never reported complete.
+        // ignore: invalid_use_of_internal_member
         final token = page.initialData.continuationToken;
         if (token == null || token.isEmpty) break;
         if (!seenTokens.add(token)) throw StateError('Repeated continuation');

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:crypto/crypto.dart';
 import 'queue_store.dart';
 import 'media_retry_policy.dart';
 import 'dart:convert';
@@ -2803,6 +2804,7 @@ class DownloadController extends ChangeNotifier {
     bool stripId3 = false,
     bool reportProgress = true,
   }) async {
+    final generation = item.generation;
     final hlsClient = http.Client();
     _registerDartClient(item.taskUuid, hlsClient);
     IOSink? sink;
@@ -2848,10 +2850,20 @@ class DownloadController extends ChangeNotifier {
         throw Exception('HLS playlist contained no media segments.');
       }
 
-      final workDir = Directory(
-        '${item.saveDir}${Platform.pathSeparator}.pakdm_hls_${item.taskUuid}',
-      );
+      final stage = await DownloadLaunchPolicy.createTaskStageDir(item.taskUuid);
+      final workDir = Directory('${stage.path}${Platform.pathSeparator}hls_${reportProgress ? "video" : "audio"}');
+      await workDir.create(recursive: true);
       final cpFile = File('${workDir.path}${Platform.pathSeparator}hls_cp.json');
+      final manifestId = sha256.convert(utf8.encode(jsonEncode([
+        targetUri.toString(), item.mediaFormatId,
+        for (final segment in parsed.segments)
+          [segment.uri.toString(), segment.initMapUri?.toString(), segment.duration],
+      ]))).toString();
+      final previous = HlsCheckpointState.load(cpFile);
+      if (previous != null && (previous.playlistUrl != manifestId ||
+          previous.totalSegments != parsed.segments.length)) {
+        throw const _RestartNeeded();
+      }
       var lastBytes = item.downloadedBytes;
       var lastTick = DateTime.now();
       if (reportProgress) {
@@ -2863,13 +2875,13 @@ class DownloadController extends ChangeNotifier {
         segments: parsed.segments,
         workDir: workDir,
         checkpointFile: cpFile,
-        playlistUrl: targetUri.toString(),
+        playlistUrl: manifestId,
         headers: baseHeaders,
-        isCancelled: () =>
+        isCancelled: () => generation != item.generation ||
             _dartCancelFlags[item.uiId] == true ||
             _removedTaskUuids.contains(item.taskUuid),
         onProgress: (doneSegs, totalSegs, bytes) {
-          if (!reportProgress) return;
+          if (!reportProgress || generation != item.generation) return;
           item.downloadedBytes = bytes;
           final estTotal = ((bytes * totalSegs) / doneSegs).round();
           if (item.totalBytes == null || estTotal > item.totalBytes!) {
@@ -2916,14 +2928,13 @@ class DownloadController extends ChangeNotifier {
           if (stripId3) sb = stripId3v2Prefix(sb);
           sink.add(sb);
           written += sb.length;
+        } else {
+          throw const _RestartNeeded();
         }
       }
       await sink.flush();
       await sink.close();
       sink = null;
-      try {
-        if (await workDir.exists()) await workDir.delete(recursive: true);
-      } catch (_) {}
       return written;
     } finally {
       await sink?.close();
@@ -2976,42 +2987,42 @@ class DownloadController extends ChangeNotifier {
     File sourceFile,
     Directory dir,
     String preferredName,
+    bool Function() owns,
   ) async {
     var finalName = preferredName;
     var finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
-    final target = File(finalOutPath);
-    if (await target.exists()) {
-      if (duplicateRule == 'overwrite' && !Platform.isAndroid) {
-        // Never fall through to a direct copy over an existing file.
-        // Keep the original intact if Windows refuses the replacement.
-        await QueueStore.replace(sourceFile, finalOutPath);
-        return finalOutPath;
-      } else {
-        finalName = resolveUniqueFilename(dir.path, finalName);
-        finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
-      }
+    final overwrite = duplicateRule == 'overwrite' && !Platform.isAndroid;
+    if (!overwrite && await File(finalOutPath).exists()) {
+      finalName = resolveUniqueFilename(dir.path, finalName);
+      finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
     }
+    // Cross-volume publication must never expose an incomplete final file.
     try {
+      if (!owns()) throw const _CancelledPublish();
       await sourceFile.rename(finalOutPath);
-    } catch (_) {
+    } on FileSystemException {
+      final stage = await dir.createTemp('.pak-publish-');
       try {
-        await sourceFile.copy(finalOutPath);
-        if (await sourceFile.exists()) await sourceFile.delete();
-      } catch (_) {
-        finalName = resolveUniqueFilename(dir.path, finalName);
-        finalOutPath = '${dir.path}${Platform.pathSeparator}$finalName';
-        await sourceFile.copy(finalOutPath);
-        try {
-          if (await sourceFile.exists()) await sourceFile.delete();
-        } catch (_) {}
+        final copy = await sourceFile.copy('${stage.path}${Platform.pathSeparator}payload');
+        if (await copy.length() != await sourceFile.length()) throw const FileSystemException('Incomplete copy');
+        if (!owns()) throw const _CancelledPublish();
+        if (!overwrite && await File(finalOutPath).exists()) {
+          throw const FileSystemException('Destination changed during copy');
+        }
+        await QueueStore.replace(copy, finalOutPath);
+        try { await sourceFile.delete(); } catch (_) {}
+      } finally {
+        try { await stage.delete(recursive: true); } catch (_) {}
       }
     }
     return finalOutPath;
   }
 
   Future<void> _startDartDownloadUrl(DownloadItem item, String directUrl) async {
-    _dartCancelFlags[item.uiId] = false;
     final startGen = item.generation;
+    bool owns() => startGen == item.generation && !_removedTaskUuids.contains(item.taskUuid);
+    if (!owns()) return;
+    _dartCancelFlags[item.uiId] = false;
     final client = http.Client();
     _registerDartClient(item.taskUuid, client);
     IOSink? sink;
@@ -3194,7 +3205,7 @@ class DownloadController extends ChangeNotifier {
           return;
         }
         final finalOutPath =
-            await _moveFileToDestination(readyFile, dir, item.filename);
+            await _moveFileToDestination(readyFile, dir, item.filename, owns);
         final finalLen = await File(finalOutPath).length();
         item.filename = finalOutPath.split(Platform.pathSeparator).last;
         // Only the actual resolved output belongs to this completed task.
@@ -3214,15 +3225,10 @@ class DownloadController extends ChangeNotifier {
 
       // --- Path 2: Direct HTTP / 4-connection parallel Range downloader ---
       final needsMux = item.audioUrl != null && item.audioUrl!.isNotEmpty;
-      final partFile = needsMux
-          ? File(
-              '${tmpDir.path}${Platform.pathSeparator}pak_vid_${item.uiId}.mp4',
-            )
-          : File(
-              '${dir.path}${Platform.pathSeparator}${item.filename}.pak.${item.uiId}.part',
-            );
-      if (needsMux) tempCleanup.add(partFile);
-
+      final stage = await DownloadLaunchPolicy.createTaskStageDir(item.taskUuid);
+      final partFile = File('${stage.path}${Platform.pathSeparator}transfer.part');
+      final validatorFile = File('${partFile.path}.identity');
+      String? validator;
       // Probe Range support with a 1-byte request to enable 4-connection acceleration on Android.
       int? probedTotal;
       bool supportsRange = false;
@@ -3233,8 +3239,15 @@ class DownloadController extends ChangeNotifier {
           headers: {...baseHeaders, 'Range': 'bytes=0-0'},
           timeout: const Duration(seconds: 10),
         );
-        await probeRes.stream.drain<void>();
+        // A server ignoring Range might otherwise send the entire file twice.
+        if (probeRes.statusCode == 206 && probeRes.contentLength == 1) {
+          await probeRes.stream.drain<void>();
+        } else {
+          await probeRes.stream.listen((_) {}).cancel();
+        }
         if (probeRes.statusCode == 206) {
+          final etag = probeRes.headers['etag'];
+          validator = etag != null && !etag.startsWith('W/') ? etag : null;
           final cr = probeRes.headers['content-range'] ?? '';
           final slash = cr.lastIndexOf('/');
           if (slash >= 0) {
@@ -3251,14 +3264,25 @@ class DownloadController extends ChangeNotifier {
               ? 4
               : 1;
 
+      if (!owns()) return;
+      final committed = await partFile.exists() ? await partFile.length() : 0;
+      final fingerprint = sha256.convert(utf8.encode(jsonEncode([
+        directUrl, item.mediaFormatId, item.audioUrl, probedTotal, validator, conns,
+      ]))).toString();
+      if (committed > 0 && (!supportsRange || validator == null ||
+          !await validatorFile.exists() || await validatorFile.readAsString() != fingerprint)) {
+        throw const _RestartNeeded();
+      }
+      if (committed == 0) await validatorFile.writeAsString(fingerprint, flush: true);
+      if (!owns()) return;
       if (conns > 1 && probedTotal != null) {
         final total = probedTotal;
         item.totalBytes = total;
         item.downloadedBytes = 0;
         item.activeConnections = conns;
-        final outRaf = await partFile.open(mode: FileMode.write);
+        final outRaf = await partFile.open(mode: committed > 0 ? FileMode.append : FileMode.write);
         raf = outRaf;
-        await outRaf.truncate(total);
+        if (committed == 0) await outRaf.truncate(total);
 
         final partSize = (total / conns).ceil();
         final segStarts = List<int>.generate(conns, (i) => i * partSize);
@@ -3267,13 +3291,25 @@ class DownloadController extends ChangeNotifier {
           (i) => ((i + 1) * partSize - 1).clamp(0, total - 1),
         );
         final segPos = List<int>.from(segStarts);
+        if (committed != 0) {
+          if (committed != total || item.segments.length != conns) throw const _RestartNeeded();
+          for (var i = 0; i < conns; i++) {
+            final segment = item.segments[i];
+            if (segment.start != segStarts[i] || segment.end != segEnds[i] ||
+                segment.pos < segment.start || segment.pos > segment.end + 1) {
+              throw const _RestartNeeded();
+            }
+            segPos[i] = segment.pos;
+            item.downloadedBytes += segment.pos - segment.start;
+          }
+        }
         var lastBytes = 0;
         var lastTick = DateTime.now();
 
         void updateSegProgress() {
           final now = DateTime.now();
-          final ms = now.difference(lastTick).inMilliseconds;
-          if (ms >= 300) {
+          final ms = now.difference(lastTick).inMilliseconds.clamp(1, 1000000);
+          if (ms >= 300 || lastBytes == 0 || item.downloadedBytes == total) {
             item.speedBps =
                 (((item.downloadedBytes - lastBytes) * 1000) / ms).round();
             lastBytes = item.downloadedBytes;
@@ -3303,31 +3339,37 @@ class DownloadController extends ChangeNotifier {
         }
 
         await Future.wait(List.generate(conns, (i) async {
-          final start = segStarts[i];
+          final start = segPos[i];
           final end = segEnds[i];
           if (start > end) return;
           final wClient = http.Client();
+          _registerDartClient(item.taskUuid, wClient);
           try {
             final res = await SafeRedirectHttpClient.sendGet(
               wClient,
               Uri.parse(directUrl),
-              headers: {...baseHeaders, 'Range': 'bytes=$start-$end'},
+              headers: {...baseHeaders, 'Range': 'bytes=$start-$end', if (validator != null) 'If-Range': validator},
               timeout: const Duration(seconds: 25),
             );
-            if (res.statusCode != 206 && res.statusCode != 200) {
-              throw HttpException('HTTP ${res.statusCode}');
+            if (res.statusCode != 206 ||
+                res.headers['content-range'] != 'bytes $start-$end/$total') {
+              throw const _RestartNeeded();
             }
             var cursor = start;
             await for (final chunk in res.stream) {
               if (_dartCancelFlags[item.uiId] == true) return;
               final pos = cursor;
               cursor += chunk.length;
+              if (!owns()) return;
+              if (cursor > end + 1) throw const _RestartNeeded();
+              await writeAt(pos, chunk);
               segPos[i] = cursor;
               item.downloadedBytes += chunk.length;
-              await writeAt(pos, chunk);
               updateSegProgress();
             }
+            if (cursor != end + 1) throw const HttpException('Incomplete range');
           } finally {
+            _unregisterDartClient(item.taskUuid, wClient);
             wClient.close();
           }
         }));
@@ -3349,7 +3391,8 @@ class DownloadController extends ChangeNotifier {
         // (YouTube VISIONOS CDN returns HTTP 403 on plain GETs without Range!).
         final reqHeaders = Map<String, String>.from(baseHeaders);
         if (supportsRange && probedTotal != null) {
-          reqHeaders['Range'] = 'bytes=0-${probedTotal - 1}';
+          reqHeaders['Range'] = 'bytes=$committed-${probedTotal - 1}';
+          if (committed > 0 && validator != null) reqHeaders['If-Range'] = validator;
         } else if (directUrl.contains('googlevideo.com')) {
           reqHeaders['Range'] = 'bytes=0-';
         }
@@ -3362,9 +3405,15 @@ class DownloadController extends ChangeNotifier {
         if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
           throw HttpException('HTTP ${streamed.statusCode}');
         }
-        item.totalBytes = streamed.contentLength ?? probedTotal ?? item.totalBytes;
+        if (!owns()) return;
+        if (committed > 0 && (streamed.statusCode != 206 ||
+            streamed.headers['content-range'] != 'bytes $committed-${probedTotal! - 1}/$probedTotal')) {
+          throw const _RestartNeeded();
+        }
+        item.downloadedBytes = committed;
+        item.totalBytes = probedTotal ?? streamed.contentLength ?? item.totalBytes;
         item.activeConnections = 1;
-        sink = partFile.openWrite();
+        sink = partFile.openWrite(mode: FileMode.append);
 
         var lastBytes = 0;
         var lastTick = DateTime.now();
@@ -3394,6 +3443,10 @@ class DownloadController extends ChangeNotifier {
         sink = null;
       }
 
+      if (!owns()) return;
+      if (probedTotal != null && item.downloadedBytes != probedTotal) {
+        throw const HttpException('Incomplete transfer');
+      }
       if ((item.category == DownloadCategory.video ||
               item.category == DownloadCategory.music) &&
           item.downloadedBytes < 1024) {
@@ -3427,7 +3480,7 @@ class DownloadController extends ChangeNotifier {
       }
 
       final finalOutPath =
-          await _moveFileToDestination(readyFile, dir, item.filename);
+          await _moveFileToDestination(readyFile, dir, item.filename, owns);
       final finalLen = await File(finalOutPath).length();
       item.filename = finalOutPath.split(Platform.pathSeparator).last;
       if (_removedTaskUuids.contains(item.taskUuid) ||
@@ -3455,13 +3508,11 @@ class DownloadController extends ChangeNotifier {
       item.speedBps = 0;
       item.activeConnections = 0;
       item.error = e.toString();
-      // Remove orphaned single-shot staging part file on terminal Dart error.
-      try {
-        final failedPart = File(
-          '${item.saveDir}${Platform.pathSeparator}${item.filename}.pak.${item.uiId}.part',
-        );
-        if (await failedPart.exists()) await failedPart.delete();
-      } catch (_) {}
+      if (e is _RestartNeeded) {
+        item.status = DownloadItemStatus.paused;
+        item.recoveryState = 'media_restart_confirm';
+        item.error = 'Cannot verify partial file. Resume to review a fresh start.';
+      }
       notifyListeners();
       _saveState();
     } finally {
@@ -3474,12 +3525,21 @@ class DownloadController extends ChangeNotifier {
           if (await f.exists()) await f.delete();
         } catch (_) {}
       }
-      _dartCancelFlags.remove(item.uiId);
+      if (owns()) _dartCancelFlags.remove(item.uiId);
     }
   }
 
-  Future<void> _startDartDownload(DownloadItem item) =>
-      _startDartDownloadUrl(item, item.url);
+  Future<void> _startDartDownload(DownloadItem item) {
+    final gen = item.generation;
+    final url = item.url;
+    return _mediaRuns.serialize(item.taskUuid, () async {
+      if (gen != item.generation || _removedTaskUuids.contains(item.taskUuid)) return;
+      await _startDartDownloadUrl(item, url);
+      if (item.status == DownloadItemStatus.completed && item.generation == gen) {
+        await DownloadLaunchPolicy.deleteTaskStageDir(item.taskUuid);
+      }
+    });
+  }
 
   /// Durably pauses a running HTTP/SAF task before opening Refresh Download
   /// Address, waiting for the native flush/checkpoint and verifying the task
@@ -3677,7 +3737,27 @@ class DownloadController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> restartConfirmed(DownloadItem item) async {
+    if (item.recoveryState != 'media_restart_confirm' || item.isPausing) return;
+    final generation = item.generation;
+    item.isPausing = true;
+    try {
+      await _mediaRuns.serialize(item.taskUuid, () async {
+        if (item.generation != generation) return;
+        await DownloadLaunchPolicy.deleteTaskStageDir(item.taskUuid);
+      });
+      if (generation != item.generation || !_items.contains(item)) return;
+      item.segments = [];
+      item.downloadedBytes = 0;
+      item.recoveryState = 'needs_refresh';
+    } finally {
+      item.isPausing = false;
+    }
+    resumeOrRetry(item);
+  }
+
   void resumeOrRetry(DownloadItem item, {bool automatic = false}) {
+    if (item.recoveryState == 'media_restart_confirm') return;
     if (item.isPausing || item.status == DownloadItemStatus.running ||
         item.status == DownloadItemStatus.completed ||
         _removedTaskUuids.contains(item.taskUuid)) return;
@@ -3704,7 +3784,6 @@ class DownloadController extends ChangeNotifier {
       _saveState();
       return;
     }
-    _dartCancelFlags.remove(item.uiId);
     item.status = DownloadItemStatus.running;
     _dispatchTask(item, explicitFilename: item.filename.isNotEmpty);
   }
@@ -3778,9 +3857,11 @@ class DownloadController extends ChangeNotifier {
       _saveState();
       return;
     }
+    final generation = item.generation;
     try {
       final info = await MediaService.inspectUrl(item.sourcePageUrl!,
           forceRefresh: item.url.contains('googlevideo.com') || item.recoveryState == 'needs_refresh');
+      if (generation != item.generation) return;
       final chosen = selectMatchingMediaFormat(item, info.formats);
       if (chosen == null) {
         item.status = DownloadItemStatus.paused;
@@ -3830,6 +3911,7 @@ class DownloadController extends ChangeNotifier {
         return;
       }
     } catch (e) {
+      if (generation != item.generation) return;
       _mediaFailed(item, MediaFailure.parse(e.toString()));
       notifyListeners();
       _saveState();
@@ -4002,7 +4084,7 @@ class DownloadController extends ChangeNotifier {
   void startAll({bool scheduled = false}) {
     var availableSlots = maxParallelDownloads - activeCount;
     for (final item in _items) {
-      if (item.awaitingAccess || item.confirmedUnavailable ||
+      if (item.recoveryState == 'media_restart_confirm' || item.awaitingAccess || item.confirmedUnavailable ||
           (scheduled && item.recoveryState == 'user_paused')) continue;
       if (item.status == DownloadItemStatus.paused ||
           item.status == DownloadItemStatus.queued ||
@@ -4625,6 +4707,7 @@ class DownloadController extends ChangeNotifier {
         _saveState();
         return;
       }
+      _dartCancelFlags.remove(item.uiId);
       await _runYtDlpAttempt(item, pageUrl, formatSelector);
     });
   }
@@ -4657,8 +4740,10 @@ class DownloadController extends ChangeNotifier {
       }
       final ytDlp = tools.ytDlpPath;
       if (ytDlp == null) {
-        // Fall back to pure-Dart download if yt-dlp could not be provisioned.
-        await _startDartDownload(item);
+        if (isAborted()) return;
+        if (item.url == pageUrl) throw StateError('Media tools unavailable');
+        // Already inside the per-task staging lock.
+        await _startDartDownloadUrl(item, item.url);
         return;
       }
 
@@ -4809,7 +4894,8 @@ class DownloadController extends ChangeNotifier {
         notifyListeners();
         _mediaBackoff.success(pageUrl);
         final finalTarget = await _moveFileToDestination(File(stagedOutput),
-            Directory(item.saveDir), preferredName);
+            Directory(item.saveDir), preferredName, () => !isAborted());
+        if (isAborted()) return;
         final len = await File(finalTarget).length();
         item.finalPath = finalTarget;
         item.filename = finalTarget.split(Platform.pathSeparator).last;
@@ -4890,3 +4976,6 @@ class DownloadController extends ChangeNotifier {
     super.dispose();
   }
 }
+
+class _RestartNeeded implements Exception { const _RestartNeeded(); }
+class _CancelledPublish implements Exception { const _CancelledPublish(); }
