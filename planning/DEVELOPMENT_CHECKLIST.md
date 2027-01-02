@@ -11,7 +11,7 @@ Development and verification are separate. Debug builds and checks are now autho
 | 3 | Prepared · untested | 23, 24, 10 | Shared video ceiling and audio selection, guest request coalescing and expiry, per-item estimate keys and totals. Verify output height, missing audio, expiry and cancellation later. |
 | 4 | Prepared · untested | 20 | Preserve private HLS and HTTP checkpoints. Guard ranges, source changes, restart confirmation and cross-volume publication. Included the four new requests in phase 7. Corrected browser initialization declaration found by analyzer. |
 | 5 | Prepared · untested | 15, 16 | Node handoff including seven filename-gate scenarios, media contract, detector and reconnect suites passed locally. Browser UI, store versions and server behavior remain independent checks. |
-| 6 | Pending | 05, 08, 09, 25 | <!-- phase6 --> |
+| 6 | Prepared · untested | 05, 08, 09, 25 | Independent limits and debug-only job, fragment, adaptive pacing and serial merge controls. Failed audio merge keeps original video. Defaults unchanged pending measurements. |
 | 7 | Pending | 26, 28–31 | <!-- phase7 --> |
 | 8 | Pending | 18 | <!-- phase8 --> |
 | 9 | Pending | 14, 17, 19, 21 | <!-- phase9 --> |

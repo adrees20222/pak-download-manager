@@ -1215,9 +1215,9 @@ class DownloadController extends ChangeNotifier {
     bool startPaused = false,
     int? maxParallelOverride,
   }) async {
-    if (maxParallelOverride != null) {
-      maxParallelDownloads = maxParallelOverride.clamp(1, 8);
-    }
+    // Batch concurrency belongs to these records, never the global preference.
+    final group = maxParallelOverride == null ? null : generateTaskUuid();
+    final parallel = maxParallelOverride?.clamp(1, 8);
     if (batchKey != null && batchKey.isNotEmpty) {
       final existingId = _acceptedTasks[batchKey];
       if (existingId != null) {
@@ -1302,6 +1302,8 @@ class DownloadController extends ChangeNotifier {
         ytDlpFormat: (entry['ytDlpFormat'] ?? 'bv*+ba/b').toString(),
         playlistId: entry['playlistId']?.toString(),
         playlistEntryKey: entryKey,
+        playlistBatch: group,
+        playlistParallel: parallel,
         playlistTitle: entry['playlistTitle']?.toString(),
         videoId: entry['videoId']?.toString(),
         embedSubtitles: entry['embedSubtitles'] == true,
@@ -1310,6 +1312,7 @@ class DownloadController extends ChangeNotifier {
         taskKind: TaskKind.media,
         status: startPaused ? DownloadItemStatus.paused : DownloadItemStatus.queued,
       );
+      item.awaitingAccess = playlistHeld(item.playlistId ?? '');
       batchItems.add(item);
     }
 
@@ -1342,10 +1345,7 @@ class DownloadController extends ChangeNotifier {
     notifyListeners();
 
     if (!startPaused && !queueOnlyMode) {
-      for (final item in batchItems) {
-        if (playlistHeld(item.playlistId ?? '')) item.awaitingAccess = true;
-        if (activeCount < maxParallelDownloads) resumeOrRetry(item, automatic: true);
-      }
+      _promoteQueue();
     }
 
     return (
@@ -2943,7 +2943,20 @@ class DownloadController extends ChangeNotifier {
     }
   }
 
-  Future<bool> _muxVideoAndAudioFiles(
+  final _mergeRuns = MediaTaskRuns();
+
+  Future<bool> _muxVideoAndAudioFiles(String video, String audio, String out) async {
+    if (!kDebugMode || !const bool.fromEnvironment('PAKDM_SERIAL_MERGE')) {
+      return _copyTracks(video, audio, out);
+    }
+    var result = false;
+    await _mergeRuns.serialize('mux', () async {
+      result = await _copyTracks(video, audio, out);
+    });
+    return result;
+  }
+
+  Future<bool> _copyTracks(
     String videoPath,
     String audioPath,
     String muxedPath,
@@ -3171,6 +3184,8 @@ class DownloadController extends ChangeNotifier {
               false;
           if (remuxOk && await m4aTmp.exists()) {
             readyFile = m4aTmp;
+          } else {
+            item.filename = item.filename.replaceFirst(RegExp(r'\.[^.]+$'), '.aac');
           }
         } else if (!isAudioOnly) {
           final tools = await MediaService.detectTools();
@@ -3756,6 +3771,25 @@ class DownloadController extends ChangeNotifier {
     resumeOrRetry(item);
   }
 
+  // A/B knobs are debug-only. The production defaults stay unchanged until
+  // there are controlled measurements for the same playlist and network.
+  static const _experimentJobs = int.fromEnvironment('PAKDM_PLAYLIST_JOBS');
+  static const _experimentFragments = int.fromEnvironment('PAKDM_FRAGMENTS');
+  static const _adaptive = bool.fromEnvironment('PAKDM_ADAPTIVE_JOBS');
+  final _slowBatches = <String, int>{};
+
+  bool _batchFull(DownloadItem item) {
+    final group = item.playlistBatch;
+    if (group == null || item.playlistParallel == null) return false;
+    var limit = item.playlistParallel!;
+    if (kDebugMode && const {1,2}.contains(_experimentJobs) && _experimentJobs < limit) {
+      limit = _experimentJobs;
+    }
+    if (kDebugMode && _adaptive && (_slowBatches[group] ?? 0) >= 2) limit = 1;
+    return _items.where((other) => other.playlistBatch == group &&
+        other.status == DownloadItemStatus.running).length >= limit;
+  }
+
   void resumeOrRetry(DownloadItem item, {bool automatic = false}) {
     if (item.recoveryState == 'media_restart_confirm') return;
     if (item.isPausing || item.status == DownloadItemStatus.running ||
@@ -3777,15 +3811,19 @@ class DownloadController extends ChangeNotifier {
     item.activity = null;
     item.error = null;
     item.interruptionReason = null;
-    if (item.status != DownloadItemStatus.running &&
-        activeCount >= maxParallelDownloads) {
+    if (activeCount + _reservedSlots.length >= maxParallelDownloads || _batchFull(item)) {
       item.status = DownloadItemStatus.queued;
       notifyListeners();
       _saveState();
       return;
     }
     item.status = DownloadItemStatus.running;
-    _dispatchTask(item, explicitFilename: item.filename.isNotEmpty);
+    if (item.recoveryState == 'merge_failed' && item.finalPath != null &&
+        item.audioUrl != null && File(item.finalPath!).existsSync()) {
+      unawaited(_muxAudioIfNeeded(item));
+    } else {
+      _dispatchTask(item, explicitFilename: item.filename.isNotEmpty);
+    }
   }
 
   /// Matches a freshly inspected media format against the original task's
@@ -4071,7 +4109,7 @@ class DownloadController extends ChangeNotifier {
     for (final item in _items) {
       if (availableSlots <= 0) break;
       if (item.status == DownloadItemStatus.queued) {
-        if (item.awaitingAccess && _accessProbes[item.playlistId] != item) continue;
+        if (_batchFull(item) || (item.awaitingAccess && _accessProbes[item.playlistId] != item)) continue;
         if (_mediaBackoff.waiting(item.sourcePageUrl ?? item.url, DateTime.now())) continue;
         resumeOrRetry(item, automatic: true);
         if (item.status == DownloadItemStatus.running) {
@@ -4606,17 +4644,8 @@ class DownloadController extends ChangeNotifier {
     final audioFile = File('$videoPath.audio.m4a');
     final muxedFile = File('$videoPath.muxed.mp4');
     try {
-      String? ffmpeg;
-      if (!Platform.isAndroid) {
-        var tools = await MediaService.detectTools();
-        if (!tools.hasFfmpeg && Platform.isWindows) {
-          await MediaService.installFfmpeg();
-          tools = await MediaService.detectTools();
-        }
-        ffmpeg = tools.ffmpegPath;
-        if (ffmpeg == null) return;
-      }
-
+      final generation = item.generation;
+      item.activity = 'Fetching audio';
       final headers = <String, String>{
         'User-Agent': item.userAgent ??
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36',
@@ -4627,35 +4656,10 @@ class DownloadController extends ChangeNotifier {
       };
       await _downloadRangeToFile(audioUrl, audioFile, headers);
 
-      bool muxOk = false;
-      if (Platform.isAndroid) {
-        const ch = MethodChannel('com.pakdm/share');
-        muxOk = await ch.invokeMethod<bool>('muxAudioVideo', {
-              'videoPath': videoPath,
-              'audioPath': audioFile.path,
-              'outPath': muxedFile.path,
-            }) ??
-            false;
-      } else {
-        final proc = await Process.run(ffmpeg!, [
-          '-y',
-          '-i',
-          videoPath,
-          '-i',
-          audioFile.path,
-          '-c',
-          'copy',
-          '-map',
-          '0:v:0',
-          '-map',
-          '1:a:0',
-          '-movflags',
-          '+faststart',
-          muxedFile.path,
-        ]);
-        muxOk = proc.exitCode == 0;
-      }
-
+      if (generation != item.generation) return;
+      item.activity = 'Joining tracks';
+      final muxOk = await _muxVideoAndAudioFiles(videoPath, audioFile.path, muxedFile.path);
+      if (generation != item.generation) return;
       if (muxOk && await muxedFile.exists() && await muxedFile.length() > 0) {
         await QueueStore.replace(muxedFile, videoPath);
         final len = await File(videoPath).length();
@@ -4668,16 +4672,13 @@ class DownloadController extends ChangeNotifier {
         notifyListeners();
         _saveState();
       } else {
-        item.recoveryState = null;
-        item.status = DownloadItemStatus.completed;
-        _notifyAndroidGallery(videoPath);
-        notifyListeners();
-        _saveState();
+        throw StateError('Audio was not merged');
       }
     } catch (_) {
-      item.recoveryState = null;
-      item.status = DownloadItemStatus.completed;
-      _notifyAndroidGallery(videoPath);
+      if (_removedTaskUuids.contains(item.taskUuid) || item.status == DownloadItemStatus.paused) return;
+      item.recoveryState = 'merge_failed';
+      item.status = DownloadItemStatus.failed;
+      item.error = 'Audio merge failed. Original video kept. Retry to join tracks.';
       notifyListeners();
       _saveState();
     } finally {
@@ -4773,7 +4774,8 @@ class DownloadController extends ChangeNotifier {
         '--newline',
         '--no-warnings',
         '-N',
-        '8',
+        kDebugMode && const {1,2,4,8}.contains(_experimentFragments)
+            ? _experimentFragments.toString() : '8',
         if (globalSpeedLimitKbps > 0) ...[
           '--limit-rate',
           '${globalSpeedLimitKbps}K',
@@ -4893,6 +4895,14 @@ class DownloadController extends ChangeNotifier {
         item.activity = 'Finalizing';
         notifyListeners();
         _mediaBackoff.success(pageUrl);
+        final group = item.playlistBatch;
+        if (group != null && _slowBatches.containsKey(group)) {
+          if (_slowBatches[group]! > 1) {
+            _slowBatches[group] = _slowBatches[group]! - 1;
+          } else {
+            _slowBatches.remove(group);
+          }
+        }
         final finalTarget = await _moveFileToDestination(File(stagedOutput),
             Directory(item.saveDir), preferredName, () => !isAborted());
         if (isAborted()) return;
@@ -4910,6 +4920,11 @@ class DownloadController extends ChangeNotifier {
         final err = stderrBuf.toString().trim();
         final failure = MediaFailure.parse(err);
         _mediaBackoff.failed(pageUrl, failure, err, DateTime.now());
+        final group = item.playlistBatch;
+        if (kDebugMode && _adaptive && group != null &&
+            (failure == MediaFailure.network || failure == MediaFailure.limit)) {
+          _slowBatches[group] = ((_slowBatches[group] ?? 0) + 1).clamp(1, 4);
+        }
         if (failure.retry(attempt) && !_mediaBackoff.waiting(pageUrl, DateTime.now())) {
           // Re-extract from the original page. Keep the exact selector on
           // every retry, including its height ceiling and audio constraints.
