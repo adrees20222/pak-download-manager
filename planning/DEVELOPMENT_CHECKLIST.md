@@ -1,0 +1,19 @@
+# PakDM · Stability work on `debug`
+
+Reference [27 issues and acceptance criteria](KNOWN_ISSUES.md) · App 1.7.5+49 · Companion 1.7.6 · baseline `9a2e8fe`.
+Development and verification are separate. All runtime checks, builds, benchmarks and test execution await a separate request. No signing, publishing or changes to main. Do not mark acceptance boxes complete from source edits alone.
+
+| Phase | Source work | KI | Scope and follow-up |
+|---|---|---|---|
+| 0 | Prepared · untested | Baseline | Baseline frozen. Compare single, 55 and 501 entries, partial resume, PDF and ZIP. Measure first usable frame, success count, memory, CPU, installed and transfer sizes later. |
+| 1 | Pending | 27, 01, 04, 03, 02, 12, 13 | <!-- phase1 --> |
+| 2 | Pending | 07, 22, 06, 11 | <!-- phase2 --> |
+| 3 | Pending | 23, 24, 10 | <!-- phase3 --> |
+| 4 | Pending | 20 | <!-- phase4 --> |
+| 5 | Pending | 15, 16 | <!-- phase5 --> |
+| 6 | Pending | 05, 08, 09, 25 | <!-- phase6 --> |
+| 7 | Pending | 26 | <!-- phase7 --> |
+| 8 | Pending | 18 | <!-- phase8 --> |
+| 9 | Pending | 14, 17, 19, 21 | <!-- phase9 --> |
+
+Use isolated accounts and authorized fixtures for later comparison. Keep URLs, session data and personal paths out of results. Record old/new commit, build mode, OS, browser, device, repeat count, observed outcome and failures. Separate code inspection from physical results. Keep baseline and candidate on the same settings and hardware.

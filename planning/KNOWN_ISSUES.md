@@ -14,11 +14,16 @@
 
 ## Kaam ki tarteeb
 
-Priority batati hai ke ghalti ka asar kitna hai. Phase batata hai ke pehle kis cheez ki zaroorat hai. Har phase mein pehle maujooda behavior record karein, phir sirf usi tabdeeli ka muqabla karein. [Existing safeguards](ARCHITECTURE_DECISIONS.md) aur [test guide](TESTS.md) saath rakhein.
+Priority batati hai ke ghalti ka asar kitna hai. Neeche development ki tarteeb hai. [Existing safeguards](ARCHITECTURE_DECISIONS.md) aur [test guide](TESTS.md) barqarar rahenge.
 
-| Phase | Kaam | Kis natijay par aage barhein |
+1. **Abhi sirf planning** — Code review aur issue notes. Development ki ijazat abhi baqi hai.
+2. **Pehli approval ke baad poori development** — Sirf `debug` par Phase 0–9 ka development aur zaroori regression cases tayyar karein. Beech mein build, automated suite, physical test ya benchmark na chalayen. Har phase ka status alag likhein. Development mukammal hone par baqi kaam aur untested cases ki report dein, phir ruk jaayen.
+3. **Testing ke liye alag ijazat** — Purane baseline aur naye candidate ko alag profiles mein compare karein. Pehle automated suites, phir installed Windows, asli browsers aur connected Android. Har item par Pass, Fail, Blocked ya Pending aur wajah record karein. Baaqi manual checks ke liye steps aur expected result dein. Sirf development se checkbox band nahi hoga.
+4. **Release alag faisla hai** — Is plan se `main`, public app, store submissions, signing ya publish ki ijazat nahi milti.
+
+| Phase | Kaam | Development ka maqsad aur baad ki jaanch |
 |---|---|---|
-| 0 | Baseline | Same device, build mode, network aur authorized samples par neeche diye gaye paimane record hon |
+| 0 | Baseline | Purane commit, build settings, controlled samples aur comparison ke paimane tay karein. Measurements testing ki ijazat ke baad hon |
 | 1 | KI-27, KI-01, KI-04 → KI-03, KI-02, KI-12, KI-13 | Windows Built-in Browser chale, error samajh aaye, session mehdood rahe, sirf mutasir kaam ruke aur sahi jagah se chale |
 | 2 | KI-07, KI-22, KI-06, KI-11 | Ek hi playlist khule, poori list ka hisaab aur user ki selection sahi rahe |
 | 3 | KI-23, KI-24, KI-10 | Quality, size aur saved file ka milan ho, purana result apply na ho |
@@ -27,7 +32,7 @@ Priority batati hai ke ghalti ka asar kitna hai. Phase batata hai ke pehle kis c
 | 6 | KI-05, KI-08, KI-09, KI-25 | Download limits alag rahen, successful files aur processing ka muqabla ho |
 | 7 | KI-26 | Idle aur busy CPU, RAM, UI aur background tools ka before/after record ho |
 | 8 | KI-18 | Android Share se pichli app par wapsi tak poora flow verify ho |
-| 9 | KI-14, KI-17, KI-19, KI-21 | Pehle sab phases ka regression check, phir actual build aur baqi physical checks ka record |
+| 9 | KI-14, KI-17, KI-19, KI-21 | Installer aur profile safety ka kaam, signing ka faisla aur compatibility checklist tayyar ho. Actual checks testing mein aur public release ka milan sirf publish hone ke baad ho |
 
 **Phase 0 ke paimane** — Windows aur Android par cold/warm start, pehli usable Details, pehli selectable playlist row, poori list ka waqt, successful files/total, retries, time to first byte, total waqt, idle aur peak RAM/CPU, scroll ke jhatkay aur temporary disk use likhein. Ek video, 55 aur 500+ entries, ek paused partial aur ek saath ZIP/PDF ka sample rakhein. Debug ki timing ko release ki timing se seedha compare na karein.
 
@@ -144,14 +149,16 @@ Priority batati hai ke ghalti ka asar kitna hai. Phase batata hai ke pehle kis c
   - **Size** — Chuni hui separate video aur audio ke bytes ek baar jorein. Combined stream mein audio dobara na ginain. Manifest ka size video size na ho. Estimate par `Approx.`, missing par `Unknown` aur incomplete total ke saath kitni entries ka size mila dikhayen. Quality badalte hi purana total hata dein.
   - **Check** — 720p maangi aur sirf 1080p/480p/360p hon to estimate aur saved file 480p ke hon. Sirf 1080p ho to khud se limit na torein. Audio-only, Best, per-item override, unknown size, delayed 720p → 480p change aur restart ke baad actual file ka resolution aur playback verify karein.
 
-- [ ] **KI-27 · Windows Program Files install par Built-in Browser blank rehta hai (WebView2 `userDataFolder` Access Denied)**
+- [ ] **KI-27 · Windows Program Files install par Built-in Browser mein URL aur search dono blank hain**
   - **User ka confirmed scenario · P0 (App v1.7.4 / v1.7.5 Windows)** — Installed production PakDM (`Program Files\Pak Download Manager`) mein Built-in Browser open karke koi bhi URL enter ya search karein to page bilkul load/display nahi hota (blank screen). Debug builds mein yeh bug reproduce nahi hota tha.
-  - **Root Cause (Code-verified)** — [AppProfile.webViewUserDataDirectory](../lib/services/app_profile.dart#L138-L145) Windows production profile par `null` return karta hai (sirf `isIsolatedTestProfile` debug/profile builds ko writable path deta hai). [BrowserTabView](../lib/widgets/browser_tab_view.dart#L512-L522) production par `WebViewEnvironment.create(...)` bina `userDataFolder` ke call karta hai. WebView2 default taur par `pak_download_manager.exe.WebView2` executable ke saath (`C:\Program Files\Pak Download Manager\`) banane ki koshish karta hai, jahan normal desktop user (`runasoriginaluser`) ke paas write permission nahi hoti → `E_ACCESSDENIED` → WebView2 initialize fail ho jata hai.
-  - **Workflow** —
-    1. `AppProfile.webViewUserDataDirectory()` Windows par **har profile** ke liye writable per-user directory return kare: production ke liye `<supportDirectory>\webview2` (`%APPDATA%\com.pakdm\pak_download_manager\webview2`), aur debug/profile ke liye unke existing isolated `webview2_debug` / `webview2_profile` folders.
-    2. `BrowserTabView` Windows par hamesha `userDataFolder: dir.path` pass kare; agar purane WebView2 runtime par `enableTrackingPrevention: true` fail ho to same writable `userDataFolder` ke saath safe fallback retry kare.
-    3. Writable per-user `webview2` folder `com.pakdm\pak_download_manager` ke andar hone ki wajah se user logins (YouTube/Facebook/Instagram) upgrades par persist rahenge, Standard Uninstall par safe rahenge, aur Clean Uninstall par cleanly remove ho jayenge.
-  - **Check** — Actual `Program Files` installed release EXE (normal non-admin user) par Built-in Browser khol kar search + HTTPS website + video playback + Shield + app restart ke baad saved login + Clean Uninstall cleanup verify karein. Debug aur profile builds apne isolated `webview2_debug`/`webview2_profile` folders mein hi rahein.
+  - **Read-only inspection** — Installed Windows app `1.7.5+49`, WebView2 Runtime aur loader maujood thay. Install folder mein aam Users group ke paas read/execute tha. EXE ke saath WebView2 profile nahi mili. Purani per-user installation ke paas `pak_download_manager.exe.WebView2` folder mila. Uska private data inspect nahi kiya.
+  - **Sab se mumkin wajah** — [AppProfile](../lib/services/app_profile.dart#L137-L146) production ke liye `null` deta hai. [BrowserTabView](../lib/widgets/browser_tab_view.dart#L498-L529) production mein `userDataFolder` specify nahi karta. Windows plugin aisi surat mein default path maangta hai. [Microsoft ki WebView2 guide](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/user-data-folder) ke mutabiq Win32 default EXE ke paas hota hai aur browser ko wahan write access chahiye. Yeh permissions se milta hai. Asal failure code abhi capture nahi hua. `E_ACCESSDENIED` ko live-confirmed na likhein.
+  - **Do aur risks** — Initialization ki error ignore karke `_webViewEnvReady` true ho sakta hai. [URL aur search](../lib/widgets/browser_tab_view.dart#L759-L786) ek hi raasta lete hain. Controller ready hone se pehle doosri request par `webCtrl?.loadUrl` skip ho sakta hai. Dono cases ka alag saboot chahiye.
+  - **Workflow**
+    1. Browser pehli baar khule → runtime check → usi Windows user ka writable app-owned folder → ek hi WebView2 environment → Shield aur controller ready → har tab ki aakhri pending URL/search ek martaba load. Production ke liye local per-user `webview2` directory tay karein. Debug/profile ke existing `webview2_debug` aur `webview2_profile` isolated rahen. Admin mode aur Program Files ki permissions badalne ki zaroorat na ho.
+    2. Runtime missing, folder inaccessible, initialization timeout aur page/network error alag dikhayen. Isi tab par URL aur Retry bachayen. Folder fail ho to default EXE path par dobara na jayen. Tracking prevention default barqarar rakhein. Purane runtime ka optional setting incompatibility sabit ho tabhi usi folder mein mehdood retry consider karein. Diagnostics mein sirf stage aur error code rahein.
+    3. Purana folder preserve karein. Upgrade par supported migration ki feasibility dekhein. Running profile ki copy, accounts ka mix ya purane login ki guarantee na ho. [CleanReleaseProfile](../packaging/windows/pakdm_setup.iss#L223-L270) sirf listed files hatata hai. Naya folder khud clean nahi hoga. KI-17 ke saath Standard par preserve aur explicit Clean par WebView2 band hone ke baad sirf verified, owned production directory ki safe cleanup plan karein. Doosre users, debug, profile aur downloads mehfooz rahen.
+  - **Check · alag testing approval ke baad** — Isolated Windows VM mein normal user aur asal Program Files layout par purane aur naye build ka muqabla karein. Initialization result, HTTPS, plain search, slow startup par A → B, multiple tabs, Refresh, offline → Retry, video playback aur Shield dekhein. Missing runtime aur unwritable folder par blank screen na aaye. Restart, old install upgrade, Standard/Clean uninstall aur debug/profile isolation disposable data ke saath verify karein. Sirf debug folder mein khulne ko pass na samjhein.
 
 ## P1 — Performance, media processing aur user ki settings
 
